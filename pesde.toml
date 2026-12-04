@@ -1,5 +1,5 @@
 name = "kohltastrophe/sert"
-version = "0.3.0"
+version = "0.4.0"
 description = "Testing, property shrinking, deterministic simulation, and Studio verification for Luau and Roblox."
 authors = ["Kohl <hi@kohl.gg>"]
 repository = "https://github.com/kohltastrophe/sert"
