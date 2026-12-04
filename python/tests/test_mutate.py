@@ -146,9 +146,9 @@ class MutateSchemaTest(Case):
         self.assertTrue(any(m.op == "arith_op" and "typedSum - mapped" in m.mutated for m in by_line[19]))
 
         # 2. Corruption regressions MUST NEVER occur:
-        #    - Multi-line table/string calls (`Builder\n{ count = 1 }`, `fmt\n"hello"`) never wrapped with `stmt_del` on line 1
+        #    - Multi-line table/string calls (`Builder\n{ count = 1 }`, `fmt\n"hello"`) wrap the complete call cleanly
         #    - `[[]]` raw strings inside backtick interpolations never corrupted
-        #    - Generic calls `id<number>(x)` and generic declarations `function id<T>(x: T)` never flipped as `<` / `>`!
+        #    - Explicit generic instantiation `id<<number>>(x)` and generic declarations `function id<T>(x: T)` never flipped as `<` / `>`!
         tricky_src = "\n".join(
             [
                 "--!strict",
@@ -163,8 +163,8 @@ class MutateSchemaTest(Case):
                 "\t\t{ count = 1 }",
                 "\tfmt",
                 '\t\t"hello"',
-                "\tlocal s = `outer { [[raw < > + ` str]] } { id<number>(x) }`",
-                "\tlocal g = id<number>(x)",
+                "\tlocal s = `outer { [[raw < > + ` str]] } { id<<number>>(x) }`",
+                "\tlocal g = id<<number>>(x)",
                 "\treturn g + 1",
                 "end",
                 "return M",
@@ -172,8 +172,10 @@ class MutateSchemaTest(Case):
         )
         inst_tricky, muts_tricky = mutate.instrument_source(tricky_src, set(range(1, 18)), file_path="src/Tricky.luau")
         self.assertEqual(len(inst_tricky.splitlines()), len(tricky_src.splitlines()))
-        # Lines 2, 9, 11, 13, 14 must NOT have bogus rel_flip or broken multi-line call stmt_del
-        self.assertFalse(any(m.line in (2, 9, 11, 13, 14) for m in muts_tricky), [(m.line, m.op, m.mutated) for m in muts_tricky])
+        # Lines 2, 13, 14 must NOT have bogus rel_flip; lines 9 & 11 wrap full multi-line calls with stmt_del
+        self.assertFalse(any(m.line in (2, 13, 14) for m in muts_tricky), [(m.line, m.op, m.mutated) for m in muts_tricky])
+        self.assertTrue(any(m.line == 9 and m.op == "stmt_del" for m in muts_tricky))
+        self.assertTrue(any(m.line == 11 and m.op == "stmt_del" for m in muts_tricky))
         self.assertTrue(any(m.line == 15 and m.op == "arith_op" for m in muts_tricky))
 
         luau_bin = shutil.which("luau")
@@ -1738,6 +1740,25 @@ class MutateSchemaTest(Case):
         self.assertEqual(code, 0, out + err)
         self.assertTrue((croot / "build/custom.lcov").is_file())
         self.assertFalse((croot / "coverage.out").exists())
+
+    def test_const_after_generic_return_type_not_wrapped_by_stmt_del(self):
+        src = "\n".join(
+            [
+                "--!strict",
+                "export type Box<T> = { value: T }",
+                "export type Wrap<T> = Box<T>",
+                "const M = {}",
+                "const function make<T>(x: number): Box<T?>",
+                "\tconst val: any = x + 1",
+                "\treturn { value = val }",
+                "end",
+                "M.make = make",
+                "return M",
+            ]
+        )
+        inst, muts = mutate.instrument_source(src, {i: True for i in range(1, 11)}, file_path="src/Box.luau")
+        self.assertNotIn("then const ", inst)
+        self.assertTrue(any(m.line == 6 and m.op == "arith_op" for m in muts), muts)
 
 
 if __name__ == "__main__":

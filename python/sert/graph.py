@@ -10,7 +10,7 @@ from pathlib import Path
 import re
 import sys
 
-from sert import config as config_mod, coverage as coverage_mod, luau_lex
+from sert import config as config_mod, coverage as coverage_mod, ouro_ast
 from sert.util import as_list, expand_globs, load_json, load_json_strict, posix, write_atomic
 
 COVERAGE_MAP_REL = ".sert/coverage-map.json"
@@ -404,274 +404,29 @@ def load_rojo_trees(root: Path, cfg=None) -> RojoIndex:
     return index
 
 
-def _parse_instance_chain(
-    tokens: list[luau_lex.Token],
-    start: int,
-    end: int,
-    bindings: dict[str, tuple[str, list[str]]],
-) -> tuple[str, list[str]] | None:
-    """Parse a chain like `game:GetService("ReplicatedStorage"):WaitForChild("Foo").Bar` or `script.Parent.Baz`."""
-    idx = start
-    while idx < end and tokens[idx].kind == "OP" and tokens[idx].value == "(":
-        close = luau_lex.matching_close(tokens, idx, "(", ")")
-        if close is None or close >= end:
-            break
-        if close == end - 1:
-            idx += 1
-            end -= 1
-        else:
-            break
-
-    if idx >= end or tokens[idx].kind != "IDENT":
-        return None
-    head = tokens[idx].value
-    if head == "game":
-        root_kind, parts = "game", []
-        idx += 1
-    elif head == "workspace":
-        root_kind, parts = "game", ["Workspace"]
-        idx += 1
-    elif head == "script":
-        root_kind, parts = "script", []
-        idx += 1
-    elif head in bindings:
-        root_kind, base_parts = bindings[head]
-        parts = list(base_parts)
-        idx += 1
-    elif (
-        idx + 2 < end
-        and tokens[idx + 1].kind == "OP"
-        and tokens[idx + 1].value == "."
-        and tokens[idx + 2].kind == "IDENT"
-        and tokens[idx + 2].value in ("game", "workspace")
-    ):
-        root_kind = "game"
-        parts = [] if tokens[idx + 2].value == "game" else ["Workspace"]
-        idx += 3
-    elif (
-        idx + 3 < end
-        and tokens[idx + 1].kind == "OP"
-        and tokens[idx + 1].value == ":"
-        and tokens[idx + 2].kind == "IDENT"
-        and tokens[idx + 2].value in ("GetService", "getService", "FindService")
-        and tokens[idx + 3].kind == "OP"
-        and tokens[idx + 3].value == "("
-    ):
-        close = luau_lex.matching_close(tokens, idx + 3, "(", ")")
-        if close is None or close >= end or idx + 4 >= close or tokens[idx + 4].kind != "STRING":
-            return None
-        svc_name = luau_lex.unquote_string(tokens[idx + 4].value)
-        if svc_name is None:
-            return None
-        root_kind, parts = "game", [svc_name]
-        idx = close + 1
-    else:
-        return None
-    while idx < end:
-        tok = tokens[idx]
-        if tok.kind == "OP" and tok.value == "::":
-            break
-        if tok.kind == "OP" and tok.value == "." and idx + 1 < end and tokens[idx + 1].kind == "IDENT":
-            parts.append(tokens[idx + 1].value)
-            idx += 2
-            continue
-        if (
-            tok.kind == "OP"
-            and tok.value == "["
-            and idx + 2 < end
-            and tokens[idx + 1].kind == "STRING"
-            and tokens[idx + 2].kind == "OP"
-            and tokens[idx + 2].value == "]"
-        ):
-            val = luau_lex.unquote_string(tokens[idx + 1].value)
-            if val is None:
-                return None
-            parts.append(val)
-            idx += 3
-            continue
-        if (
-            tok.kind == "OP"
-            and tok.value == ":"
-            and idx + 2 < end
-            and tokens[idx + 1].kind == "IDENT"
-            and tokens[idx + 2].kind == "OP"
-            and tokens[idx + 2].value == "("
-        ):
-            method = tokens[idx + 1].value
-            close = luau_lex.matching_close(tokens, idx + 2, "(", ")")
-            if close is None or close >= end:
-                return None
-            arg_idx = idx + 3
-            if arg_idx < close and tokens[arg_idx].kind == "STRING":
-                arg_str = luau_lex.unquote_string(tokens[arg_idx].value)
-                if arg_str is None:
-                    return None
-                if method in ("GetService", "getService", "FindService") and root_kind == "game" and not parts:
-                    parts.append(arg_str)
-                elif method in ("WaitForChild", "FindFirstChild"):
-                    parts.append(arg_str)
-                else:
-                    return None
-                idx = close + 1
-                continue
-            return None
-        return None
-    return root_kind, parts
-
-
-def _statement_end_for_assignment(tokens: list[luau_lex.Token], start: int) -> int:
-    """Find the end token index (exclusive) of a simple RHS chain expression starting at `start`."""
-    n = len(tokens)
-    idx = start
-    depth = 0
-    while idx < n:
-        tok = tokens[idx]
-        if tok.kind == "OP":
-            if tok.value in ("(", "[", "{"):
-                depth += 1
-            elif tok.value in (")", "]", "}"):
-                if depth == 0:
-                    break
-                depth -= 1
-            elif depth == 0 and tok.value in (";", ","):
-                break
-        elif depth == 0 and tok.kind == "KEYWORD":
-            break
-        elif depth == 0 and idx > start:
-            prev = tokens[idx - 1]
-            # Stop at a new statement on the next line unless continuing with `.`, `:`, `[`, `(`
-            if tok.line > prev.end_line and not (
-                (prev.kind == "OP" and prev.value in (".", ":", "::"))
-                or (tok.kind == "OP" and tok.value in (".", ":", "[", "(", "::"))
-            ):
-                break
-            # Same-line adjacent identifiers/calls mean the RHS finished (e.g. `local a = script.Parent local b = ...`)
-            if prev.kind in ("IDENT", "STRING") or (prev.kind == "OP" and prev.value in (")", "]")):
-                if tok.kind in ("IDENT", "KEYWORD", "NUMBER", "STRING"):
-                    break
-        idx += 1
-    return idx
-
-
-def extract_requires(source: str) -> tuple[list[str], list[tuple[str, list[str]]]]:
-    """Extract `(string_requires, instance_chain_requires)` from Luau `source` via `luau_lex.tokenize`."""
-    tokens = luau_lex.tokenize(source, include_comments=False)
-    in_type = luau_lex.mark_type_tokens(tokens)
-    n = len(tokens)
-    str_reqs: list[str] = []
+def _requires_from_ast(data: dict[str, object]) -> tuple[list[str], list[tuple[str, list[str]]]]:
+    raw_str = data.get("strRequires")
+    str_reqs = [str(r) for r in raw_str] if isinstance(raw_str, list) else []
+    raw_chains = data.get("chainRequires")
     chain_reqs: list[tuple[str, list[str]]] = []
-    bindings: dict[str, tuple[str, list[str]]] = {}
-
-    i = 0
-    while i < n:
-        tok = tokens[i]
-        if in_type[i]:
-            i += 1
-            continue
-
-        # Track simple `local X [: Type] = <chain>` bindings for `ReplicatedStorage:WaitForChild(...)` chains.
-        if tok.kind == "KEYWORD" and tok.value in ("local", "const") and i + 1 < n and tokens[i + 1].kind == "IDENT":
-            var_name = tokens[i + 1].value
-            j = i + 2
-            # Advance past optional type annotation `: ...` until `=` or statement boundary
-            if j < n and tokens[j].kind == "OP" and tokens[j].value == ":":
-                depth = 0
-                j += 1
-                while j < n:
-                    t = tokens[j]
-                    if t.kind == "OP":
-                        if t.value in ("(", "[", "{") or (t.value == "<" and t.is_type_angle):
-                            depth += 1
-                        elif t.value in (")", "]", "}") or (t.value == ">" and t.is_type_angle):
-                            depth = max(0, depth - 1)
-                        elif depth == 0 and t.value in ("=", ";"):
-                            break
-                    elif depth == 0 and t.kind == "KEYWORD":
-                        break
-                    j += 1
-            if j < n and tokens[j].kind == "OP" and tokens[j].value == "=":
-                rhs_start = j + 1
-                rhs_end = _statement_end_for_assignment(tokens, rhs_start)
-                if rhs_end > rhs_start:
-                    # Only record simple chains (not `require(...)` calls on RHS)
-                    if not (tokens[rhs_start].kind == "IDENT" and tokens[rhs_start].value == "require"):
-                        parsed = _parse_instance_chain(tokens, rhs_start, rhs_end, bindings)
-                        if parsed is not None:
-                            bindings[var_name] = parsed
-                        else:
-                            bindings.pop(var_name, None)
-
-        if tok.kind == "IDENT" and tok.value == "require":
-            prev = tokens[i - 1] if i > 0 else None
-            nxt = tokens[i + 1] if i + 1 < n else None
-            is_member = prev is not None and prev.kind == "OP" and prev.value == "."
-            is_method_def = False
-            if prev is not None and prev.kind == "OP" and prev.value == ":":
-                scan = i - 2
-                while scan >= 0 and tokens[scan].kind == "IDENT":
-                    if scan >= 2 and tokens[scan - 1].kind == "OP" and tokens[scan - 1].value == ".":
-                        scan -= 2
-                    else:
-                        if scan > 0 and tokens[scan - 1].kind == "KEYWORD" and tokens[scan - 1].value == "function":
-                            is_method_def = True
-                        break
-            is_def = is_method_def or (prev is not None and prev.kind == "KEYWORD" and prev.value == "function")
-            is_assign = nxt is not None and nxt.kind == "OP" and nxt.value == "="
-            if not is_member and not is_def and not is_assign and nxt is not None:
-                if nxt.kind == "STRING":
-                    if (lit := luau_lex.unquote_string(nxt.value)) is not None:
-                        str_reqs.append(lit)
-                    i += 2
-                    continue
-                if nxt.kind == "OP" and nxt.value == "(":
-                    close = luau_lex.matching_close(tokens, i + 1, "(", ")")
-                    if close is not None and close > i + 2:
-                        if close == i + 3 and tokens[i + 2].kind == "STRING":
-                            if (lit := luau_lex.unquote_string(tokens[i + 2].value)) is not None:
-                                str_reqs.append(lit)
-                        else:
-                            if (parsed := _parse_instance_chain(tokens, i + 2, close, bindings)) is not None:
-                                chain_reqs.append(parsed)
-                        i = close + 1
-                        continue
-                # Handle `pcall(require, ...)`
-                if (
-                    prev is not None
-                    and prev.kind == "OP"
-                    and prev.value == ","
-                    and nxt.kind == "OP"
-                    and nxt.value == ","
-                    and i + 2 < n
-                ):
-                    arg_start = i + 2
-                    if tokens[arg_start].kind == "STRING":
-                        if (lit := luau_lex.unquote_string(tokens[arg_start].value)) is not None:
-                            str_reqs.append(lit)
-                        i = arg_start + 1
-                        continue
-                    # Find closing `,` or `)` of outer `pcall(...)`
-                    depth = 0
-                    arg_end = arg_start
-                    while arg_end < n:
-                        t = tokens[arg_end]
-                        if t.kind == "OP":
-                            if t.value in ("(", "[", "{"):
-                                depth += 1
-                            elif t.value in (")", "]", "}"):
-                                if depth == 0:
-                                    break
-                                depth -= 1
-                            elif t.value == "," and depth == 0:
-                                break
-                        arg_end += 1
-                    if arg_end > arg_start:
-                        if (parsed := _parse_instance_chain(tokens, arg_start, arg_end, bindings)) is not None:
-                            chain_reqs.append(parsed)
-                        i = arg_end
-                        continue
-        i += 1
-
+    if isinstance(raw_chains, list):
+        for entry in raw_chains:
+            if isinstance(entry, dict):
+                rk = entry.get("root")
+                segs = entry.get("segments")
+                if isinstance(rk, str) and isinstance(segs, list):
+                    chain_reqs.append((rk, [str(p) for p in segs]))
     return str_reqs, chain_reqs
+
+
+def extract_requires(
+    source: str,
+    *,
+    ast_data: dict[str, object] | None = None,
+) -> tuple[list[str], list[tuple[str, list[str]]]]:
+    """Extract `(string_requires, instance_chain_requires)` from Luau `source` via Ouro AST."""
+    data = ast_data if ast_data is not None else ouro_ast.analyze_one(source)
+    return _requires_from_ast(data)
 
 
 @dataclass
@@ -841,6 +596,10 @@ def build_graph(
     seen_rels: set[str] = set()
 
     luau_files = _iter_luau_files(root_resolved) if files is None else [Path(f).resolve() for f in files]
+    resolved_reqs: list[tuple[Path, str, list[str], list[tuple[str, list[str]]]]] = []
+    pending_files: list[tuple[Path, str, object, str]] = []
+    pending_sources: dict[str, str] = {}
+
     for file_path in luau_files:
         rel = _rel_if_inside(file_path, root_resolved)
         if rel is None:
@@ -849,8 +608,6 @@ def build_graph(
         graph.forward.setdefault(rel, set())
         graph.reverse.setdefault(rel, set())
 
-        str_reqs: list[str]
-        chain_reqs: list[tuple[str, list[str]]]
         cached = files_cache.get(rel) if use_cache else None
         st = None
         if use_cache:
@@ -872,12 +629,19 @@ def build_graph(
                 for c in cached["chain_reqs"]
                 if isinstance(c, (list, tuple)) and len(c) == 2 and isinstance(c[1], (list, tuple))
             ]
+            resolved_reqs.append((file_path, rel, str_reqs, chain_reqs))
         else:
             try:
                 source = file_path.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
-            str_reqs, chain_reqs = extract_requires(source)
+            pending_files.append((file_path, rel, st, source))
+            pending_sources[rel] = source
+
+    if pending_sources:
+        ast_by_rel = ouro_ast.analyze_batch(pending_sources)
+        for file_path, rel, st, source in pending_files:
+            str_reqs, chain_reqs = extract_requires(source, ast_data=ast_by_rel[rel])
             if use_cache and st is not None:
                 files_cache[rel] = {
                     "mtime_ns": st.st_mtime_ns,
@@ -886,7 +650,9 @@ def build_graph(
                     "chain_reqs": [[rk, list(parts)] for rk, parts in chain_reqs],
                 }
                 cache_dirty = True
+            resolved_reqs.append((file_path, rel, str_reqs, chain_reqs))
 
+    for file_path, rel, str_reqs, chain_reqs in resolved_reqs:
         if not str_reqs and not chain_reqs:
             continue
         if str_reqs:

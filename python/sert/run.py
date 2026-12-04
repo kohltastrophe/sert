@@ -24,8 +24,8 @@ from sert import (
     config as config_mod,
     coverage as coverage_mod,
     graph as graph_mod,
-    luau_lex,
     markers as markers_mod,
+    ouro_ast,
     snapshots as snapshots_mod,
 )
 from sert.util import (
@@ -288,15 +288,19 @@ def entry_command(
     return [binary, *flags, entry, *(["-a", *program_args] if program_args else [])]
 
 
-def wrap_luau_source(source: str, prelude: str = "") -> str:
+def wrap_luau_source(
+    source: str,
+    prelude: str = "",
+    *,
+    ast_data: dict[str, object] | None = None,
+) -> str:
     """Wrap a Luau module into a lexical `_ENV` factory (`function(_ENV, ...)`) with ZERO `setfenv`/`getfenv`,
     preserving all leading `--!` directives and keeping original line numbers `1..N` unchanged."""
     if source.startswith("#!"):
         source = "--" + source[2:]
-    tokens = luau_lex.tokenize(source, include_comments=False)
-    used = sorted(
-        (luau_lex.referenced_identifiers(tokens) - luau_lex.type_function_identifiers(tokens)) & ENV_GLOBAL_SET
-    )
+    data = ast_data if ast_data is not None else ouro_ast.analyze_one(source)
+    raw_globals = data.get("globals")
+    used = sorted((set(str(g) for g in raw_globals) if isinstance(raw_globals, list) else set()) & ENV_GLOBAL_SET)
     if used:
         lhs = ", ".join(used)
         rhs = ", ".join(f"_ENV.{name}" for name in used)
@@ -304,12 +308,13 @@ def wrap_luau_source(source: str, prelude: str = "") -> str:
     else:
         binding = ""
     wrapper_open = f"{LEXICAL_MARKER} {binding}{prelude}"
-    offset = luau_lex.first_code_offset(source)
-    if offset >= len(source):
+    raw_bytes = source.encode("utf-8")
+    offset = int(data.get("firstCodeOffset", 0))
+    if offset >= len(raw_bytes):
         # Empty or comment-only module
         sep = "" if not source or source.endswith("\n") else "\n"
         return f"{source}{sep}{wrapper_open}return nil end\n"
-    return f"{source[:offset]}{wrapper_open}{source[offset:]}\nend\n"
+    return (raw_bytes[:offset] + wrapper_open.encode("utf-8") + raw_bytes[offset:] + b"\nend\n").decode("utf-8")
 
 
 def _require_spec_for_lexical(rel_posix: str) -> str:
@@ -626,6 +631,7 @@ def stage_project(root: Path | config_mod.Config, project_rel: str | None = None
             }
     manifest_dirty = False
     staged_files: dict[str, Path] = {}
+    pending_writes: list[tuple[str, Path, os.stat_result, str]] = []
 
     def register_file(file_path: Path) -> str:
         nonlocal manifest_dirty
@@ -651,12 +657,11 @@ def stage_project(root: Path | config_mod.Config, project_rel: str | None = None
                 if LEXICAL_MARKER not in head or "setfenv" in head or "__SERT_MUTANT" in head:
                     needs_write = True
             if needs_write:
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_text(
-                    wrap_luau_source(resolved.read_text(encoding="utf-8", errors="replace")),
-                    encoding="utf-8",
-                )
-                dest_st = dest.stat()
+                src_text = resolved.read_text(encoding="utf-8", errors="replace")
+                if src_text.startswith("#!"):
+                    src_text = "--" + src_text[2:]
+                pending_writes.append((rel, dest, src_st, src_text))
+                return rel
             if dest_st is not None:
                 new_meta = [src_st.st_mtime_ns, src_st.st_size, dest_st.st_mtime_ns, dest_st.st_size]
                 if manifest_files.get(rel) != new_meta:
@@ -769,6 +774,19 @@ def stage_project(root: Path | config_mod.Config, project_rel: str | None = None
             active_projects.discard(resolved_proj)
 
     root_tree = parse_rojo_project(project_path)
+    if pending_writes:
+        ast_by_rel = ouro_ast.analyze_batch({rel: src_text for rel, _, _, src_text in pending_writes})
+        for rel, dest, src_st, src_text in pending_writes:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(
+                wrap_luau_source(src_text, ast_data=ast_by_rel[rel]),
+                encoding="utf-8",
+            )
+            dest_st = dest.stat()
+            new_meta = [src_st.st_mtime_ns, src_st.st_size, dest_st.st_mtime_ns, dest_st.st_size]
+            if manifest_files.get(rel) != new_meta:
+                manifest_files[rel] = new_meta
+                manifest_dirty = True
     for existing in sorted(lexical_dir.rglob("*"), reverse=True):
         if existing.is_file() and existing.relative_to(lexical_dir).as_posix() not in staged_files:
             existing.unlink()
@@ -834,39 +852,34 @@ def _sert_datatypes_require_target(root: Path) -> str | None:
     return None
 
 
-def _rewrite_relative_requires_same_line(source: str, orig_file: Path, staged_file: Path) -> str:
+def _rewrite_relative_requires_same_line(
+    source: str,
+    orig_file: Path,
+    staged_file: Path,
+    *,
+    ast_data: dict[str, object] | None = None,
+) -> str:
     """Rewrite relative string `require("./...")` / `require("../...")` / `require("@self/...")` in a staged
     0-return spec file so they resolve to the exact original module without shifting any line numbers."""
-    tokens = luau_lex.tokenize(source, include_comments=False)
-    edits: list[tuple[int, int, str]] = []
-    n = len(tokens)
+    data = ast_data if ast_data is not None else ouro_ast.analyze_one(source)
+    raw_reqs = data.get("relativeRequires")
+    if not isinstance(raw_reqs, list) or not raw_reqs:
+        return source
+    raw_bytes = source.encode("utf-8")
+    edits: list[tuple[int, int, bytes]] = []
     orig_is_init = orig_file.name in ("init.luau", "init.lua")
     orig_anchor = orig_file.parent.parent if orig_is_init else orig_file.parent
     staged_anchor = staged_file.parent
 
-    for i, tok in enumerate(tokens):
-        if tok.kind != "IDENT" or tok.value != "require":
+    for item in raw_reqs:
+        if not isinstance(item, dict):
             continue
-        if i > 0 and tokens[i - 1].kind == "OP" and tokens[i - 1].value in (".", ":"):
+        start = int(item["start"])
+        finish = int(item["finish"])
+        inner = str(item["value"])
+        raw_lit = raw_bytes[start:finish]
+        if b"\n" in raw_lit:
             continue
-        str_tok: luau_lex.Token | None = None
-        if i + 1 < n and tokens[i + 1].kind == "STRING":
-            str_tok = tokens[i + 1]
-        elif (
-            i + 3 < n
-            and tokens[i + 1].kind == "OP"
-            and tokens[i + 1].value == "("
-            and tokens[i + 2].kind == "STRING"
-            and tokens[i + 3].kind == "OP"
-            and tokens[i + 3].value == ")"
-        ):
-            str_tok = tokens[i + 2]
-        if str_tok is None or str_tok.line != tok.line:
-            continue
-        raw_lit = str_tok.value
-        if len(raw_lit) < 2 or raw_lit[0] not in ('"', "'") or "\n" in raw_lit:
-            continue
-        inner = raw_lit[1:-1]
         if inner.startswith("@self/"):
             target = (orig_file.parent / inner[len("@self/") :]).resolve()
         elif inner.startswith(("./", "../")):
@@ -876,21 +889,29 @@ def _rewrite_relative_requires_same_line(source: str, orig_file: Path, staged_fi
         rel = os.path.relpath(target, staged_anchor).replace("\\", "/")
         if not rel.startswith(("./", "../")):
             rel = "./" + rel
-        edits.append((str_tok.start, str_tok.end, luau_string(rel)))
+        edits.append((start, finish, luau_string(rel).encode("utf-8")))
 
     if not edits:
         return source
-    parts: list[str] = []
+    edits.sort(key=lambda e: e[0])
+    parts: list[bytes] = []
     last = 0
     for start, end, repl in edits:
-        parts.append(source[last:start])
+        if start < last:
+            continue
+        parts.append(raw_bytes[last:start])
         parts.append(repl)
         last = end
-    parts.append(source[last:])
-    return "".join(parts)
+    parts.append(raw_bytes[last:])
+    return b"".join(parts).decode("utf-8")
 
 
-def stage_zero_return_luau(root: Path, rel_posix: str) -> str:
+def stage_zero_return_luau(
+    root: Path,
+    rel_posix: str,
+    *,
+    ast_data: dict[str, object] | None = None,
+) -> str:
     """Return the require path from `.sert/run.luau` for `rel_posix`. If the file has no top-level `return`
     or has a dotfile component (such as `.config.luau`) that Luau's string `require` refuses directly,
     stage a line-preserving copy under `.sert/stage/specs/`."""
@@ -898,13 +919,14 @@ def stage_zero_return_luau(root: Path, rel_posix: str) -> str:
     source = src_path.read_text(encoding="utf-8", errors="replace")
     parts = [p for p in rel_posix.split("/") if p]
     has_dot = any(p.startswith(".") for p in parts)
-    has_ret = luau_lex.has_top_level_return(source)
+    data = ast_data if ast_data is not None else ouro_ast.analyze_one(source, file_path=rel_posix)
+    has_ret = bool(data.get("hasTopLevelReturn", False))
     if has_ret and not has_dot:
         return "../" + _strip_luau_ext(rel_posix)
 
     staged_rel = "/".join(("__dot_" + p[1:]) if p.startswith(".") else p for p in parts)
     staged_path = root / ".sert" / "stage" / "specs" / staged_rel
-    rewritten = _rewrite_relative_requires_same_line(source, src_path.resolve(), staged_path.resolve())
+    rewritten = _rewrite_relative_requires_same_line(source, src_path.resolve(), staged_path.resolve(), ast_data=data)
     if has_ret:
         staged_text = rewritten
     else:
@@ -1062,23 +1084,35 @@ def write_spec_runner(
     ]
 
     seen_setups: set[str] = set()
+    ordered_setups: list[str] = []
     if setup:
         if not (root / setup).is_file():
             raise SertError(f"[test].setup: {setup} not found")
         srel = posix(root / setup, root)
         seen_setups.add(srel)
-        req_s = stage_zero_return_luau(root, srel)
-        lines.append(f"spec({luau_string(srel)}, function() return require({luau_string(req_s)}) end, true)")
+        ordered_setups.append(srel)
 
     for cfg_rel in discover_directory_configs(root, spec_rels):
         if cfg_rel in seen_setups:
             continue
         seen_setups.add(cfg_rel)
-        req_c = stage_zero_return_luau(root, cfg_rel)
-        lines.append(f"spec({luau_string(cfg_rel)}, function() return require({luau_string(req_c)}) end, true)")
+        ordered_setups.append(cfg_rel)
+
+    # Pre-analyze all setups and specs in one batched Ouro worker call.
+    batch_sources: dict[str, str] = {}
+    for rel in (*ordered_setups, *spec_rels):
+        if rel not in batch_sources:
+            p = root / rel
+            if p.is_file():
+                batch_sources[rel] = p.read_text(encoding="utf-8", errors="replace")
+    ast_by_rel = ouro_ast.analyze_batch(batch_sources) if batch_sources else {}
+
+    for srel in ordered_setups:
+        req_s = stage_zero_return_luau(root, srel, ast_data=ast_by_rel.get(srel))
+        lines.append(f"spec({luau_string(srel)}, function() return require({luau_string(req_s)}) end, true)")
 
     for rel in spec_rels:
-        req_spec = stage_zero_return_luau(root, rel)
+        req_spec = stage_zero_return_luau(root, rel, ast_data=ast_by_rel.get(rel))
         lines.append(f"spec({luau_string(rel)}, function() return require({luau_string(req_spec)}) end)")
 
     lines += ["return sert.run(options)", ""]
@@ -2317,45 +2351,22 @@ def _norm_spec_rel(root: Path, raw: str) -> str:
     return coverage_mod.norm(raw, root)
 
 
-def _spec_file_snapshot_info(path: Path) -> tuple[int, set[str]]:
+def _spec_file_snapshot_info(
+    path: Path,
+    *,
+    ast_data: dict[str, object] | None = None,
+) -> tuple[int, set[str]]:
     """Return `(snapshot_call_count, literal_string_names)` for a spec file."""
-    try:
-        source = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return 0, set()
-    tokens = luau_lex.tokenize(source, include_comments=False)
-    calls = 0
-    names: set[str] = set()
-    n = len(tokens)
-    for i, tok in enumerate(tokens):
-        if tok.kind == "IDENT" and tok.value == "snapshot":
-            # Exclude declarations (`function snapshot`, `function M.snapshot`, `function M:snapshot`).
-            head = i
-            while (
-                head >= 2
-                and tokens[head - 1].kind == "OP"
-                and tokens[head - 1].value in (".", ":")
-                and tokens[head - 2].kind == "IDENT"
-            ):
-                head -= 2
-            if head > 0 and tokens[head - 1].kind == "KEYWORD" and tokens[head - 1].value == "function":
-                continue
-            if i + 1 < n and tokens[i + 1].kind == "OP" and tokens[i + 1].value == "(":
-                calls += 1
-                j = i + 2
-                depth = 1
-                arg_idx = 0
-                while j < n and depth > 0:
-                    cur = tokens[j]
-                    if cur.kind == "OP" and cur.value in ("(", "[", "{"):
-                        depth += 1
-                    elif cur.kind == "OP" and cur.value in (")", "]", "}"):
-                        depth -= 1
-                    elif depth == 1 and cur.kind == "OP" and cur.value == ",":
-                        arg_idx += 1
-                        if arg_idx == 1 and j + 1 < n and tokens[j + 1].kind == "STRING":
-                            names.add(snapshots_mod._decode_luau_string_token(tokens[j + 1].value))
-                    j += 1
+    if ast_data is None:
+        try:
+            source = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return 0, set()
+        ast_data = ouro_ast.analyze_one(source, file_path=str(path))
+    raw_count = ast_data.get("snapCount")
+    raw_names = ast_data.get("snapNames")
+    calls = int(raw_count) if isinstance(raw_count, int) else 0
+    names = {str(n) for n in raw_names} if isinstance(raw_names, list) else set()
     return calls, names
 
 
@@ -2397,11 +2408,21 @@ def _collect_snapshot_prune_set(
             ev_stem = snapshots_mod.spec_stem(str(ev["file"]), root)
             event_keys_by_stem.setdefault(ev_stem, set()).add(str(ev["key"]))
 
+    prune_sources: dict[str, str] = {}
+    for stem in existing:
+        if stem in stem_to_spec and stem in tests_by_stem:
+            spec_path = stem_to_spec[stem]
+            try:
+                prune_sources[stem] = spec_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                pass
+    prune_ast = ouro_ast.analyze_batch(prune_sources) if prune_sources else {}
+
     for stem, bucket in existing.items():
         if stem not in stem_to_spec or stem not in tests_by_stem:
             continue
         spec_path = stem_to_spec[stem]
-        snap_calls, literal_names = _spec_file_snapshot_info(spec_path)
+        snap_calls, literal_names = _spec_file_snapshot_info(spec_path, ast_data=prune_ast.get(stem))
         active_tests = tests_by_stem[stem]
         seen_events = event_keys_by_stem.get(stem, set())
         for snap_key in bucket:

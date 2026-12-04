@@ -54,14 +54,24 @@ class LockAndPackTest(Case):
             self.assertIn("wally.toml", names)
             self.assertIn("pesde.toml", names)
             self.assertFalse(any(n.endswith(".py") for n in names))
+            self.assertFalse(any("_ouro" in n or "_ast" in n for n in names))
             import tomllib
             wally = tomllib.loads(zf.read("wally.toml").decode("utf-8"))
             pesde = tomllib.loads(zf.read("pesde.toml").decode("utf-8"))
             self.assertEqual((wally["package"]["version"], pesde["version"]), (VERSION, VERSION))
 
         with zipfile.ZipFile(out1 / pyz_name) as zf:
+            pyz_names = zf.namelist()
             self.assertEqual(zf.read(pack.STUB_ENTRY), (REPO / "tools" / "sert.py").read_bytes())
-            self.assertIn("__main__.py", zf.namelist())
+            self.assertIn("__main__.py", pyz_names)
+            self.assertIn("sert/_ouro/Parser.luau", pyz_names)
+            self.assertIn("sert/_ouro/UPSTREAM.json", pyz_names)
+            self.assertIn("sert/_ast/worker.luau", pyz_names)
+            self.assertIn("sert/_ast/stage_extract.luau", pyz_names)
+            self.assertIn("sert/_ast/graph_extract.luau", pyz_names)
+            self.assertIn("sert/_ast/audit_extract.luau", pyz_names)
+            self.assertNotIn("sert/luau_lex.py", pyz_names)
+            self.assertFalse(any("Compiler" in n or "Bytecode" in n or "/VM/" in n for n in pyz_names))
 
     def test_lock_roundtrip_tamper_rejection_and_rokit_pin(self) -> None:
         root = self.project('[sert]\nversion = "0.1.0"\n')

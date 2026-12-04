@@ -6,8 +6,8 @@ from pathlib import Path
 import re
 
 from sert import coverage as coverage_mod
-from sert import luau_lex
-from sert.util import luau_string, posix, write_atomic
+from sert import ouro_ast
+from sert.util import luau_string, posix, warn, write_atomic
 
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 _SPEC_SUFFIX_RE = re.compile(r"(?:\.spec)?\.luau?$|\.spec$", re.IGNORECASE)
@@ -36,8 +36,107 @@ def format_luau_snapshot_literal(actual: str) -> str:
         eq_count += 1
 
 
+_SIMPLE_ESCAPES = {
+    "a": "\a",
+    "b": "\b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "v": "\v",
+    "\\": "\\",
+    '"': '"',
+    "'": "'",
+    "\n": "\n",
+}
+
+
+def _match_long_open(text: str, pos: int) -> int | None:
+    n = len(text)
+    if pos >= n or text[pos] != "[":
+        return None
+    j = pos + 1
+    while j < n and text[j] == "=":
+        j += 1
+    if j < n and text[j] == "[":
+        return j - pos - 1
+    return None
+
+
+def _unquote_luau_string(raw: str) -> str | None:
+    if len(raw) < 2:
+        return None
+    if raw[0] == "[":
+        eq = _match_long_open(raw, 0)
+        if eq is None:
+            return None
+        closer = "]" + ("=" * eq) + "]"
+        if not raw.endswith(closer):
+            return None
+        body = raw[eq + 2 : -len(closer)]
+        if body.startswith("\r\n"):
+            body = body[2:]
+        elif body.startswith("\n"):
+            body = body[1:]
+        return body.replace("\r\n", "\n")
+    quote = raw[0]
+    if quote not in ('"', "'") or raw[-1] != quote:
+        return None
+    out: list[str] = []
+    i = 1
+    end = len(raw) - 1
+    while i < end:
+        ch = raw[i]
+        if ch != "\\":
+            out.append(ch)
+            i += 1
+            continue
+        i += 1
+        if i >= end:
+            return None
+        esc = raw[i]
+        if esc in _SIMPLE_ESCAPES:
+            out.append(_SIMPLE_ESCAPES[esc])
+            i += 1
+        elif esc == "\r":
+            out.append("\n")
+            i += 2 if i + 1 < end and raw[i + 1] == "\n" else 1
+        elif esc == "z":
+            i += 1
+            while i < end and raw[i] in " \t\r\n\f\v":
+                i += 1
+        elif esc == "x" and i + 2 < end:
+            try:
+                out.append(chr(int(raw[i + 1 : i + 3], 16)))
+            except ValueError:
+                return None
+            i += 3
+        elif esc == "u" and i + 1 < end and raw[i + 1] == "{":
+            close = raw.find("}", i + 2, end)
+            if close == -1:
+                return None
+            try:
+                out.append(chr(int(raw[i + 2 : close], 16)))
+            except ValueError:
+                return None
+            i = close + 1
+        elif esc.isdigit():
+            j = i
+            while j < end and j < i + 3 and raw[j].isdigit():
+                j += 1
+            code = int(raw[i:j])
+            if code > 255:
+                return None
+            out.append(chr(code))
+            i = j
+        else:
+            out.append(esc)
+            i += 1
+    return "".join(out)
+
+
 def _decode_luau_string_token(raw: str) -> str:
-    decoded = luau_lex.unquote_string(raw)
+    decoded = _unquote_luau_string(raw)
     return raw if decoded is None else decoded
 
 
@@ -105,93 +204,6 @@ def _resolve_root_file(root: Path, raw_file: str, *, glob_tail: bool = True) -> 
     return None
 
 
-def _is_function_decl(tokens: list[luau_lex.Token], ident_idx: int) -> bool:
-    idx = ident_idx - 1
-    while idx >= 1 and tokens[idx].kind == "OP" and tokens[idx].value in (".", ":"):
-        if tokens[idx - 1].kind != "IDENT":
-            return False
-        idx -= 2
-    return idx >= 0 and tokens[idx].kind == "KEYWORD" and tokens[idx].value == "function"
-
-
-def _find_lparen(tokens: list[luau_lex.Token], ident_idx: int) -> int | None:
-    idx = ident_idx + 1
-    n = len(tokens)
-    if idx < n and tokens[idx].is_type_angle and tokens[idx].value == "<":
-        depth = 1
-        idx += 1
-        while idx < n and depth > 0:
-            tok = tokens[idx]
-            if tok.is_type_angle:
-                if tok.value == "<":
-                    depth += 1
-                elif tok.value in (">", ">>", ">>>"):
-                    depth -= len(tok.value)
-            idx += 1
-    if idx < n and tokens[idx].kind == "OP" and tokens[idx].value == "(":
-        return idx
-    return None
-
-
-def _scan_call_args(tokens: list[luau_lex.Token], lparen_idx: int) -> tuple[list[tuple[int, int]], int] | None:
-    """Return ``(args_token_ranges, rparen_idx)`` for a call starting at *lparen_idx*."""
-    n = len(tokens)
-    depth = 0
-    angle_depth = 0
-    args: list[tuple[int, int]] = []
-    arg_start: int | None = None
-    idx = lparen_idx + 1
-
-    while idx < n:
-        tok = tokens[idx]
-        if depth == 0 and angle_depth == 0:
-            if tok.kind == "OP" and tok.value == ")":
-                if arg_start is not None:
-                    args.append((arg_start, idx - 1))
-                return args, idx
-            if tok.kind == "OP" and tok.value == ",":
-                if arg_start is not None:
-                    args.append((arg_start, idx - 1))
-                    arg_start = None
-                idx += 1
-                continue
-            if arg_start is None:
-                arg_start = idx
-
-        if tok.kind == "INTERP_BEGIN" or (tok.kind == "OP" and tok.value in ("(", "[", "{")):
-            depth += 1
-        elif tok.kind == "INTERP_END" or (tok.kind == "OP" and tok.value in (")", "]", "}")):
-            if depth > 0:
-                depth -= 1
-        elif tok.is_type_angle:
-            if tok.value == "<":
-                angle_depth += 1
-            elif angle_depth > 0 and tok.value in (">", ">>", ">>>"):
-                angle_depth = max(0, angle_depth - len(tok.value))
-
-        idx += 1
-    return None
-
-
-def _inline_calls_by_line(tokens: list[luau_lex.Token]) -> dict[int, list[tuple[int, int, list[tuple[int, int]]]]]:
-    """Map line -> list of ``(ident_idx, lparen_idx, args)`` for ``inlineSnapshot(...)`` calls."""
-    by_line: dict[int, list[tuple[int, int, list[tuple[int, int]]]]] = {}
-    for idx, tok in enumerate(tokens):
-        if tok.kind != "IDENT" or tok.value != "inlineSnapshot":
-            continue
-        if _is_function_decl(tokens, idx):
-            continue
-        lparen_idx = _find_lparen(tokens, idx)
-        if lparen_idx is None:
-            continue
-        scanned = _scan_call_args(tokens, lparen_idx)
-        if scanned is None:
-            continue
-        args, _rparen_idx = scanned
-        by_line.setdefault(tok.line, []).append((idx, lparen_idx, args))
-    return by_line
-
-
 def apply_inline_updates(root: Path, events: list[dict]) -> list[dict]:
     """Patch ``inlineSnapshot(...)`` calls in source files from runner snapshot events.
 
@@ -215,19 +227,41 @@ def apply_inline_updates(root: Path, events: list[dict]) -> list[dict]:
             continue
         grouped.setdefault(target, {})[(line, ordinal)] = ev
 
-    records: list[dict] = []
-    for path in sorted(grouped):
-        source = path.read_bytes().decode("utf-8", errors="replace")
-        tokens = luau_lex.tokenize(source, include_comments=False)
-        calls_by_line = _inline_calls_by_line(tokens)
-        rel_file = posix(path, root.resolve())
+    if not grouped:
+        return []
 
-        edits: list[tuple[int, int, str, dict]] = []
+    root_resolved = root.resolve()
+    paths_ordered = sorted(grouped)
+    sources_by_key: dict[str, str] = {}
+    raw_by_path: dict[Path, tuple[str, bytes, str]] = {}
+    for path in paths_ordered:
+        rel_file = posix(path, root_resolved)
+        source = path.read_bytes().decode("utf-8", errors="replace")
+        raw_bytes = source.encode("utf-8")
+        raw_by_path[path] = (rel_file, raw_bytes, source)
+        sources_by_key[rel_file] = source
+
+    ast_by_key = ouro_ast.analyze_batch(sources_by_key)
+
+    records: list[dict] = []
+    for path in paths_ordered:
+        rel_file, raw_bytes, source = raw_by_path[path]
+        ast_data = ast_by_key[rel_file]
+        if not ast_data.get("ok", True):
+            warn(f"snapshots: skipping inline update ({ouro_ast.format_diagnostics(rel_file, ast_data)})")
+            continue
+
+        calls_by_line: dict[int, list[list[dict]]] = {}
+        for call in ast_data.get("inlineSnapshots") or ():
+            if isinstance(call, dict) and isinstance(call.get("line"), int) and isinstance(call.get("args"), list):
+                calls_by_line.setdefault(call["line"], []).append(call["args"])
+
+        edits: list[tuple[int, int, bytes, dict]] = []
         for (line, ordinal), ev in grouped[path].items():
             line_calls = calls_by_line.get(line)
             if not line_calls or ordinal > len(line_calls):
                 continue
-            _ident_idx, _lparen_idx, args = line_calls[ordinal - 1]
+            args = line_calls[ordinal - 1]
             if not args:
                 continue
 
@@ -236,16 +270,17 @@ def apply_inline_updates(root: Path, events: list[dict]) -> list[dict]:
             literal = format_luau_snapshot_literal(actual)
 
             if len(args) == 1:
-                insert_at = tokens[args[0][1]].end
+                insert_at = int(args[0]["finish"])
                 span = (insert_at, insert_at)
-                replacement = f", {literal}"
+                replacement = f", {literal}".encode("utf-8")
                 action = "created"
             else:
-                arg2_start = tokens[args[1][0]].start
-                arg2_end = tokens[args[1][1]].end
+                arg2 = args[1]
+                arg2_start = int(arg2["start"])
+                arg2_end = int(arg2["finish"])
                 span = (arg2_start, arg2_end)
-                replacement = literal
-                arg2_is_nil = args[1][0] == args[1][1] and tokens[args[1][0]].value == "nil"
+                replacement = literal.encode("utf-8")
+                arg2_is_nil = bool(arg2.get("isNil", False))
                 action = "created" if previous is None or arg2_is_nil else "updated"
 
             record = {
@@ -262,9 +297,9 @@ def apply_inline_updates(root: Path, events: list[dict]) -> list[dict]:
         if not edits:
             continue
 
-        # Sort descending by (start, end) so earlier character offsets remain untouched.
+        # Sort descending by (start, end) so earlier byte offsets remain untouched.
         edits.sort(key=lambda item: (item[0], item[1]), reverse=True)
-        patched = source
+        patched = raw_bytes
         last_start = len(patched) + 1
         for start, end, replacement, record in edits:
             if end > last_start:
@@ -273,8 +308,8 @@ def apply_inline_updates(root: Path, events: list[dict]) -> list[dict]:
             last_start = start
             records.append(record)
 
-        if patched != source:
-            write_atomic(path, patched.encode("utf-8"))
+        if patched != raw_bytes:
+            write_atomic(path, patched)
 
     records.sort(key=lambda r: (r["file"], r["line"], r["key_or_ordinal"]))
     return records
@@ -307,45 +342,97 @@ def snapshot_path_for(root: Path, file_path: str) -> Path:
     return Path(root) / "test" / "__snapshots__" / f"{stem}.snap"
 
 
+def _scan_snap_tokens(text: str) -> list[tuple[str, str]]:
+    """Minimal scanner for `.snap` files (`exports["k"] = <lit>` and legacy `snapshot "k" = <lit>`)."""
+    tokens: list[tuple[str, str]] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch in " \t\r\n\f\v":
+            i += 1
+            continue
+        if ch == "-" and i + 1 < n and text[i + 1] == "-":
+            eq = _match_long_open(text, i + 2)
+            if eq is not None:
+                closer = "]" + ("=" * eq) + "]"
+                end = text.find(closer, i + 2 + eq + 2)
+                i = n if end == -1 else end + len(closer)
+            else:
+                nl = text.find("\n", i + 2)
+                i = n if nl == -1 else nl + 1
+            continue
+        if ch in ('"', "'"):
+            j = i + 1
+            while j < n:
+                if text[j] == "\\":
+                    j += 2
+                elif text[j] == ch:
+                    j += 1
+                    break
+                else:
+                    j += 1
+            tokens.append(("STRING", text[i:j]))
+            i = j
+            continue
+        if ch == "[":
+            eq = _match_long_open(text, i)
+            if eq is not None:
+                closer = "]" + ("=" * eq) + "]"
+                end = text.find(closer, i + eq + 2)
+                j = n if end == -1 else end + len(closer)
+                tokens.append(("STRING", text[i:j]))
+                i = j
+                continue
+            tokens.append(("OP", "["))
+            i += 1
+            continue
+        if ch in ("]", "="):
+            tokens.append(("OP", ch))
+            i += 1
+            continue
+        if ch.isalpha() or ch == "_":
+            j = i + 1
+            while j < n and (text[j].isalnum() or text[j] == "_"):
+                j += 1
+            tokens.append(("IDENT", text[i:j]))
+            i = j
+            continue
+        i += 1
+    return tokens
+
+
 def _parse_snap_file(path: Path) -> dict[str, str]:
     text = path.read_bytes().decode("utf-8", errors="replace")
-    tokens = luau_lex.tokenize(text, include_comments=False)
+    tokens = _scan_snap_tokens(text)
     entries: dict[str, str] = {}
     i = 0
     n = len(tokens)
     while i < n:
-        tok = tokens[i]
+        kind, val = tokens[i]
         # `exports["key"] = <literal>` or `snapshot "key" = <literal>`
         if (
-            tok.kind == "IDENT"
-            and tok.value == "exports"
+            kind == "IDENT"
+            and val == "exports"
             and i + 5 < n
-            and tokens[i + 1].kind == "OP"
-            and tokens[i + 1].value == "["
-            and tokens[i + 2].kind == "STRING"
-            and tokens[i + 3].kind == "OP"
-            and tokens[i + 3].value == "]"
-            and tokens[i + 4].kind == "OP"
-            and tokens[i + 4].value == "="
-            and tokens[i + 5].kind == "STRING"
+            and tokens[i + 1] == ("OP", "[")
+            and tokens[i + 2][0] == "STRING"
+            and tokens[i + 3] == ("OP", "]")
+            and tokens[i + 4] == ("OP", "=")
+            and tokens[i + 5][0] == "STRING"
         ):
-            key = _decode_luau_string_token(tokens[i + 2].value)
-            val = _decode_luau_string_token(tokens[i + 5].value)
-            entries[key] = val
+            entries[_decode_luau_string_token(tokens[i + 2][1])] = _decode_luau_string_token(tokens[i + 5][1])
             i += 6
             continue
         if (
-            tok.kind == "IDENT"
-            and tok.value == "snapshot"
+            kind == "IDENT"
+            and val == "snapshot"
             and i + 3 < n
-            and tokens[i + 1].kind == "STRING"
-            and tokens[i + 2].kind == "OP"
-            and tokens[i + 2].value == "="
-            and tokens[i + 3].kind == "STRING"
+            and tokens[i + 1][0] == "STRING"
+            and tokens[i + 2] == ("OP", "=")
+            and tokens[i + 3][0] == "STRING"
         ):
-            key = _decode_luau_string_token(tokens[i + 1].value)
-            val = _decode_luau_string_token(tokens[i + 3].value)
-            entries[key] = val
+            entries[_decode_luau_string_token(tokens[i + 1][1])] = _decode_luau_string_token(tokens[i + 3][1])
             i += 4
             continue
         i += 1

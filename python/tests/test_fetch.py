@@ -18,7 +18,7 @@ import zipfile
 from unittest import mock
 
 from helpers import REPO, Case, copy_sert_src, git_repo, have, sha, truncating_handler, zip_bytes
-from sert import LUAU_LSP, VERSION, config, fetch, lock, luau_lex, util
+from sert import LUAU_LSP, VERSION, config, fetch, lock, ouro_ast, util
 from sert.util import SertError, write_atomic
 
 SERT_ZIP = zip_bytes({"default.project.json": b"{}", "src/init.luau": b"return {}\n"})
@@ -271,9 +271,9 @@ class InitTest(Case):
         self.assertIn("luau", rokit_tools)
         self.assertIn("luau-lsp", rokit_tools)
 
-        # Starter spec is 0-return (`has_top_level_return` is False)
+        # Starter spec is 0-return (`hasTopLevelReturn` is False)
         starter_src = (bare / "test/example.spec.luau").read_text(encoding="utf-8")
-        self.assertFalse(luau_lex.has_top_level_return(starter_src))
+        self.assertFalse(ouro_ast.analyze_one(starter_src)["hasTopLevelReturn"])
 
         # Re-running init without --force writes nothing
         self.assertEqual(fetch.init(bare), [])

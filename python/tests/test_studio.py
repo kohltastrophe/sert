@@ -18,7 +18,7 @@ from unittest import mock
 
 import helpers
 from helpers import REPO
-from sert import cli, luau_lex, util
+from sert import cli, ouro_ast, util
 from sert.studio import driver, flake, markers, runscript, suites
 from sert.util import SertError
 
@@ -139,7 +139,7 @@ class SelectionAndZeroBoilerplateTest(unittest.TestCase):
 
             # Verify 0-return spec was staged with `return nil` while preserving line count
             staged_spec = (root / ".sert/studio-overlay/specs/test/Widget.spec.luau").read_text(encoding="utf-8")
-            self.assertTrue(luau_lex.has_top_level_return(staged_spec))
+            self.assertTrue(ouro_ast.analyze_one(staged_spec)["hasTopLevelReturn"])
 
     def test_help_never_executes_user_hooks(self):
         with tempfile.TemporaryDirectory() as tmp:

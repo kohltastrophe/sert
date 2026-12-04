@@ -1,4 +1,4 @@
-"""`sert mutate [paths...]`: zero-copy token-stream mutation testing over headless specs."""
+"""`sert mutate [paths...]`: zero-copy Ouro AST mutation testing over headless specs."""
 
 from __future__ import annotations
 
@@ -18,8 +18,9 @@ import subprocess
 import sys
 import threading
 import time
+from typing import Any
 
-from sert import VERSION, agent, config as config_mod, coverage as coverage_mod, fetch, graph, luau_lex, run as run_mod
+from sert import VERSION, agent, config as config_mod, coverage as coverage_mod, fetch, graph, ouro_ast, run as run_mod
 from sert.util import FAILED, SertError, annotate, as_list, interrupt, load_json, on_github_actions, strip_jsonc, step_summary, write_atomic
 
 LONG_OPEN = re.compile(r"\[(=*)\[")
@@ -74,68 +75,6 @@ _COSMETIC_PROP_RE = re.compile(
     r"Texture|TextureId|TextureID|MeshId|MeshType|Scale|Offset|Brightness|Range|Shadows|"
     r"LightEmission|LightInfluence|Lifetime|Rate|Speed|SpreadAngle|Drag|Acceleration|LockedToPart|CornerRadius)\b"
 )
-
-_BINARY_CONTINUATION_OPS = frozenset(
-    {
-        ".",
-        ":",
-        ",",
-        "(",
-        "[",
-        "{",
-        "=",
-        "+",
-        "-",
-        "*",
-        "/",
-        "//",
-        "%",
-        "^",
-        "..",
-        "==",
-        "~=",
-        "<",
-        "<=",
-        ">",
-        ">=",
-        "::",
-        "->",
-        "&",
-        "|",
-    }
-)
-_NEXT_CONTINUATION_OPS = frozenset(
-    {
-        ",",
-        ")",
-        "}",
-        "]",
-        "..",
-        "+",
-        "-",
-        "*",
-        "/",
-        "//",
-        "%",
-        "^",
-        "==",
-        "~=",
-        "<=",
-        ">=",
-        "<",
-        ">",
-        "::",
-        "->",
-        ".",
-        ":",
-        "(",
-        "{",
-        "[",
-        "&",
-        "|",
-    }
-)
-_OPERAND_END_OPS = frozenset({")", "]", "}"})
 
 
 @dataclass
@@ -354,332 +293,81 @@ def code_lines(text: str, keep_strings: bool = False) -> list[str]:
     return scan_lines(text, keep_strings=keep_strings)[0]
 
 
-# -- Token-stream type annotation & scope analysis -------------------------------------------------------------------
+# -- Ouro AST byte-span mutation engine ------------------------------------------------------------------------------
+
+_NEWLINE_RE = re.compile(r"\r\n|\r|\n")
+_BENIGN_TAIL_RE = re.compile(
+    r"(?:^select\s*\(\s*2\s*,|:(?:Connect|Once|Wait|Fire|Destroy)\s*\(|\bcleanup\s*\()"
+)
 
 
-_skip_balanced = luau_lex._skip_balanced
-_skip_type_angles = luau_lex._skip_type_angles
-_consume_type_expr = luau_lex._consume_type_expr
-_mark_type_tokens = luau_lex.mark_type_tokens
+def _wrap_trace(trace_key: int, stmt: str) -> str:
+    return f"if {SWITCH} == -1 then _SERT_M.h({trace_key}) end {stmt}"
 
 
-def _function_body_start(tokens: list[luau_lex.Token], fn_idx: int, in_type: list[bool]) -> int:
-    """Given `tokens[fn_idx]` == `KEYWORD('function')`, return the token index of the first token in its body."""
-    n = len(tokens)
-    j = fn_idx + 1
-    if j < n and tokens[j].kind == "IDENT":
-        j += 1
-        while j + 1 < n and tokens[j].kind == "OP" and tokens[j].value in (".", ":") and tokens[j + 1].kind == "IDENT":
-            j += 2
-    while j < n and in_type[j]:
-        j += 1
-    if j < n and tokens[j].kind == "OP" and tokens[j].value == "(":
-        j = _skip_balanced(tokens, j, "(", ")")
-    while j < n and in_type[j]:
-        j += 1
-    return j
+def _guard_token_fusion(left: bytes, right: bytes, replacement: str) -> str:
+    if not replacement:
+        return replacement
+    if replacement.startswith("-") and right.startswith(b"-"):
+        replacement = replacement + " "
+    if replacement[0].isalpha() and left and (chr(left[-1]).isalnum() or left[-1] == ord("_")):
+        replacement = " " + replacement
+    if replacement[-1].isalpha() and right and (chr(right[0]).isalnum() or right[0] == ord("_")):
+        replacement = replacement + " "
+    return replacement
 
 
-def _can_continue_from_prev(tokens: list[luau_lex.Token], first_idx: int, in_type: list[bool]) -> bool:
-    """Return True if `tokens[first_idx]` continues the expression from `tokens[first_idx - 1]` across lines."""
-    p = first_idx - 1
-    while p >= 0 and in_type[p]:
-        p -= 1
-    if p < 0:
-        return False
-    prev = tokens[p]
-    cur = tokens[first_idx]
-    if prev.kind == "OP" and (prev.value in _BINARY_CONTINUATION_OPS or prev.value in _COMPOUND_OPS):
-        return True
-    if prev.kind == "KEYWORD" and prev.value in (
-        "local",
-        "const",
-        "return",
-        "if",
-        "elseif",
-        "while",
-        "until",
-        "for",
-        "in",
-        "and",
-        "or",
-        "not",
-        "function",
-    ):
-        return True
-    # Postfix continuation across newline: `Builder\n{ ... }`, `f\n"str"`, `obj\n:Method()`, `fn\n(x)`
-    prev_was_type_angle = first_idx > 0 and tokens[first_idx - 1].kind == "OP" and tokens[first_idx - 1].value == ">" and tokens[first_idx - 1].is_type_angle
-    prev_is_callable = (
-        prev_was_type_angle
-        or prev.kind in ("IDENT", "STRING", "INTERP_FULL", "INTERP_END")
-        or (prev.kind == "OP" and prev.value in (")", "]"))
-    )
-    if prev_is_callable:
-        if cur.kind in ("STRING", "INTERP_FULL", "INTERP_BEGIN"):
-            return True
-        if cur.kind == "OP" and cur.value in ("(", "{", "[", ".", ":"):
-            return True
-    return False
+def _strip_comments_and_flatten(
+    raw: bytes,
+    start: int,
+    finish: int,
+    comments: list[list[int]],
+    splice: tuple[int, int, str] | None = None,
+) -> str:
+    """Return a single-line copy of `raw[start:finish]` with comments removed and an optional sub-span replaced."""
+    sub_edits: list[tuple[int, int, bytes]] = []
+    es = ee = -1
+    if splice is not None:
+        es, ee, repl = splice
+        left = raw[start:es]
+        right = raw[ee:finish]
+        repl = _guard_token_fusion(left, right, repl)
+        sub_edits.append((es - start, ee - start, repl.encode("utf-8")))
 
-
-def _continues_onto_next(tokens: list[luau_lex.Token], last_idx: int, in_type: list[bool], in_if_expr: bool = False) -> bool:
-    """Return True if `tokens[last_idx]` continues onto `tokens[last_idx + 1]` across a newline (e.g. `Builder\n{ count = 1 }`)."""
-    n = len(tokens)
-    last = tokens[last_idx]
-    if last.kind == "OP" and (last.value in _BINARY_CONTINUATION_OPS or last.value in _COMPOUND_OPS):
-        return True
-    if last.kind == "KEYWORD" and last.value in ("local", "const", "if", "elseif", "while", "until", "for", "in", "and", "or", "not", "function"):
-        return True
-
-    q = last_idx + 1
-    if q < n and in_type[q]:
-        # Trailing `:: Type` or `: Type` on the next line continues `last`!
-        if tokens[q].kind == "OP" and tokens[q].value in ("::", ":", "->", "|", "&", "?"):
-            return True
-        while q < n and in_type[q]:
-            q += 1
-    if q >= n:
-        return False
-    nxt = tokens[q]
-    if nxt.kind in ("STRING", "INTERP_FULL", "INTERP_BEGIN"):
-        return True
-    if nxt.kind == "OP" and (nxt.value in _NEXT_CONTINUATION_OPS or nxt.value in _COMPOUND_OPS):
-        return True
-    if nxt.kind == "KEYWORD":
-        if nxt.value in ("and", "or", "in"):
-            return True
-        # `then` / `do` on a following line means a multi-line `if`/`while` condition
-        if nxt.value in ("then", "do"):
-            return True
-        if in_if_expr and nxt.value in ("else", "elseif"):
-            return True
-    return False
-
-
-def _match_close_bounded(tokens: list[luau_lex.Token], idx: int, hi: int, open_op: str, close_op: str) -> int:
-    """Return token index immediately after matching `close_op` within `tokens[idx:hi]`, or -1 if unmatched."""
-    if idx >= hi or tokens[idx].kind != "OP" or tokens[idx].value != open_op or tokens[idx].is_type_angle:
-        return -1
-    depth = 0
-    k = idx
-    while k < hi:
-        tok = tokens[k]
-        if tok.kind == "OP" and not tok.is_type_angle:
-            if tok.value == open_op:
-                depth += 1
-            elif tok.value == close_op:
-                depth -= 1
-                if depth == 0:
-                    return k + 1
-        k += 1
-    return -1
-
-
-def _is_remote_handler_start(tokens: list[luau_lex.Token], fn_idx: int) -> bool:
-    """Return True if `tokens[fn_idx]` (`function`) starts `.OnServerEvent:Connect(fn)` or `.OnServerInvoke = fn`."""
-    if fn_idx >= 4 and tokens[fn_idx - 1].kind == "OP" and tokens[fn_idx - 1].value == "(":
-        if (
-            tokens[fn_idx - 2].kind == "IDENT"
-            and tokens[fn_idx - 2].value in ("Connect", "Once")
-            and tokens[fn_idx - 3].kind == "OP"
-            and tokens[fn_idx - 3].value == ":"
-            and tokens[fn_idx - 4].kind == "IDENT"
-            and tokens[fn_idx - 4].value == "OnServerEvent"
-        ):
-            return True
-    if fn_idx >= 3 and tokens[fn_idx - 1].kind == "OP" and tokens[fn_idx - 1].value == "=":
-        if (
-            tokens[fn_idx - 2].kind == "IDENT"
-            and tokens[fn_idx - 2].value == "OnServerInvoke"
-            and tokens[fn_idx - 3].kind == "OP"
-            and tokens[fn_idx - 3].value == "."
-        ):
-            return True
-    return False
-
-
-def _find_nil_guard_rhs_end(tokens: list[luau_lex.Token], in_type: list[bool], rhs_lo: int, hi: int) -> int:
-    """Find the inclusive token index ending the RHS operand of `or` starting at `rhs_lo`."""
-    sub_d = 0
-    sub_fn = 0
-    sub_if = 0
-    for r in range(rhs_lo, hi):
-        if in_type[r]:
+    for c_pair in comments:
+        cs, ce = max(int(c_pair[0]), start), min(int(c_pair[1]), finish)
+        if cs >= ce:
             continue
-        rt = tokens[r]
-        if rt.kind == "INTERP_BEGIN":
-            sub_d += 1
-        elif rt.kind == "INTERP_END":
-            if sub_d == 0 and sub_fn == 0:
-                return r - 1
-            sub_d = max(0, sub_d - 1)
-        elif rt.kind == "OP" and not rt.is_type_angle:
-            if rt.value in ("(", "{", "["):
-                sub_d += 1
-            elif rt.value in (")", "}", "]"):
-                if sub_d == 0 and sub_fn == 0:
-                    return r - 1
-                sub_d = max(0, sub_d - 1)
-            elif rt.value in (",", ";") and sub_d == 0 and sub_fn == 0 and sub_if == 0:
-                return r - 1
-        elif rt.kind == "KEYWORD":
-            if rt.value == "function":
-                sub_fn += 1
-            elif rt.value == "end":
-                if sub_fn > 0:
-                    sub_fn -= 1
-                elif sub_d == 0:
-                    return r - 1
-            elif sub_fn == 0 and sub_d == 0:
-                if rt.value == "if":
-                    sub_if += 1
-                elif rt.value == "else":
-                    if sub_if > 0:
-                        sub_if -= 1
-                    else:
-                        return r - 1
-                elif rt.value in ("elseif", "then", "or") and sub_if == 0:
-                    return r - 1
-    return hi - 1
-
-
-def _is_defensive_len_nonneg(tokens: list[luau_lex.Token], in_type: list[bool], k: int, lo: int, hi: int) -> bool:
-    """Return True for defensive `#expr >= 0` or `0 <= #expr` length non-negativity checks."""
-    val = tokens[k].value
-    if val not in (">=", "<=") or k <= lo or k + 1 >= hi:
-        return False
-
-    def _lhs_tokens() -> list[luau_lex.Token]:
-        out: list[luau_lex.Token] = []
-        depth = 0
-        pos = k - 1
-        while pos >= lo:
-            if not in_type[pos]:
-                tk = tokens[pos]
-                if tk.kind == "OP" and not tk.is_type_angle:
-                    if tk.value in (")", "]", "}"):
-                        depth += 1
-                    elif tk.value in ("(", "[", "{"):
-                        if depth == 0:
-                            break
-                        depth -= 1
-                    elif depth == 0 and tk.value in (",", "=", ";"):
-                        break
-                elif tk.kind == "KEYWORD" and depth == 0 and tk.value in (
-                    "if", "elseif", "then", "else", "while", "until", "do", "return", "and", "or", "not"
-                ):
-                    break
-                out.append(tk)
-            pos -= 1
-        out.reverse()
-        return out
-
-    def _rhs_tokens() -> list[luau_lex.Token]:
-        out: list[luau_lex.Token] = []
-        depth = 0
-        pos = k + 1
-        while pos < hi:
-            if not in_type[pos]:
-                tk = tokens[pos]
-                if tk.kind == "OP" and not tk.is_type_angle:
-                    if tk.value in ("(", "[", "{"):
-                        depth += 1
-                    elif tk.value in (")", "]", "}"):
-                        if depth == 0:
-                            break
-                        depth -= 1
-                    elif depth == 0 and tk.value in (",", ";"):
-                        break
-                elif tk.kind == "KEYWORD" and depth == 0 and tk.value in (
-                    "then", "else", "elseif", "do", "end", "and", "or"
-                ):
-                    break
-                out.append(tk)
-            pos += 1
-        return out
-
-    lhs, rhs = _lhs_tokens(), _rhs_tokens()
-    if val == ">=":
-        return bool(lhs) and lhs[0].kind == "OP" and lhs[0].value == "#" and len(rhs) == 1 and rhs[0].kind == "NUMBER" and rhs[0].value in ("0", "0.0")
-    return len(lhs) == 1 and lhs[0].kind == "NUMBER" and lhs[0].value in ("0", "0.0") and bool(rhs) and rhs[0].kind == "OP" and rhs[0].value == "#"
-
-
-def _is_trivial_nil_guard_rhs(tokens: list[luau_lex.Token], in_type: list[bool], rhs_lo: int, rhs_hi: int) -> bool:
-    """Return True when `or <rhs>` falls back only to literal `nil` or `false`."""
-    clean = [tokens[idx] for idx in range(rhs_lo, rhs_hi + 1) if not in_type[idx]]
-    while len(clean) >= 2 and clean[0].kind == "OP" and clean[0].value == "(":
-        close = luau_lex.matching_close(clean, 0)
-        if close == len(clean) - 1:
-            clean = clean[1:-1]
-        else:
-            break
-    return len(clean) == 1 and clean[0].kind == "KEYWORD" and clean[0].value in ("nil", "false")
-
-
-def _is_balanced_if_expr(tokens: list[luau_lex.Token], in_type: list[bool], lo: int, hi: int) -> bool:
-    """Return True when every Luau `if ... then ... else ...` expression in `[lo, hi)` closes cleanly."""
-    fn_depth = 0
-    if_depth = 0
-    for k in range(lo, hi):
-        if in_type[k]:
+        if splice is not None and not (ce <= es or cs >= ee):
             continue
-        tk = tokens[k]
-        if tk.kind != "KEYWORD":
-            continue
-        if tk.value == "function":
-            fn_depth += 1
-        elif tk.value == "end":
-            if fn_depth > 0:
-                fn_depth -= 1
-            else:
-                return False
-        elif fn_depth == 0:
-            if tk.value == "if":
-                if_depth += 1
-            elif tk.value == "then":
-                if if_depth <= 0:
-                    return False
-            elif tk.value == "else":
-                if if_depth <= 0:
-                    return False
-                if_depth -= 1
-            elif tk.value in ("do", "repeat", "until"):
-                return False
-    return if_depth == 0 and fn_depth == 0
+        sub_edits.append((cs - start, ce - start, b" "))
+
+    buf = bytearray(raw[start:finish])
+    if sub_edits:
+        sub_edits.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        for rel_s, rel_e, data in sub_edits:
+            buf[rel_s:rel_e] = data
+    return _NEWLINE_RE.sub(" ", buf.decode("utf-8"))
 
 
-def _expr_mutants(
-    tokens: list[luau_lex.Token],
-    in_type: list[bool],
-    lo: int,
-    hi: int,
-    source: str,
+def _build_expr_mutants(
+    raw: bytes,
+    expr_start: int,
+    expr_finish: int,
+    expr_sites: list[dict[str, Any]],
+    comments: list[list[int]],
     ops: set[str],
     *,
+    has_logic: bool = False,
     skip_simple_eq: bool = False,
     allow_nil_guard: bool = False,
     in_remote: bool = False,
+    has_closures: bool = False,
+    has_multiline_str: bool = False,
 ) -> list[tuple[str, str]]:
-    """Generate `(op_name, mutated_expr_src)` pairs for expression slice `tokens[lo:hi]` using exact token spans."""
-    if lo >= hi:
+    """Build `(op_name, single_line_mutated_expr)` pairs from Ouro's `exprSites` descriptors."""
+    if not expr_sites or has_closures or has_multiline_str:
         return []
-    expr_start = tokens[lo].start
-    expr_end = tokens[hi - 1].end
-    base_src = source[expr_start:expr_end]
-
-    has_logic = False
-    fn_depth = 0
-    for k in range(lo, hi):
-        if in_type[k]:
-            continue
-        tk = tokens[k]
-        if tk.kind == "KEYWORD":
-            if tk.value == "function":
-                fn_depth += 1
-            elif tk.value == "end" and fn_depth > 0:
-                fn_depth -= 1
-            elif fn_depth == 0 and tk.value in ("and", "or"):
-                has_logic = True
 
     rel_muts: list[tuple[str, str]] = []
     cond_muts: list[tuple[str, str]] = []
@@ -690,937 +378,69 @@ def _expr_mutants(
     nil_guard_muts: list[tuple[str, str]] = []
     remote_guard_muts: list[tuple[str, str]] = []
 
-    def replace_span(s_off: int, e_off: int, replacement: str) -> str:
-        rel_s = s_off - expr_start
-        rel_e = e_off - expr_start
-        left = base_src[:rel_s]
-        right = base_src[rel_e:]
-        if not replacement:
-            return left + right
-        # Avoid merging tokens such as `--` comment or `..` if tight without whitespace
-        if replacement.startswith("-") and right.startswith("-"):
-            replacement = replacement + " "
-        if replacement[0].isalpha() and left and (left[-1].isalnum() or left[-1] == "_"):
-            replacement = " " + replacement
-        if replacement[-1].isalpha() and right and (right[0].isalnum() or right[0] == "_"):
-            replacement = replacement + " "
-        return left + replacement + right
-
-    fn_depth = 0
-    ternary_cond_depth = 0
-    for k in range(lo, hi):
-        if in_type[k]:
-            continue
-        tok = tokens[k]
-        if tok.kind == "KEYWORD":
-            if tok.value == "function":
-                fn_depth += 1
+    for site in expr_sites:
+        op_kind = site["op"]
+        s = int(site["start"])
+        e = int(site["finish"])
+        if op_kind == "rel_flip":
+            if "rel_flip" not in ops:
                 continue
-            if tok.value == "end" and fn_depth > 0:
-                fn_depth -= 1
+            tok = str(site["tok"])
+            if skip_simple_eq and not has_logic and tok in ("==", "~="):
                 continue
-        if fn_depth > 0:
-            continue
-        if tok.kind == "KEYWORD":
-            if tok.value in ("if", "elseif"):
-                if "cond_inv" in ops and k + 1 < hi:
-                    t_idx = k + 1
-                    sub_fn = 0
-                    sub_if = 0
-                    found_then = -1
-                    while t_idx < hi:
-                        if not in_type[t_idx]:
-                            ttk = tokens[t_idx]
-                            if ttk.kind == "KEYWORD":
-                                if ttk.value == "function":
-                                    sub_fn += 1
-                                elif ttk.value == "end" and sub_fn > 0:
-                                    sub_fn -= 1
-                                elif sub_fn == 0:
-                                    if ttk.value == "if":
-                                        sub_if += 1
-                                    elif ttk.value == "else" and sub_if > 0:
-                                        sub_if -= 1
-                                    elif ttk.value == "then" and sub_if == 0:
-                                        found_then = t_idx
-                                        break
-                        t_idx += 1
-                    if found_then > k + 1:
-                        c_start = tokens[k + 1].start
-                        c_end = tokens[found_then - 1].end
-                        c_txt = source[c_start:c_end].strip()
-                        if c_txt not in ("true", "false"):
-                            cond_muts.append(("cond_inv", replace_span(c_start, c_end, f"not ({c_txt})")))
-                ternary_cond_depth += 1
-            elif tok.value == "then" and ternary_cond_depth > 0:
-                ternary_cond_depth -= 1
-
-        # 1. Relational flip (`rel_flip`) — never touches `tok.is_type_angle` or defensive `#len >= 0`!
-        if "rel_flip" in ops and tok.kind == "OP" and not tok.is_type_angle and tok.value in _FLIP_MAP:
-            if not (skip_simple_eq and not has_logic and tok.value in ("==", "~=")) and not _is_defensive_len_nonneg(
-                tokens, in_type, k, lo, hi
-            ):
-                rel_muts.append(("rel_flip", replace_span(tok.start, tok.end, _FLIP_MAP[tok.value])))
-
-        # 2. Arithmetic flip (`arith_op`) — distinguishes binary `-` from unary `-`!
-        if "arith_op" in ops and tok.kind == "OP" and tok.value in _ARITH_MAP:
-            is_binary = True
-            if tok.value == "-":
-                if k == lo:
-                    is_binary = False
-                else:
-                    prev = tokens[k - 1]
-                    if in_type[k - 1]:
-                        # `(x :: number) - 1` or `x :: number - 1`: `prev` ends a cast on an operand!
-                        is_binary = True
-                    elif prev.kind in ("IDENT", "NUMBER", "STRING", "INTERP_FULL", "INTERP_END"):
-                        is_binary = True
-                    elif prev.kind == "OP" and prev.value in _OPERAND_END_OPS:
-                        is_binary = True
-                    elif prev.kind == "KEYWORD" and prev.value in ("true", "false", "nil"):
-                        is_binary = True
-                    else:
-                        is_binary = False
-            if is_binary:
-                arith_muts.append(("arith_op", replace_span(tok.start, tok.end, _ARITH_MAP[tok.value])))
-
-        # 3. Logical operator flip (`logic_op`)
-        if "logic_op" in ops and tok.kind == "KEYWORD" and tok.value in _LOGIC_MAP:
-            logic_muts.append(("logic_op", replace_span(tok.start, tok.end, _LOGIC_MAP[tok.value])))
-
-        # 4. Math function flip (`math_fn`)
-        if (
-            "math_fn" in ops
-            and tok.kind == "IDENT"
-            and tok.value == "math"
-            and k + 3 < hi
-            and tokens[k + 1].kind == "OP"
-            and tokens[k + 1].value == "."
-            and tokens[k + 2].kind == "IDENT"
-            and tokens[k + 2].value in _MATH_FN_MAP
-            and tokens[k + 3].kind == "OP"
-            and tokens[k + 3].value == "("
-        ):
-            fn_tok = tokens[k + 2]
-            math_muts.append(("math_fn", replace_span(fn_tok.start, fn_tok.end, _MATH_FN_MAP[fn_tok.value])))
-
-        # 5. Off-by-one length operator (`off_by_one`): `#ident` -> `(#ident - 1)`
-        if (
-            "off_by_one" in ops
-            and tok.kind == "OP"
-            and tok.value == "#"
-            and k + 1 < hi
-            and not in_type[k + 1]
-            and tokens[k + 1].kind == "IDENT"
-            and (k == lo or not (tokens[k - 1].kind == "OP" and tokens[k - 1].value in (".", ":")))
-        ):
-            cur = k + 2
-            unsafe = False
-            while cur < hi and not in_type[cur]:
-                nt = tokens[cur]
-                if nt.kind == "OP" and not nt.is_type_angle and nt.value == "." and cur + 1 < hi and tokens[cur + 1].kind == "IDENT":
-                    cur += 2
-                    continue
-                if nt.kind == "OP" and not nt.is_type_angle and nt.value == "[":
-                    nxt = _match_close_bounded(tokens, cur, hi, "[", "]")
-                    if nxt < 0:
-                        unsafe = True
-                        break
-                    cur = nxt
-                    continue
-                if nt.kind == "OP" and not nt.is_type_angle and nt.value == "(":
-                    nxt = _match_close_bounded(tokens, cur, hi, "(", ")")
-                    if nxt < 0:
-                        unsafe = True
-                        break
-                    cur = nxt
-                    continue
-                if (
-                    nt.kind == "OP"
-                    and not nt.is_type_angle
-                    and nt.value == ":"
-                    and cur + 2 < hi
-                    and tokens[cur + 1].kind == "IDENT"
-                    and tokens[cur + 2].kind == "OP"
-                    and tokens[cur + 2].value == "("
-                ):
-                    nxt = _match_close_bounded(tokens, cur + 2, hi, "(", ")")
-                    if nxt < 0:
-                        unsafe = True
-                        break
-                    cur = nxt
-                    continue
-                if nt.kind == "OP" and not nt.is_type_angle and nt.value in (":", "{"):
-                    unsafe = True
-                elif nt.kind in ("STRING", "INTERP_FULL", "INTERP_BEGIN"):
-                    unsafe = True
-                break
-            if not unsafe:
-                target_src = source[tok.start : tokens[cur - 1].end]
-                off_by_one_muts.append(("off_by_one", replace_span(tok.start, tokens[cur - 1].end, f"({target_src} - 1)")))
-
-        # 6. Nil fallback deletion (`nil_guard`): `lhs or rhs` -> `lhs` on assignment RHS / `return`
-        if (
-            allow_nil_guard
-            and "nil_guard" in ops
-            and ternary_cond_depth == 0
-            and tok.kind == "KEYWORD"
-            and tok.value == "or"
-            and k > lo
-            and k + 1 < hi
-        ):
-            rhs_last = _find_nil_guard_rhs_end(tokens, in_type, k + 1, hi)
-            if rhs_last >= k + 1 and not _is_trivial_nil_guard_rhs(tokens, in_type, k + 1, rhs_last):
-                nil_guard_muts.append(("nil_guard", replace_span(tokens[k - 1].end, tokens[rhs_last].end, "")))
-
-        # 7. Remote handler runtime type guard removal (`remote_guard`)
-        if in_remote and "remote_guard" in ops:
-            if (
-                tok.kind == "IDENT"
-                and tok.value in ("type", "typeof")
-                and (k == lo or not (tokens[k - 1].kind == "OP" and tokens[k - 1].value in (".", ":")))
-                and k + 1 < hi
-                and tokens[k + 1].kind == "OP"
-                and tokens[k + 1].value == "("
-            ):
-                after_p = _match_close_bounded(tokens, k + 1, hi, "(", ")")
-                if after_p > k + 3 and after_p + 1 < hi:
-                    op_tok = tokens[after_p]
-                    rhs_tok = tokens[after_p + 1]
-                    if (
-                        op_tok.kind == "OP"
-                        and not op_tok.is_type_angle
-                        and op_tok.value in ("==", "~=")
-                        and rhs_tok.kind == "STRING"
-                        and (
-                            after_p + 2 >= hi
-                            or in_type[after_p + 2]
-                            or not (
-                                tokens[after_p + 2].kind == "OP"
-                                and not tokens[after_p + 2].is_type_angle
-                                and tokens[after_p + 2].value in (".", ":", "..", "^", "*", "/", "//", "%", "+", "-")
-                            )
-                        )
-                    ):
-                        rep = "true" if op_tok.value == "==" else "false"
-                        remote_guard_muts.append(("remote_guard", replace_span(tok.start, rhs_tok.end, rep)))
-            elif (
-                tok.kind == "STRING"
-                and (
-                    k == lo
-                    or in_type[k - 1]
-                    or not (
-                        tokens[k - 1].kind == "OP"
-                        and not tokens[k - 1].is_type_angle
-                        and tokens[k - 1].value in (".", ":", "..", "^", "*", "/", "//", "%", "+", "-")
-                    )
+            repl = _FLIP_MAP.get(tok)
+            if repl is not None:
+                rel_muts.append(("rel_flip", _strip_comments_and_flatten(raw, expr_start, expr_finish, comments, (s, e, repl))))
+        elif op_kind == "cond_inv":
+            if "cond_inv" not in ops:
+                continue
+            inner = _strip_comments_and_flatten(raw, s, e, comments).strip()
+            cond_muts.append(("cond_inv", _strip_comments_and_flatten(raw, expr_start, expr_finish, comments, (s, e, f"not ({inner})"))))
+        elif op_kind == "arith_op":
+            if "arith_op" not in ops:
+                continue
+            repl = _ARITH_MAP.get(str(site["tok"]))
+            if repl is not None:
+                arith_muts.append(("arith_op", _strip_comments_and_flatten(raw, expr_start, expr_finish, comments, (s, e, repl))))
+        elif op_kind == "logic_op":
+            if "logic_op" not in ops:
+                continue
+            repl = _LOGIC_MAP.get(str(site["tok"]))
+            if repl is not None:
+                logic_muts.append(("logic_op", _strip_comments_and_flatten(raw, expr_start, expr_finish, comments, (s, e, repl))))
+        elif op_kind == "math_fn":
+            if "math_fn" not in ops:
+                continue
+            repl = _MATH_FN_MAP.get(str(site["name"]))
+            if repl is not None:
+                math_muts.append(("math_fn", _strip_comments_and_flatten(raw, expr_start, expr_finish, comments, (s, e, repl))))
+        elif op_kind == "off_by_one":
+            if "off_by_one" not in ops:
+                continue
+            target = _strip_comments_and_flatten(raw, s, e, comments)
+            off_by_one_muts.append(
+                ("off_by_one", _strip_comments_and_flatten(raw, expr_start, expr_finish, comments, (s, e, f"({target} - 1)")))
+            )
+        elif op_kind == "nil_guard":
+            if allow_nil_guard and "nil_guard" in ops:
+                nil_guard_muts.append(("nil_guard", _strip_comments_and_flatten(raw, expr_start, expr_finish, comments, (s, e, ""))))
+        elif op_kind == "remote_guard":
+            if in_remote and "remote_guard" in ops:
+                remote_guard_muts.append(
+                    ("remote_guard", _strip_comments_and_flatten(raw, expr_start, expr_finish, comments, (s, e, str(site["rep"]))))
                 )
-                and k + 4 < hi
-                and tokens[k + 1].kind == "OP"
-                and not tokens[k + 1].is_type_angle
-                and tokens[k + 1].value in ("==", "~=")
-                and tokens[k + 2].kind == "IDENT"
-                and tokens[k + 2].value in ("type", "typeof")
-                and tokens[k + 3].kind == "OP"
-                and tokens[k + 3].value == "("
-            ):
-                after_p = _match_close_bounded(tokens, k + 3, hi, "(", ")")
-                if after_p > k + 4 and (
-                    after_p >= hi
-                    or in_type[after_p]
-                    or not (
-                        tokens[after_p].kind == "OP"
-                        and not tokens[after_p].is_type_angle
-                        and tokens[after_p].value in (".", ":", "(", "[", "..", "^", "*", "/", "//", "%", "+", "-")
-                    )
-                ):
-                    rep = "true" if tokens[k + 1].value == "==" else "false"
-                    remote_guard_muts.append(("remote_guard", replace_span(tok.start, tokens[after_p - 1].end, rep)))
 
     return rel_muts + cond_muts + arith_muts + logic_muts + math_muts + off_by_one_muts + nil_guard_muts + remote_guard_muts
 
 
-def _split_top_level_commas(tokens: list[luau_lex.Token], in_type: list[bool], lo: int, hi: int) -> list[tuple[int, int]]:
-    """Split `tokens[lo:hi]` into `(seg_lo, seg_hi)` slices separated by depth-0 commas."""
-    segments: list[tuple[int, int]] = []
-    depth = 0
-    fn_depth = 0
-    cur_lo = lo
-    for k in range(lo, hi):
-        if in_type[k]:
-            continue
-        tk = tokens[k]
-        if tk.kind == "KEYWORD":
-            if tk.value in ("function", "do", "repeat") or (tk.value == "if" and luau_lex.is_if_statement(tokens, k, in_type)):
-                fn_depth += 1
-            elif tk.value in ("end", "until") and fn_depth > 0:
-                fn_depth -= 1
-        elif tk.kind in ("INTERP_BEGIN",):
-            depth += 1
-        elif tk.kind in ("INTERP_END",):
-            depth = max(0, depth - 1)
-        elif tk.kind == "OP" and not tk.is_type_angle:
-            if tk.value in ("(", "{", "["):
-                depth += 1
-            elif tk.value in (")", "}", "]"):
-                depth = max(0, depth - 1)
-            elif tk.value == "," and depth == 0 and fn_depth == 0:
-                if cur_lo < k:
-                    segments.append((cur_lo, k))
-                cur_lo = k + 1
-    if cur_lo < hi:
-        segments.append((cur_lo, hi))
-    return segments
-
-
-def _has_block_statements(tokens: list[luau_lex.Token], in_type: list[bool], lo: int, hi: int) -> bool:
-    """Return True if `tokens[lo:hi]` contains block-level keywords (`do`, `repeat`, `end`) outside closures."""
-    fn_depth = 0
-    for k in range(lo, hi):
-        if in_type[k]:
-            continue
-        tk = tokens[k]
-        if tk.kind == "KEYWORD":
-            if tk.value == "function":
-                fn_depth += 1
-            elif tk.value == "end":
-                if fn_depth > 0:
-                    fn_depth -= 1
-                else:
-                    return True
-            elif fn_depth == 0 and tk.value in ("do", "repeat"):
-                return True
-    return False
-
-
-def _wrap_trace(trace_key: int, stmt: str) -> str:
-    return f"if {SWITCH} == -1 then _SERT_M.h({trace_key}) end {stmt}"
-
-
-def _mutate_token_slice(
-    tokens: list[luau_lex.Token],
-    in_type: list[bool],
-    lo: int,
-    hi: int,
-    source: str,
-    ops: set[str],
-    room,
-    add_mutant,
-    extra_benign_res: list[re.Pattern[str]],
-    extra_cosmetic_re: re.Pattern[str] | None,
-    *,
-    is_early_guard: bool = False,
-    in_remote: bool = False,
-) -> str | None:
-    """Mutate a single statement token slice `tokens[lo:hi]`, returning the replacement Luau statement text (without indent)."""
-    if lo >= hi:
-        return None
-    first = tokens[lo]
-    last = tokens[hi - 1]
-    stmt_src = source[first.start : last.end]
-
-    # Reject multi-statement semicolon lines
-    depth = 0
-    for k in range(lo, hi):
-        if in_type[k]:
-            continue
-        tk = tokens[k]
-        if tk.kind == "OP" and not tk.is_type_angle:
-            if tk.value in ("(", "{", "["):
-                depth += 1
-            elif tk.value in (")", "}", "]"):
-                depth = max(0, depth - 1)
-            elif tk.value == ";" and depth == 0:
-                return None
-
-    # 1. `if <cond> then` / `elseif <cond> then` / `while <cond> do` / `until <cond>` (+ single-line `... end`)
-    if first.kind == "KEYWORD" and first.value in ("if", "elseif", "while", "until"):
-        kw = first.value
-        if kw in ("if", "while") and last.kind == "KEYWORD" and last.value == "end" and hi - lo >= 5:
-            expected_end = "do" if kw == "while" else "then"
-            sep_idx = -1
-            c_depth = 0
-            if_expr_depth = 0
-            bad_single = False
-            for k in range(lo + 1, hi - 1):
-                if in_type[k]:
-                    continue
-                tk = tokens[k]
-                if tk.kind == "INTERP_BEGIN":
-                    c_depth += 1
-                elif tk.kind == "INTERP_END":
-                    c_depth = max(0, c_depth - 1)
-                elif tk.kind == "OP" and not tk.is_type_angle:
-                    if tk.value in ("(", "{", "["):
-                        c_depth += 1
-                    elif tk.value in (")", "}", "]"):
-                        c_depth = max(0, c_depth - 1)
-                elif tk.kind == "KEYWORD" and c_depth == 0:
-                    if tk.value == "if":
-                        if_expr_depth += 1
-                    elif tk.value == "else" and if_expr_depth > 0:
-                        if_expr_depth -= 1
-                    elif tk.value == expected_end and if_expr_depth == 0:
-                        sep_idx = k
-                        break
-                    elif tk.value in ("then", "elseif") and if_expr_depth > 0:
-                        continue
-                    elif tk.value in ("then", "elseif", "else", "do", "end", "repeat", "function"):
-                        bad_single = True
-                        break
-            body_lo = sep_idx + 1
-            body_hi = hi - 1
-            if (
-                not bad_single
-                and if_expr_depth == 0
-                and c_depth == 0
-                and sep_idx > lo + 1
-                and body_lo < body_hi
-                and not _has_block_statements(tokens, in_type, body_lo, body_hi)
-            ):
-                # Reject nested `else` / `elseif` inside the single-line body outside ternary expressions.
-                has_top_branch = not _is_balanced_if_expr(tokens, in_type, body_lo, body_hi)
-                if not has_top_branch:
-                    cond_lo, cond_hi = lo + 1, sep_idx
-                    cond_src = source[tokens[cond_lo].start : tokens[cond_hi - 1].end]
-                    body_src = source[tokens[body_lo].start : tokens[body_hi - 1].end]
-                    cond_muts: list[tuple[str, str, str]] = []
-                    has_cond_inv = False
-                    is_trivial_loop_const = kw == "while" and cond_src.strip() in ("true", "false")
-                    if "cond_inv" in ops and not is_trivial_loop_const and room(len(cond_muts)):
-                        has_cond_inv = True
-                        desc = f"{kw} not ({cond_src}) {expected_end} {body_src} end"
-                        cond_muts.append(("cond_inv", f"not ({cond_src})", desc))
-                    for op_name, mut_expr in _expr_mutants(
-                        tokens,
-                        in_type,
-                        cond_lo,
-                        cond_hi,
-                        source,
-                        ops,
-                        skip_simple_eq=has_cond_inv,
-                        in_remote=in_remote,
-                    ):
-                        if not room(len(cond_muts)):
-                            break
-                        desc = f"{kw} {mut_expr} {expected_end} {body_src} end"
-                        cond_muts.append((op_name, f"({mut_expr})", desc))
-
-                    cond_expr_out = cond_src
-                    if cond_muts:
-                        trace_key: int | None = None
-                        branches: list[str] = []
-                        for idx, (op_name, expr, desc) in enumerate(cond_muts):
-                            mid = add_mutant(op_name, stmt_src, desc, trace_key=trace_key)
-                            if trace_key is None:
-                                trace_key = mid
-                            branches.append(f"{'if' if idx == 0 else 'elseif'} {SWITCH} == {mid} then {expr}")
-                        cond_expr_out = f"({' '.join(branches)} elseif {SWITCH} == -1 and _SERT_M.h({trace_key}) then false else ({cond_src}))"
-
-                    body_repl = _mutate_token_slice(
-                        tokens,
-                        in_type,
-                        body_lo,
-                        body_hi,
-                        source,
-                        ops,
-                        room,
-                        add_mutant,
-                        extra_benign_res,
-                        extra_cosmetic_re,
-                        is_early_guard=(kw == "if"),
-                        in_remote=in_remote,
-                    )
-                    if not cond_muts and body_repl is None:
-                        return None
-                    return f"{kw} {cond_expr_out} {expected_end} {body_repl or body_src} end"
-            return None
-
-        if kw in ("if", "elseif", "while"):
-            expected_end = "do" if kw == "while" else "then"
-            if last.kind != "KEYWORD" or last.value != expected_end or hi - lo < 3:
-                return None
-            cond_lo, cond_hi = lo + 1, hi - 1
-            closer_suffix = f" {expected_end}"
-        else:
-            if hi - lo < 2:
-                return None
-            cond_lo, cond_hi = lo + 1, hi
-            closer_suffix = ""
-
-        # Ensure condition doesn't contain another top-level `then` / `do` / `else` / `end` outside parens/if-exprs
-        c_depth = 0
-        if_expr_depth = 0
-        bad_cond = False
-        for k in range(cond_lo, cond_hi):
-            if in_type[k]:
-                continue
-            tk = tokens[k]
-            if tk.kind in ("INTERP_BEGIN",):
-                c_depth += 1
-            elif tk.kind in ("INTERP_END",):
-                c_depth = max(0, c_depth - 1)
-            elif tk.kind == "OP" and not tk.is_type_angle:
-                if tk.value in ("(", "{", "["):
-                    c_depth += 1
-                elif tk.value in (")", "}", "]"):
-                    c_depth = max(0, c_depth - 1)
-            elif tk.kind == "KEYWORD" and c_depth == 0:
-                if tk.value == "if":
-                    if_expr_depth += 1
-                elif tk.value == "else" and if_expr_depth > 0:
-                    if_expr_depth -= 1
-                elif tk.value in ("then", "elseif") and if_expr_depth > 0:
-                    continue
-                elif tk.value in ("then", "do", "else", "end", "repeat", "function"):
-                    bad_cond = True
-                    break
-        if bad_cond or if_expr_depth != 0:
-            return None
-
-        cond_src = source[tokens[cond_lo].start : tokens[cond_hi - 1].end]
-        line_mutants: list[tuple[str, str, str]] = []
-        has_cond_inv = False
-        is_trivial_loop_const = kw in ("while", "until") and cond_src.strip() in ("true", "false")
-        if "cond_inv" in ops and not is_trivial_loop_const and room(len(line_mutants)):
-            has_cond_inv = True
-            desc = f"{kw} not ({cond_src}){closer_suffix}"
-            line_mutants.append(("cond_inv", f"not ({cond_src})", desc))
-
-        for op_name, mut_expr in _expr_mutants(
-            tokens,
-            in_type,
-            cond_lo,
-            cond_hi,
-            source,
-            ops,
-            skip_simple_eq=has_cond_inv,
-            in_remote=in_remote,
-        ):
-            if not room(len(line_mutants)):
-                break
-            desc = f"{kw} {mut_expr}{closer_suffix}"
-            line_mutants.append((op_name, f"({mut_expr})", desc))
-
-        if not line_mutants:
-            return None
-        trace_key: int | None = None
-        branches: list[str] = []
-        for idx, (op_name, expr, desc) in enumerate(line_mutants):
-            mid = add_mutant(op_name, stmt_src, desc, trace_key=trace_key)
-            if trace_key is None:
-                trace_key = mid
-            branches.append(f"{'if' if idx == 0 else 'elseif'} {SWITCH} == {mid} then {expr}")
-        return f"{kw} ({' '.join(branches)} elseif {SWITCH} == -1 and _SERT_M.h({trace_key}) then false else ({cond_src})){closer_suffix}"
-
-    # 2. `return ...`
-    if first.kind == "KEYWORD" and first.value == "return":
-        if hi - lo <= 1 or _has_block_statements(tokens, in_type, lo + 1, hi):
-            return None
-        ret_segs = _split_top_level_commas(tokens, in_type, lo + 1, hi)
-        if not ret_segs:
-            return None
-        first_seg_lo, first_seg_hi = ret_segs[0]
-        first_seg_src = source[tokens[first_seg_lo].start : tokens[first_seg_hi - 1].end].strip()
-        rhs_full_src = source[tokens[lo + 1].start : last.end]
-
-        # `return nil` (or `return nil, ...`)
-        if first_seg_src == "nil" and len(ret_segs) == 1:
-            return None
-
-        # `return true [, rest]` / `return false [, rest]`
-        if first_seg_hi - first_seg_lo == 1 and tokens[first_seg_lo].kind == "KEYWORD" and tokens[first_seg_lo].value in ("true", "false"):
-            val = tokens[first_seg_lo].value
-            inv = "false" if val == "true" else "true"
-            if len(ret_segs) == 1:
-                if "ret_val" in ops and room():
-                    mid = add_mutant("ret_val", stmt_src, f"return {inv}")
-                    return _wrap_trace(mid, f"return if {SWITCH} == {mid} then {inv} else {val}")
-                return None
-            rest_src = source[tokens[ret_segs[1][0]].start : last.end]
-            ret_branches: list[tuple[str, str]] = []
-            if "ret_val" in ops and room():
-                ret_branches.append(("ret_val", f"return {inv}"))
-            for seg_idx in range(1, len(ret_segs)):
-                s_lo, s_hi = ret_segs[seg_idx]
-                for op_name, mut_e in _expr_mutants(
-                    tokens, in_type, s_lo, s_hi, source, ops, allow_nil_guard=True, in_remote=in_remote
-                ):
-                    if not room(len(ret_branches)):
-                        break
-                    rebuilt = [
-                        mut_e if j == seg_idx else source[tokens[r_lo].start : tokens[r_hi - 1].end]
-                        for j, (r_lo, r_hi) in enumerate(ret_segs)
-                    ]
-                    ret_branches.append((op_name, f"return {', '.join(rebuilt)}"))
-            if not ret_branches:
-                return None
-            if len(ret_branches) == 1 and ret_branches[0][0] == "ret_val":
-                mid = add_mutant("ret_val", stmt_src, f"return {inv}")
-                return _wrap_trace(mid, f"if {SWITCH} == {mid} then return {inv} end return {val}, {rest_src}")
-            trace_key = None
-            conds: list[str] = []
-            for idx, (op_n, r_stmt) in enumerate(ret_branches):
-                mid = add_mutant(op_n, stmt_src, r_stmt, trace_key=trace_key)
-                if trace_key is None:
-                    trace_key = mid
-                conds.append(f"{'if' if idx == 0 else 'elseif'} {SWITCH} == {mid} then {r_stmt}")
-            assert trace_key is not None
-            return _wrap_trace(trace_key, f"{' '.join(conds)} end return {rhs_full_src}")
-
-        # General single or multi-expression `return expr1, expr2, ...` (including inline `if ... then ... else ...`)
-        if tokens[lo + 1].kind == "KEYWORD" and tokens[lo + 1].value == "if" and not _is_balanced_if_expr(tokens, in_type, lo + 1, hi):
-            return None
-        # Skip `return function(...) ... end` (its inner statements are mutated instead!)
-        if len(ret_segs) == 1 and tokens[lo + 1].kind == "KEYWORD" and tokens[lo + 1].value == "function":
-            return None
-
-        ret_muts: list[tuple[str, str]] = []
-        has_bool_expr_flip = False
-        for seg_idx, (s_lo, s_hi) in enumerate(ret_segs):
-            for op_name, mut_e in _expr_mutants(
-                tokens, in_type, s_lo, s_hi, source, ops, allow_nil_guard=True, in_remote=in_remote
-            ):
-                if not room(len(ret_muts)):
-                    break
-                if op_name in ("rel_flip", "logic_op") and len(ret_segs) == 1:
-                    has_bool_expr_flip = True
-                rebuilt = [
-                    mut_e if j == seg_idx else source[tokens[r_lo].start : tokens[r_hi - 1].end]
-                    for j, (r_lo, r_hi) in enumerate(ret_segs)
-                ]
-                ret_muts.append((op_name, f"return {', '.join(rebuilt)}"))
-
-        is_benign_tail = (
-            tokens[lo + 1].kind in ("STRING", "INTERP_FULL", "INTERP_BEGIN")
-            or bool(_BENIGN_CALL_RE.match(rhs_full_src))
-            or bool(re.search(r"(?:^select\s*\(\s*2\s*,|:(?:Connect|Once|Wait|Fire|Destroy)\s*\(|\bcleanup\s*\()", rhs_full_src))
-        )
-        if (
-            "ret_val" in ops
-            and not is_early_guard
-            and not is_benign_tail
-            and not has_bool_expr_flip
-            and first_seg_src != "nil"
-            and room(len(ret_muts))
-        ):
-            ret_muts.append(("ret_val", "return nil"))
-
-        if not ret_muts:
-            return None
-        trace_key = None
-        conds = []
-        for idx, (op_n, r_stmt) in enumerate(ret_muts):
-            mid = add_mutant(op_n, stmt_src, r_stmt, trace_key=trace_key)
-            if trace_key is None:
-                trace_key = mid
-            conds.append(f"{'if' if idx == 0 else 'elseif'} {SWITCH} == {mid} then {r_stmt}")
-        assert trace_key is not None
-        return _wrap_trace(trace_key, f"{' '.join(conds)} end return {rhs_full_src}")
-
-    # 3. `local` / `const` variable bindings (`local x: number = a + b`, `const x = a + b`, `local a: T, b: U = e1, e2`)
-    if first.kind == "KEYWORD" and first.value in ("local", "const"):
-        if lo + 1 >= hi or tokens[lo + 1].kind == "KEYWORD":
-            return None
-        eq_idx = -1
-        d = 0
-        lhs_commas = 0
-        for k in range(lo + 1, hi):
-            if in_type[k]:
-                continue
-            tk = tokens[k]
-            if tk.kind == "OP" and not tk.is_type_angle:
-                if tk.value in ("(", "{", "["):
-                    d += 1
-                elif tk.value in (")", "}", "]"):
-                    d = max(0, d - 1)
-                elif tk.value == "," and d == 0:
-                    lhs_commas += 1
-                elif tk.value == "=" and d == 0:
-                    eq_idx = k
-                    break
-        if eq_idx < 0 or eq_idx + 1 >= hi:
-            return None
-        if _has_block_statements(tokens, in_type, eq_idx + 1, hi):
-            return None
-        # Skip `local f = function(...)` and unbalanced multi-line `local v = if ...` expressions
-        if tokens[eq_idx + 1].kind == "KEYWORD" and tokens[eq_idx + 1].value == "function":
-            return None
-        if tokens[eq_idx + 1].kind == "KEYWORD" and tokens[eq_idx + 1].value == "if" and not _is_balanced_if_expr(tokens, in_type, eq_idx + 1, hi):
-            return None
-
-        lhs_decl = source[first.start : tokens[eq_idx].start].rstrip()
-        num_lhs = lhs_commas + 1
-        rhs_segs = _split_top_level_commas(tokens, in_type, eq_idx + 1, hi)
-        if not rhs_segs:
-            return None
-
-        if num_lhs == 1 and len(rhs_segs) == 1:
-            r_lo, r_hi = rhs_segs[0]
-            rhs_src = source[tokens[r_lo].start : tokens[r_hi - 1].end]
-            expr_muts = _expr_mutants(
-                tokens, in_type, r_lo, r_hi, source, ops, allow_nil_guard=True, in_remote=in_remote
-            )
-            chosen: list[tuple[str, str]] = []
-            for op_name, mut_rhs in expr_muts:
-                if not room(len(chosen)):
-                    break
-                chosen.append((op_name, mut_rhs))
-            if not chosen:
-                return None
-            trace_key = None
-            branches = []
-            for idx, (op_name, mut_rhs) in enumerate(chosen):
-                mid = add_mutant(op_name, stmt_src, f"{lhs_decl} = {mut_rhs}", trace_key=trace_key)
-                if trace_key is None:
-                    trace_key = mid
-                branches.append(f"{'if' if idx == 0 else 'elseif'} {SWITCH} == {mid} then ({mut_rhs})")
-            assert trace_key is not None
-            return _wrap_trace(trace_key, f"{lhs_decl} = {' '.join(branches)} else ({rhs_src})")
-
-        # Multi-RHS `local a: number, b: number = x + 1, y - 1`
-        rebuilt_parts: list[str] = []
-        pending_count = 0
-        any_changed = False
-        first_multi_id: int | None = None
-        for seg_idx, (r_lo, r_hi) in enumerate(rhs_segs):
-            seg_src = source[tokens[r_lo].start : tokens[r_hi - 1].end]
-            # Do not parenthesize the final RHS expression if it must expand multiple return values into remaining LHS vars
-            if seg_idx == len(rhs_segs) - 1 and num_lhs > len(rhs_segs):
-                rebuilt_parts.append(seg_src)
-                continue
-            seg_muts = _expr_mutants(
-                tokens, in_type, r_lo, r_hi, source, ops, allow_nil_guard=True, in_remote=in_remote
-            )
-            picked: list[tuple[str, str]] = []
-            for op_name, mut_rhs in seg_muts:
-                if not room(pending_count + len(picked)):
-                    break
-                picked.append((op_name, mut_rhs))
-            if not picked:
-                rebuilt_parts.append(seg_src)
-                continue
-            any_changed = True
-            pending_count += len(picked)
-            branches = []
-            for idx, (op_name, mut_rhs) in enumerate(picked):
-                preview_rhs = ", ".join(
-                    mut_rhs if j == seg_idx else source[tokens[x_lo].start : tokens[x_hi - 1].end]
-                    for j, (x_lo, x_hi) in enumerate(rhs_segs)
-                )
-                mid = add_mutant(op_name, stmt_src, f"{lhs_decl} = {preview_rhs}", trace_key=first_multi_id)
-                if first_multi_id is None:
-                    first_multi_id = mid
-                branches.append(f"{'if' if idx == 0 else 'elseif'} {SWITCH} == {mid} then ({mut_rhs})")
-            rebuilt_parts.append(f"({' '.join(branches)} else ({seg_src}))")
-
-        if not any_changed:
-            return None
-        assert first_multi_id is not None
-        return _wrap_trace(first_multi_id, f"{lhs_decl} = {', '.join(rebuilt_parts)}")
-
-    # 3b. Numeric `for i = start, #x [, step] do` (`off_by_one`)
-    if first.kind == "KEYWORD" and first.value == "for":
-        if "off_by_one" not in ops or last.kind != "KEYWORD" or last.value != "do" or hi - lo < 7:
-            return None
-        eq_idx = -1
-        for k in range(lo + 1, hi - 1):
-            if in_type[k]:
-                continue
-            tk = tokens[k]
-            if tk.kind == "KEYWORD" and tk.value == "in":
-                return None
-            if tk.kind == "OP" and not tk.is_type_angle and tk.value == "=":
-                eq_idx = k
-                break
-        if eq_idx <= lo + 1 or eq_idx + 1 >= hi - 1:
-            return None
-        if _has_block_statements(tokens, in_type, eq_idx + 1, hi - 1):
-            return None
-        segs = _split_top_level_commas(tokens, in_type, eq_idx + 1, hi - 1)
-        if len(segs) not in (2, 3):
-            return None
-        lim_lo, lim_hi = segs[1]
-        if lim_lo >= lim_hi:
-            return None
-        lim_muts = _expr_mutants(tokens, in_type, lim_lo, lim_hi, source, {"off_by_one"})
-        chosen_lim: list[tuple[str, str]] = []
-        for op_name, mut_lim in lim_muts:
-            if not room(len(chosen_lim)):
-                break
-            chosen_lim.append((op_name, mut_lim))
-        if not chosen_lim:
-            return None
-        header_prefix = source[first.start : tokens[lim_lo].start]
-        header_suffix = source[tokens[lim_hi - 1].end : last.end]
-        lim_src = source[tokens[lim_lo].start : tokens[lim_hi - 1].end]
-        branches: list[str] = []
-        first_for_id: int | None = None
-        for idx, (op_name, mut_lim) in enumerate(chosen_lim):
-            preview_lim = (
-                mut_lim[1:-1] if (mut_lim.startswith("(") and mut_lim.endswith(")") and lim_src.startswith("#")) else mut_lim
-            )
-            mid = add_mutant(op_name, stmt_src, f"{header_prefix}{preview_lim}{header_suffix}", trace_key=first_for_id)
-            if first_for_id is None:
-                first_for_id = mid
-            branches.append(f"{'if' if idx == 0 else 'elseif'} {SWITCH} == {mid} then {mut_lim}")
-        assert first_for_id is not None
-        return _wrap_trace(first_for_id, f"{header_prefix}({' '.join(branches)} else ({lim_src})){header_suffix}")
-
-    # Skip other control keywords (`do`, `repeat`, `end`, `else`, `break`, `continue`, `function`, `export`, `type`)
-    if first.kind == "KEYWORD":
-        return None
-
-    # 4. Assignments (`lhs = rhs`) & Compound assignments (`lhs += rhs`, `-=`, `*=`, `/=`, `//=`, `%=`, `..=`)
-    assign_idx = -1
-    assign_op = ""
-    d = 0
-    for k in range(lo, hi):
-        if in_type[k]:
-            continue
-        tk = tokens[k]
-        if tk.kind in ("INTERP_BEGIN",):
-            d += 1
-        elif tk.kind in ("INTERP_END",):
-            d = max(0, d - 1)
-        elif tk.kind == "OP" and not tk.is_type_angle:
-            if tk.value in ("(", "{", "["):
-                d += 1
-            elif tk.value in (")", "}", "]"):
-                d = max(0, d - 1)
-            elif d == 0 and (tk.value == "=" or tk.value in _COMPOUND_OPS):
-                assign_idx = k
-                assign_op = tk.value
-                break
-
-    if assign_idx > lo and assign_idx + 1 < hi:
-        if _has_block_statements(tokens, in_type, assign_idx + 1, hi):
-            return None
-        if tokens[assign_idx + 1].kind == "KEYWORD" and tokens[assign_idx + 1].value == "function":
-            return None
-        if (
-            tokens[assign_idx + 1].kind == "KEYWORD"
-            and tokens[assign_idx + 1].value == "if"
-            and not _is_balanced_if_expr(tokens, in_type, assign_idx + 1, hi)
-        ):
-            return None
-        lhs_src = source[first.start : tokens[assign_idx].start].rstrip()
-        rhs_lo, rhs_hi = assign_idx + 1, hi
-        rhs_src = source[tokens[rhs_lo].start : last.end]
-        is_cosmetic = bool(_COSMETIC_PROP_RE.search(lhs_src)) or bool(extra_cosmetic_re and extra_cosmetic_re.search(lhs_src))
-
-        stmt_muts: list[tuple[str, str]] = []
-        if assign_op in _COMPOUND_FLIP_MAP and "arith_op" in ops and room(len(stmt_muts)):
-            flipped_op = _COMPOUND_FLIP_MAP[assign_op]
-            stmt_muts.append(("arith_op", f"{lhs_src} {flipped_op} {rhs_src}"))
-
-        rhs_segs = _split_top_level_commas(tokens, in_type, rhs_lo, rhs_hi)
-        for seg_idx, (s_lo, s_hi) in enumerate(rhs_segs):
-            for op_name, mut_e in _expr_mutants(
-                tokens, in_type, s_lo, s_hi, source, ops, allow_nil_guard=True, in_remote=in_remote
-            ):
-                if not room(len(stmt_muts)):
-                    break
-                rebuilt_rhs = ", ".join(
-                    mut_e if j == seg_idx else source[tokens[r_lo].start : tokens[r_hi - 1].end]
-                    for j, (r_lo, r_hi) in enumerate(rhs_segs)
-                )
-                stmt_muts.append((op_name, f"{lhs_src} {assign_op} {rebuilt_rhs}"))
-
-        do_delete = "stmt_del" in ops and not is_cosmetic and room(len(stmt_muts))
-        if not stmt_muts and not do_delete:
-            return None
-        parts: list[str] = []
-        first_assign_id: int | None = None
-        for idx, (op_name, m_stmt) in enumerate(stmt_muts):
-            mid = add_mutant(op_name, stmt_src, m_stmt, trace_key=first_assign_id)
-            if first_assign_id is None:
-                first_assign_id = mid
-            parts.append(f"{'if' if idx == 0 else 'elseif'} {SWITCH} == {mid} then {m_stmt}")
-        if do_delete:
-            mid_del = add_mutant("stmt_del", stmt_src, "-- deleted statement", trace_key=first_assign_id)
-            if parts:
-                assert first_assign_id is not None
-                parts.append(f"elseif {SWITCH} ~= {mid_del} then {stmt_src} end")
-                return _wrap_trace(first_assign_id, " ".join(parts))
-            return _wrap_trace(mid_del, f"if {SWITCH} ~= {mid_del} then {stmt_src} end")
-        assert first_assign_id is not None
-        parts.append(f"else {stmt_src} end")
-        return _wrap_trace(first_assign_id, " ".join(parts))
-
-    # 5. Void function/method calls (including single-line callbacks like `table.sort(t, function(a, b) return a < b end)`)
-    # First check if there is a single-line anonymous closure `function(...) <inner_stmt> end` inside this call!
-    closure_edits: list[tuple[int, int, str]] = []
-    k = lo
-    while k < hi:
-        if not in_type[k] and tokens[k].kind == "KEYWORD" and tokens[k].value == "function":
-            body_lo = _function_body_start(tokens, k, in_type)
-            # Find matching `end` of this `function`
-            f_depth = 1
-            m_idx = body_lo
-            while m_idx < hi and f_depth > 0:
-                if not in_type[m_idx] and tokens[m_idx].kind == "KEYWORD":
-                    if tokens[m_idx].value in ("function", "do") or (tokens[m_idx].value == "if" and luau_lex.is_if_statement(tokens, m_idx, in_type)):
-                        f_depth += 1
-                    elif tokens[m_idx].value == "end":
-                        f_depth -= 1
-                        if f_depth == 0:
-                            break
-                m_idx += 1
-            if f_depth == 0 and body_lo < m_idx:
-                inner_repl = _mutate_token_slice(
-                    tokens,
-                    in_type,
-                    body_lo,
-                    m_idx,
-                    source,
-                    ops,
-                    room,
-                    add_mutant,
-                    extra_benign_res,
-                    extra_cosmetic_re,
-                    in_remote=in_remote or _is_remote_handler_start(tokens, k),
-                )
-                if inner_repl is not None:
-                    closure_edits.append((tokens[body_lo].start - first.start, tokens[m_idx - 1].end - first.start, inner_repl))
-            k = m_idx + 1
-            continue
-        k += 1
-
-    rewritten_call = stmt_src
-    if closure_edits:
-        pieces: list[str] = []
-        cursor = 0
-        for c_lo, c_hi, c_repl in closure_edits:
-            pieces.append(stmt_src[cursor:c_lo])
-            pieces.append(c_repl)
-            cursor = c_hi
-        pieces.append(stmt_src[cursor:])
-        rewritten_call = "".join(pieces)
-
-    is_call = (
-        (last.kind == "OP" and last.value in (")", "}"))
-        or last.kind in ("STRING", "INTERP_FULL", "INTERP_END")
-    ) and any(
-        not in_type[j]
-        and (
-            (tokens[j].kind == "OP" and tokens[j].value in ("(", "{"))
-            or tokens[j].kind in ("STRING", "INTERP_FULL", "INTERP_BEGIN")
-        )
-        for j in range(lo + 1, hi)
-    )
-    if (
-        "stmt_del" in ops
-        and is_call
-        and not _has_block_statements(tokens, in_type, lo, hi)
-        and not bool(_BENIGN_CALL_RE.match(stmt_src))
-        and not any(r.search(stmt_src) for r in extra_benign_res)
-        and room()
-    ):
-        mid_del = add_mutant("stmt_del", stmt_src, "-- deleted statement")
-        return _wrap_trace(mid_del, f"if {SWITCH} ~= {mid_del} then {rewritten_call} end")
-
-    return rewritten_call if closure_edits else None
+def _apply_byte_edits(raw: bytes, edits: list[tuple[int, int, int, bytes]]) -> str:
+    if not edits:
+        return raw.decode("utf-8")
+    edits.sort(key=lambda item: (item[0], item[1], -item[2]), reverse=True)
+    buf = bytearray(raw)
+    for start, end, _prio, data in edits:
+        buf[start:end] = data
+    return buf.decode("utf-8")
 
 
 def instrument_source(
@@ -1634,9 +454,21 @@ def instrument_source(
     spec_filter: str | None = None,
     benign_calls: list[str] | tuple[str, ...] = (),
     cosmetic_props: list[str] | tuple[str, ...] = (),
+    ast_data: dict[str, Any] | None = None,
+    luau_bin: str | None = None,
+    runner: str = "luau",
 ) -> tuple[str, list[Mutant]]:
     if file_path.replace("\\", "/").endswith("core/mutant.luau"):
         return source_text, []
+    if not source_text.strip():
+        return source_text, []
+
+    if ast_data is None:
+        ast_data = ouro_ast.extract_one("mutate", source_text, file_path=file_path, luau_bin=luau_bin, runner=runner)
+    if not ast_data.get("ok"):
+        print(f"mutate: skipping {ouro_ast.format_diagnostics(file_path, ast_data)}", file=sys.stderr)
+        return source_text, []
+
     cov_map = {ln: True for ln in covered_lines} if isinstance(covered_lines, set) else dict(covered_lines)
     ops = set(operators)
     extra_benign_res = [re.compile(p) for p in benign_calls if p]
@@ -1644,87 +476,17 @@ def instrument_source(
         re.compile(r"\.(?:" + "|".join(re.escape(p) for p in cosmetic_props if p) + r")\b") if cosmetic_props else None
     )
 
-    raw_lines = source_text.split("\n")
-    tokens = luau_lex.tokenize(source_text, include_comments=False)
-    if not tokens:
+    raw = source_text.encode("utf-8")
+    has_functions = bool(ast_data.get("hasFunctions"))
+    sites: list[dict[str, Any]] = list(ast_data.get("sites") or ())
+    if not sites:
         return source_text, []
 
-    in_type = _mark_type_tokens(tokens)
-    has_functions = any(not in_type[i] and tok.kind == "KEYWORD" and tok.value == "function" for i, tok in enumerate(tokens))
-
-    # Build per-token scope state (`stack` before each token)
-    n = len(tokens)
-    scope_before: list[tuple[str, ...]] = [()] * n
-    in_remote_before: list[bool] = [False] * n
-    stack: list[str] = []
-    remote_stack_depths: list[int] = []
-    fn_sig_until = -1
-    if_expr_depth = 0
-    for i, tok in enumerate(tokens):
-        scope_before[i] = tuple(stack)
-        in_remote_before[i] = bool(remote_stack_depths)
-        if in_type[i] or i < fn_sig_until:
-            continue
-        if tok.kind == "INTERP_BEGIN":
-            stack.append("delim")
-        elif tok.kind == "INTERP_END":
-            for s_idx in range(len(stack) - 1, -1, -1):
-                if stack[s_idx] == "delim":
-                    del stack[s_idx:]
-                    break
-        elif tok.kind == "OP" and not tok.is_type_angle:
-            if tok.value in ("(", "{", "["):
-                stack.append("delim")
-            elif tok.value in (")", "}", "]"):
-                for s_idx in range(len(stack) - 1, -1, -1):
-                    if stack[s_idx] == "delim":
-                        del stack[s_idx:]
-                        break
-        elif tok.kind == "KEYWORD":
-            if tok.value == "function":
-                if _is_remote_handler_start(tokens, i):
-                    remote_stack_depths.append(len(stack))
-                fn_sig_until = _function_body_start(tokens, i, in_type)
-                stack.append("func")
-            elif tok.value == "if":
-                if luau_lex.is_if_statement(tokens, i, in_type):
-                    stack.append("if_stmt")
-                else:
-                    if_expr_depth += 1
-            elif tok.value == "else" and if_expr_depth > 0 and (not stack or stack[-1] == "delim"):
-                if_expr_depth -= 1
-            elif tok.value == "do":
-                stack.append("do_block")
-            elif tok.value == "repeat":
-                stack.append("repeat_block")
-            elif tok.value == "until":
-                for s_idx in range(len(stack) - 1, -1, -1):
-                    if stack[s_idx] == "repeat_block":
-                        del stack[s_idx:]
-                        break
-            elif tok.value == "end":
-                for s_idx in range(len(stack) - 1, -1, -1):
-                    if stack[s_idx] in ("func", "if_stmt", "do_block"):
-                        del stack[s_idx:]
-                        break
-        while remote_stack_depths and len(stack) <= remote_stack_depths[-1]:
-            remote_stack_depths.pop()
-
-    scope_after_all = tuple(stack)
-
-    # Group non-attribute/non-type-declaration tokens by line
-    line_ranges: dict[int, tuple[int, int]] = {}
-    for i, tok in enumerate(tokens):
-        ln = tok.line
-        if ln not in line_ranges:
-            line_ranges[ln] = (i, i + 1)
-        else:
-            line_ranges[ln] = (line_ranges[ln][0], i + 1)
-
-    out_lines = list(raw_lines)
+    edits: list[tuple[int, int, int, bytes]] = []
     mutants: list[Mutant] = []
     next_id = start_id
     current_line = 0
+    current_top_level = False
 
     def room(pending: int = 0) -> bool:
         return max_mutants is None or len(mutants) + pending < max_mutants
@@ -1734,79 +496,425 @@ def instrument_source(
         mid = next_id
         next_id += 1
         line_key = trace_key if trace_key is not None else mid
-        mutants.append(Mutant(mid, file_path, current_line, op, orig, mutated, spec_filter, line_key=line_key))
+        mutants.append(
+            Mutant(
+                mid,
+                file_path,
+                current_line,
+                op,
+                orig,
+                mutated,
+                spec_filter,
+                line_key=line_key,
+                top_level=current_top_level,
+            )
+        )
         return mid
 
-    for line_no in sorted(line_ranges):
+    def add_edit(start: int, end: int, prio: int, text: str) -> None:
+        edits.append((start, end, prio, text.encode("utf-8")))
+
+    for site in sites:
         if max_mutants is not None and len(mutants) >= max_mutants:
             break
-        if not cov_map.get(line_no, False):
-            continue
-        lo, hi = line_ranges[line_no]
-        if in_type[lo]:
-            continue
-        # Ensure no token on this line spans across a newline (e.g. multiline long string or multiline interpolation)
-        if tokens[lo].line != line_no or "\n" in source_text[tokens[lo].start : tokens[hi - 1].end]:
+        line_no = int(site["line"])
+        end_line = int(site.get("endLine", line_no))
+        if not any(cov_map.get(ln, False) for ln in range(line_no, end_line + 1)):
             continue
 
-        sc_before = scope_before[lo]
-        sc_after = scope_before[hi] if hi < n else scope_after_all
-        # Must start outside open `(...)` / `{...}` / `[...]` delimiters and inside a function when the file has functions
-        if sc_before and sc_before[-1] == "delim":
+        is_top_level = bool(site.get("topLevel"))
+        if has_functions and is_top_level:
             continue
-        if sc_after and sc_after[-1] == "delim":
-            continue
-        fn_depth = sum(1 for s in sc_before if s == "func")
-        if has_functions and fn_depth == 0:
-            continue
-
-        if _can_continue_from_prev(tokens, lo, in_type):
-            continue
-        if _continues_onto_next(tokens, hi - 1, in_type):
-            continue
-
-        is_early_guard = (
-            lo > 0
-            and tokens[lo - 1].kind == "KEYWORD"
-            and tokens[lo - 1].value == "then"
-            and hi < n
-            and tokens[hi].kind == "KEYWORD"
-            and tokens[hi].value in ("end", "else", "elseif")
-        )
 
         current_line = line_no
-        before_count = len(mutants)
-        mutated_stmt = _mutate_token_slice(
-            tokens,
-            in_type,
-            lo,
-            hi,
-            source_text,
-            ops,
-            room,
-            add_mutant,
-            extra_benign_res,
-            extra_cosmetic_re,
-            is_early_guard=is_early_guard,
-            in_remote=in_remote_before[lo],
-        )
-        is_top_level = fn_depth == 0
-        for added_mut in mutants[before_count:]:
-            added_mut.top_level = is_top_level
-        if mutated_stmt is not None:
-            raw_line = raw_lines[line_no - 1]
-            # Preserve exact leading indentation and any trailing comment on the line
-            line_start_offset = source_text.rfind("\n", 0, tokens[lo].start) + 1
-            indent = source_text[line_start_offset : tokens[lo].start]
-            trailing = source_text[tokens[hi - 1].end : line_start_offset + len(raw_line)]
-            if trailing.strip() and not trailing.lstrip().startswith("--"):
-                trailing = ""
-            # Note: drop trailing `--` line comments when ending with `else (...)`? No — in Luau `--` comments run to EOL,
-            # so `... then a = 2 end -- trailing comment` is 100% valid! Keep trailing whitespace stripped if comment-only?
-            # Wait: keeping clean statement without trailing `--` comment matches `endswith("then a.Covered = 2 end")`.
-            out_lines[line_no - 1] = f"{indent}{mutated_stmt}"
+        current_top_level = is_top_level
+        kind = str(site["kind"])
+        in_remote = bool(site.get("inRemote"))
 
-    return "\n".join(out_lines), mutants
+        # 1. Conditional statements: `if`, `elseif`, `while`, `until`
+        if kind == "cond":
+            if site.get("hasClosures") or site.get("hasMultilineString"):
+                continue
+            kw = str(site["kw"])
+            cs, ce = int(site["condStart"]), int(site["condFinish"])
+            comments = site.get("comments") or []
+            cond_orig = raw[cs:ce].decode("utf-8")
+            cond_flat = _strip_comments_and_flatten(raw, cs, ce, comments)
+            closer_suffix = " do" if kw == "while" else (" then" if kw in ("if", "elseif") else "")
+            orig_desc = f"{kw} {cond_flat}{closer_suffix}"
+
+            cond_muts: list[tuple[str, str, str]] = []
+            has_cond_inv = False
+            is_trivial_loop_const = kw in ("while", "until") and bool(site.get("trivialConst"))
+            if "cond_inv" in ops and not is_trivial_loop_const and room(len(cond_muts)):
+                has_cond_inv = True
+                cond_muts.append(("cond_inv", f"not ({cond_flat})", f"{kw} not ({cond_flat}){closer_suffix}"))
+
+            for op_name, mut_expr in _build_expr_mutants(
+                raw,
+                cs,
+                ce,
+                site.get("exprSites") or [],
+                comments,
+                ops,
+                has_logic=bool(site.get("hasLogic")),
+                skip_simple_eq=has_cond_inv,
+                in_remote=in_remote,
+            ):
+                if not room(len(cond_muts)):
+                    break
+                cond_muts.append((op_name, f"({mut_expr})", f"{kw} {mut_expr}{closer_suffix}"))
+
+            if not cond_muts:
+                continue
+            trace_key: int | None = None
+            branches: list[str] = []
+            for idx, (op_name, expr_str, desc) in enumerate(cond_muts):
+                mid = add_mutant(op_name, orig_desc, desc, trace_key=trace_key)
+                if trace_key is None:
+                    trace_key = mid
+                branches.append(f"{'if' if idx == 0 else 'elseif'} {SWITCH} == {mid} then {expr_str}")
+            assert trace_key is not None
+            add_edit(
+                cs,
+                ce,
+                10,
+                f"({' '.join(branches)} elseif {SWITCH} == -1 and _SERT_M.h({trace_key}) then false else ({cond_orig}))",
+            )
+            continue
+
+        # 2. `return ...`
+        if kind == "return":
+            values: list[dict[str, Any]] = site.get("values") or []
+            if not values:
+                continue
+            if any(v.get("isFunctionExpr") or v.get("hasClosures") or v.get("hasMultilineString") for v in values):
+                continue
+            ss, se = int(site["start"]), int(site["finish"])
+            comments = site.get("comments") or []
+            stmt_flat = _strip_comments_and_flatten(raw, ss, se, comments)
+            rhs_start = int(values[0]["start"])
+            rhs_orig = raw[rhs_start:se].decode("utf-8")
+            rhs_flat = _strip_comments_and_flatten(raw, rhs_start, se, comments)
+
+            if len(values) == 1 and values[0].get("isNilLiteral"):
+                continue
+
+            if values[0].get("isBoolLiteral"):
+                val_str = "true" if values[0].get("boolValue") else "false"
+                inv_str = "false" if val_str == "true" else "true"
+                if len(values) == 1:
+                    if "ret_val" in ops and room():
+                        mid = add_mutant("ret_val", stmt_flat, f"return {inv_str}")
+                        add_edit(ss, se, 10, _wrap_trace(mid, f"return if {SWITCH} == {mid} then {inv_str} else {val_str}"))
+                    continue
+                ret_branches: list[tuple[str, str]] = []
+                if "ret_val" in ops and room():
+                    ret_branches.append(("ret_val", f"return {inv_str}"))
+                seg_flats = [_strip_comments_and_flatten(raw, int(v["start"]), int(v["finish"]), v.get("comments") or []) for v in values]
+                for seg_idx in range(1, len(values)):
+                    v = values[seg_idx]
+                    for op_name, mut_e in _build_expr_mutants(
+                        raw,
+                        int(v["start"]),
+                        int(v["finish"]),
+                        v.get("exprSites") or [],
+                        v.get("comments") or [],
+                        ops,
+                        has_logic=bool(v.get("hasLogic")),
+                        allow_nil_guard=True,
+                        in_remote=in_remote,
+                    ):
+                        if not room(len(ret_branches)):
+                            break
+                        rebuilt = [mut_e if j == seg_idx else seg_flats[j] for j in range(len(values))]
+                        ret_branches.append((op_name, f"return {', '.join(rebuilt)}"))
+                if not ret_branches:
+                    continue
+                if len(ret_branches) == 1 and ret_branches[0][0] == "ret_val":
+                    mid = add_mutant("ret_val", stmt_flat, f"return {inv_str}")
+                    add_edit(ss, se, 10, _wrap_trace(mid, f"if {SWITCH} == {mid} then return {inv_str} end return {rhs_orig}"))
+                    continue
+                trace_key = None
+                conds: list[str] = []
+                for idx, (op_n, r_stmt) in enumerate(ret_branches):
+                    mid = add_mutant(op_n, stmt_flat, r_stmt, trace_key=trace_key)
+                    if trace_key is None:
+                        trace_key = mid
+                    conds.append(f"{'if' if idx == 0 else 'elseif'} {SWITCH} == {mid} then {r_stmt}")
+                assert trace_key is not None
+                add_edit(ss, se, 10, _wrap_trace(trace_key, f"{' '.join(conds)} end return {rhs_orig}"))
+                continue
+
+            seg_flats = [_strip_comments_and_flatten(raw, int(v["start"]), int(v["finish"]), v.get("comments") or []) for v in values]
+            ret_muts: list[tuple[str, str]] = []
+            has_bool_expr_flip = False
+            for seg_idx, v in enumerate(values):
+                for op_name, mut_e in _build_expr_mutants(
+                    raw,
+                    int(v["start"]),
+                    int(v["finish"]),
+                    v.get("exprSites") or [],
+                    v.get("comments") or [],
+                    ops,
+                    has_logic=bool(v.get("hasLogic")),
+                    allow_nil_guard=True,
+                    in_remote=in_remote,
+                ):
+                    if not room(len(ret_muts)):
+                        break
+                    if op_name in ("rel_flip", "logic_op") and len(values) == 1:
+                        has_bool_expr_flip = True
+                    rebuilt = [mut_e if j == seg_idx else seg_flats[j] for j in range(len(values))]
+                    ret_muts.append((op_name, f"return {', '.join(rebuilt)}"))
+
+            is_benign_tail = (
+                bool(values[0].get("isStringLiteral"))
+                or bool(_BENIGN_CALL_RE.match(rhs_flat))
+                or bool(_BENIGN_TAIL_RE.search(rhs_flat))
+            )
+            if (
+                "ret_val" in ops
+                and not site.get("isEarlyGuard")
+                and not is_benign_tail
+                and not has_bool_expr_flip
+                and not values[0].get("isNilLiteral")
+                and room(len(ret_muts))
+            ):
+                ret_muts.append(("ret_val", "return nil"))
+
+            if not ret_muts:
+                continue
+            trace_key = None
+            conds = []
+            for idx, (op_n, r_stmt) in enumerate(ret_muts):
+                mid = add_mutant(op_n, stmt_flat, r_stmt, trace_key=trace_key)
+                if trace_key is None:
+                    trace_key = mid
+                conds.append(f"{'if' if idx == 0 else 'elseif'} {SWITCH} == {mid} then {r_stmt}")
+            assert trace_key is not None
+            add_edit(ss, se, 10, _wrap_trace(trace_key, f"{' '.join(conds)} end return {rhs_orig}"))
+            continue
+
+        # 3. `local` / `const` variable bindings
+        if kind == "local":
+            values = site.get("values") or []
+            if not values:
+                continue
+            ss, se = int(site["start"]), int(site["finish"])
+            eq_s = int(site["eqStart"])
+            num_lhs = int(site["numVars"])
+            comments = site.get("comments") or []
+            stmt_flat = _strip_comments_and_flatten(raw, ss, se, comments)
+            lhs_decl_flat = _strip_comments_and_flatten(raw, ss, eq_s, comments).rstrip()
+
+            if num_lhs == 1 and len(values) == 1:
+                v = values[0]
+                vs, ve = int(v["start"]), int(v["finish"])
+                expr_muts = _build_expr_mutants(
+                    raw,
+                    vs,
+                    ve,
+                    v.get("exprSites") or [],
+                    v.get("comments") or [],
+                    ops,
+                    has_logic=bool(v.get("hasLogic")),
+                    allow_nil_guard=True,
+                    in_remote=in_remote,
+                    has_closures=bool(v.get("isFunctionExpr") or v.get("hasClosures")),
+                    has_multiline_str=bool(v.get("hasMultilineString")),
+                )
+                chosen: list[tuple[str, str]] = []
+                for op_name, mut_rhs in expr_muts:
+                    if not room(len(chosen)):
+                        break
+                    chosen.append((op_name, mut_rhs))
+                if not chosen:
+                    continue
+                rhs_orig = raw[vs:ve].decode("utf-8")
+                trace_key = None
+                branches = []
+                for idx, (op_name, mut_rhs) in enumerate(chosen):
+                    mid = add_mutant(op_name, stmt_flat, f"{lhs_decl_flat} = {mut_rhs}", trace_key=trace_key)
+                    if trace_key is None:
+                        trace_key = mid
+                    branches.append(f"{'if' if idx == 0 else 'elseif'} {SWITCH} == {mid} then ({mut_rhs})")
+                assert trace_key is not None
+                add_edit(ss, ss, 20, f"if {SWITCH} == -1 then _SERT_M.h({trace_key}) end ")
+                add_edit(vs, ve, 10, f"{' '.join(branches)} else ({rhs_orig})")
+                continue
+
+            seg_flats = [_strip_comments_and_flatten(raw, int(v["start"]), int(v["finish"]), v.get("comments") or []) for v in values]
+            pending_count = 0
+            first_multi_id: int | None = None
+            seg_edits: list[tuple[int, int, str]] = []
+            for seg_idx, v in enumerate(values):
+                # Do not parenthesize the final RHS if it must expand multiple return values into remaining LHS vars.
+                if seg_idx == len(values) - 1 and num_lhs > len(values):
+                    continue
+                vs, ve = int(v["start"]), int(v["finish"])
+                seg_muts = _build_expr_mutants(
+                    raw,
+                    vs,
+                    ve,
+                    v.get("exprSites") or [],
+                    v.get("comments") or [],
+                    ops,
+                    has_logic=bool(v.get("hasLogic")),
+                    allow_nil_guard=True,
+                    in_remote=in_remote,
+                    has_closures=bool(v.get("isFunctionExpr") or v.get("hasClosures")),
+                    has_multiline_str=bool(v.get("hasMultilineString")),
+                )
+                picked: list[tuple[str, str]] = []
+                for op_name, mut_rhs in seg_muts:
+                    if not room(pending_count + len(picked)):
+                        break
+                    picked.append((op_name, mut_rhs))
+                if not picked:
+                    continue
+                pending_count += len(picked)
+                seg_orig = raw[vs:ve].decode("utf-8")
+                branches = []
+                for idx, (op_name, mut_rhs) in enumerate(picked):
+                    preview_rhs = ", ".join(mut_rhs if j == seg_idx else seg_flats[j] for j in range(len(values)))
+                    mid = add_mutant(op_name, stmt_flat, f"{lhs_decl_flat} = {preview_rhs}", trace_key=first_multi_id)
+                    if first_multi_id is None:
+                        first_multi_id = mid
+                    branches.append(f"{'if' if idx == 0 else 'elseif'} {SWITCH} == {mid} then ({mut_rhs})")
+                seg_edits.append((vs, ve, f"({' '.join(branches)} else ({seg_orig}))"))
+
+            if first_multi_id is not None:
+                add_edit(ss, ss, 20, f"if {SWITCH} == -1 then _SERT_M.h({first_multi_id}) end ")
+                for vs, ve, repl in seg_edits:
+                    add_edit(vs, ve, 10, repl)
+            continue
+
+        # 3b. Numeric `for i = start, #x [, step] do` (`off_by_one`)
+        if kind == "for_num":
+            if "off_by_one" not in ops or site.get("hasClosures") or site.get("hasMultilineString"):
+                continue
+            ss = int(site["start"])
+            ts, te = int(site["toStart"]), int(site["toFinish"])
+            comments = site.get("comments") or []
+            lim_muts = _build_expr_mutants(raw, ts, te, site.get("exprSites") or [], comments, {"off_by_one"})
+            chosen_lim: list[tuple[str, str]] = []
+            for op_name, mut_lim in lim_muts:
+                if not room(len(chosen_lim)):
+                    break
+                chosen_lim.append((op_name, mut_lim))
+            if not chosen_lim:
+                continue
+            lim_orig = raw[ts:te].decode("utf-8")
+            lim_flat = _strip_comments_and_flatten(raw, ts, te, comments)
+            header_prefix = _strip_comments_and_flatten(raw, ss, ts, [])
+            orig_desc = f"{header_prefix}{lim_flat} do"
+            branches = []
+            first_for_id: int | None = None
+            for idx, (op_name, mut_lim) in enumerate(chosen_lim):
+                preview_lim = (
+                    mut_lim[1:-1] if (mut_lim.startswith("(") and mut_lim.endswith(")") and lim_flat.startswith("#")) else mut_lim
+                )
+                mid = add_mutant(op_name, orig_desc, f"{header_prefix}{preview_lim} do", trace_key=first_for_id)
+                if first_for_id is None:
+                    first_for_id = mid
+                branches.append(f"{'if' if idx == 0 else 'elseif'} {SWITCH} == {mid} then {mut_lim}")
+            assert first_for_id is not None
+            add_edit(ss, ss, 20, f"if {SWITCH} == -1 then _SERT_M.h({first_for_id}) end ")
+            add_edit(ts, te, 10, f"({' '.join(branches)} else ({lim_orig}))")
+            continue
+
+        # 4. Assignments (`lhs = rhs`) & Compound assignments (`lhs += rhs`, ...)
+        if kind in ("assign", "compound"):
+            ss, se = int(site["start"]), int(site["finish"])
+            comments = site.get("comments") or []
+            if kind == "compound":
+                op_tok = str(site["opTok"])
+                lhs_end = int(site["opStart"])
+                values = [site["value"]]
+            else:
+                op_tok = "="
+                lhs_end = int(site["eqStart"])
+                values = site.get("values") or []
+                if not values:
+                    continue
+
+            lhs_flat = _strip_comments_and_flatten(raw, ss, lhs_end, comments).rstrip()
+            stmt_flat = _strip_comments_and_flatten(raw, ss, se, comments)
+            is_cosmetic = bool(_COSMETIC_PROP_RE.search(lhs_flat)) or bool(extra_cosmetic_re and extra_cosmetic_re.search(lhs_flat))
+            any_closure = any(v.get("isFunctionExpr") or v.get("hasClosures") for v in values)
+            any_ml_str = any(v.get("hasMultilineString") for v in values)
+
+            stmt_muts: list[tuple[str, str]] = []
+            if not any_closure and not any_ml_str:
+                seg_flats = [
+                    _strip_comments_and_flatten(raw, int(v["start"]), int(v["finish"]), v.get("comments") or []) for v in values
+                ]
+                if kind == "compound" and op_tok in _COMPOUND_FLIP_MAP and "arith_op" in ops and room(len(stmt_muts)):
+                    flipped_op = _COMPOUND_FLIP_MAP[op_tok]
+                    stmt_muts.append(("arith_op", f"{lhs_flat} {flipped_op} {seg_flats[0]}"))
+
+                for seg_idx, v in enumerate(values):
+                    for op_name, mut_e in _build_expr_mutants(
+                        raw,
+                        int(v["start"]),
+                        int(v["finish"]),
+                        v.get("exprSites") or [],
+                        v.get("comments") or [],
+                        ops,
+                        has_logic=bool(v.get("hasLogic")),
+                        allow_nil_guard=True,
+                        in_remote=in_remote,
+                    ):
+                        if not room(len(stmt_muts)):
+                            break
+                        rebuilt_rhs = ", ".join(mut_e if j == seg_idx else seg_flats[j] for j in range(len(values)))
+                        stmt_muts.append((op_name, f"{lhs_flat} {op_tok} {rebuilt_rhs}"))
+
+            do_delete = "stmt_del" in ops and not is_cosmetic and room(len(stmt_muts))
+            if not stmt_muts and not do_delete:
+                continue
+
+            if not stmt_muts and do_delete:
+                # Zero-width wrapper preserves inner closure mutations & exact line numbers with zero overlap.
+                mid_del = add_mutant("stmt_del", stmt_flat, "-- deleted statement")
+                add_edit(ss, ss, 30, f"if {SWITCH} == -1 then _SERT_M.h({mid_del}) end if {SWITCH} ~= {mid_del} then ")
+                add_edit(se, se, 1, " end")
+                continue
+
+            stmt_orig = raw[ss:se].decode("utf-8")
+            parts: list[str] = []
+            first_assign_id: int | None = None
+            for idx, (op_name, m_stmt) in enumerate(stmt_muts):
+                mid = add_mutant(op_name, stmt_flat, m_stmt, trace_key=first_assign_id)
+                if first_assign_id is None:
+                    first_assign_id = mid
+                parts.append(f"{'if' if idx == 0 else 'elseif'} {SWITCH} == {mid} then {m_stmt}")
+            if do_delete:
+                mid_del = add_mutant("stmt_del", stmt_flat, "-- deleted statement", trace_key=first_assign_id)
+                assert first_assign_id is not None
+                parts.append(f"elseif {SWITCH} ~= {mid_del} then {stmt_orig} end")
+                add_edit(ss, se, 10, _wrap_trace(first_assign_id, " ".join(parts)))
+            else:
+                assert first_assign_id is not None
+                parts.append(f"else {stmt_orig} end")
+                add_edit(ss, se, 10, _wrap_trace(first_assign_id, " ".join(parts)))
+            continue
+
+        # 5. Void function/method calls (`stmt_del`)
+        if kind == "call":
+            if "stmt_del" not in ops or not room():
+                continue
+            ss, se = int(site["start"]), int(site["finish"])
+            stmt_flat = _NEWLINE_RE.sub(" ", raw[ss:se].decode("utf-8"))
+            if bool(_BENIGN_CALL_RE.match(stmt_flat)) or any(r.search(stmt_flat) for r in extra_benign_res):
+                continue
+            mid_del = add_mutant("stmt_del", stmt_flat, "-- deleted statement")
+            # Paired zero-width wrapper lets any callback closures inside the call mutate independently!
+            add_edit(ss, ss, 30, f"if {SWITCH} == -1 then _SERT_M.h({mid_del}) end if {SWITCH} ~= {mid_del} then ")
+            add_edit(se, se, 1, " end")
+
+    return _apply_byte_edits(raw, edits), mutants
 
 
 # -- Zero-copy staging & overlay workspace ---------------------------------------------------------------------------
@@ -1823,14 +931,25 @@ def _guard_inside(work_root: Path, path: Path) -> Path:
     return path
 
 
+def _splice_at_byte_offset(text: str, offset: int, prefix: str, suffix: str = "") -> str:
+    raw = text.encode("utf-8")
+    if offset >= len(raw):
+        sep = "" if not text or text.endswith("\n") else "\n"
+        return f"{text}{sep}{prefix}{suffix}"
+    return (raw[:offset] + prefix.encode("utf-8") + raw[offset:] + suffix.encode("utf-8")).decode("utf-8")
+
+
 def wrap_staged_source(instrumented_source: str, original_source: str | None = None) -> str:
     """Wrap instrumented source into a lexical `function(_ENV, ...)` module with ZERO `getfenv`/`setfenv`,
     binding `_SERT_M` at outer chunk scope via `@__SERT_MUTANT` so `_SERT_M.id` reads the shared VM slot."""
     ref_src = original_source if original_source is not None else instrumented_source.replace(SWITCH, "0")
+    if ref_src.startswith("#!"):
+        ref_src = "--" + ref_src[2:]
     staged_body = instrumented_source
     if staged_body.startswith("#!"):
         staged_body = "--" + staged_body[2:]
-    used = sorted(luau_lex.referenced_identifiers(ref_src) & run_mod.ENV_GLOBAL_SET)
+    ref_ast = ouro_ast.analyze_one(ref_src)
+    used = sorted(set(ref_ast.get("globals") or ()) & run_mod.ENV_GLOBAL_SET)
     if used:
         lhs = ", ".join(used)
         rhs = ", ".join(f"_ENV.{name}" for name in used)
@@ -1838,21 +957,21 @@ def wrap_staged_source(instrumented_source: str, original_source: str | None = N
     else:
         binding = ""
     wrapper_open = f"{MUTANT_PREAMBLE}{run_mod.LEXICAL_MARKER} {binding}"
-    offset = luau_lex.first_code_offset(staged_body)
-    if offset >= len(staged_body):
+    offset = int((ref_ast if staged_body == ref_src else ouro_ast.analyze_one(staged_body)).get("firstCodeOffset", 0))
+    if offset >= len(staged_body.encode("utf-8")):
         sep = "" if not staged_body or staged_body.endswith("\n") else "\n"
         return f"{staged_body}{sep}{wrapper_open}return nil end\n"
-    return f"{staged_body[:offset]}{wrapper_open}{staged_body[offset:]}\nend\n"
+    return _splice_at_byte_offset(staged_body, offset, wrapper_open, "\nend\n")
 
 
 def _direct_source(src: str) -> str:
     if SWITCH not in src or MUTANT_PREAMBLE in src:
         return src
     body = ("--" + src[2:]) if src.startswith("#!") else src
-    offset = luau_lex.first_code_offset(body)
-    if offset >= len(body):
+    offset = int(ouro_ast.analyze_one(body).get("firstCodeOffset", 0))
+    if offset >= len(body.encode("utf-8")):
         return src
-    return f"{body[:offset]}{MUTANT_PREAMBLE}{body[offset:]}"
+    return _splice_at_byte_offset(body, offset, MUTANT_PREAMBLE)
 
 
 _ACTIVE_PROCS: set[subprocess.Popen] = set()
@@ -1989,11 +1108,11 @@ def _compile_check_source(src: str, original_source: str, wrap: bool) -> str:
     # Compile-check unwrapped modules inside an uncalled `return function(...)` wrapper on line 1 of code
     # so Roblox globals / side effects do not execute during staging while preserving 1:1 error line numbers.
     direct = _direct_source(src)
-    offset = luau_lex.first_code_offset(direct)
-    if offset >= len(direct):
+    offset = int(ouro_ast.analyze_one(direct).get("firstCodeOffset", 0))
+    if offset >= len(direct.encode("utf-8")):
         sep = "" if not direct or direct.endswith("\n") else "\n"
         return f"{direct}{sep}return function(...) end\n"
-    return f"{direct[:offset]}return function(...) {direct[offset:]}\nend\n"
+    return _splice_at_byte_offset(direct, offset, "return function(...) ", "\nend\n")
 
 
 def compile_and_stage_file(
@@ -2703,10 +1822,12 @@ CACHE_FILE = WORK_DIR / "cache.json"
 
 
 def _normalized_tokens_digest(source_text: str) -> str:
-    """Hash tokenized source ignoring whitespace and comments for incremental mutant caching."""
-    tokens = luau_lex.tokenize(source_text, include_comments=False)
-    payload = json.dumps([(tok.kind, tok.value) for tok in tokens], separators=(",", ":"))
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    """Hash Ouro-tokenized source ignoring whitespace and comments for incremental mutant caching."""
+    data = ouro_ast.analyze_one(source_text)
+    digest = data.get("tokenDigest")
+    if isinstance(digest, str) and digest:
+        return digest
+    return hashlib.sha256(source_text.encode("utf-8")).hexdigest()
 
 
 def _file_sha256_cached(root: Path, rel_path: str, memo: dict[str, str]) -> str:
@@ -4215,6 +3336,11 @@ def main(
     prev_sigterm = signal.signal(signal.SIGTERM, interrupt) if threading.current_thread() is threading.main_thread() else None
 
     try:
+        sources_by_rel: dict[str, str] = {}
+        for rel_path in target_files:
+            sources_by_rel[rel_path] = (cfg.root / rel_path).read_text(encoding="utf-8", errors="replace")
+        ast_by_rel = ouro_ast.extract_batch("mutate", sources_by_rel, luau_bin=luau_bin, runner=runner)
+
         staged_tasks: list[tuple[Path, Path, str, str, list[Mutant]]] = []
         for rel_path in target_files:
             src_path = _guard_inside(work_root, work_root / rel_path)
@@ -4223,7 +3349,7 @@ def main(
                     _link_file(cfg.root / rel_path, src_path)
                 continue
             staged_path = _guard_inside(work_root, stage_files_dir / rel_path)
-            source_text = (cfg.root / rel_path).read_text(encoding="utf-8", errors="replace")
+            source_text = sources_by_rel[rel_path]
             remaining = (settings.max_mutants - (next_id - 1)) if settings.max_mutants is not None else None
             instrumented, file_mutants = instrument_source(
                 source_text,
@@ -4235,6 +3361,9 @@ def main(
                 spec_filter=resolve_spec_filter(rel_path, settings.specs_map),
                 benign_calls=settings.benign_calls,
                 cosmetic_props=settings.cosmetic_props,
+                ast_data=ast_by_rel.get(rel_path),
+                luau_bin=luau_bin,
+                runner=runner,
             )
             if not file_mutants:
                 if not src_path.exists():

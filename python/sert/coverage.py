@@ -14,7 +14,7 @@ import re
 import subprocess
 import sys
 
-from sert import config as config_mod, luau_lex
+from sert import config as config_mod, ouro_ast
 from sert.util import FAILED, SertError, annotate, as_list, on_github_actions, step_summary, write_atomic
 
 STAGE_PREFIXES = (
@@ -122,20 +122,10 @@ def filter_diff_files(files: dict[str, dict[int, bool]], diff_lines: dict[str, s
     return filtered
 
 
-_NON_EXEC_ONLY = frozenset({"end", "else", "do", "then", ")", "}", "]", ";", ","})
-
-
-def _executable_lines(source: str) -> set[int]:
-    tokens = luau_lex.tokenize(source, include_comments=False)
-    in_type = luau_lex.mark_type_tokens(tokens)
-    exec_lines: set[int] = set()
-    for idx, tok in enumerate(tokens):
-        if in_type[idx]:
-            continue
-        if tok.kind in ("KEYWORD", "OP") and tok.value in _NON_EXEC_ONLY:
-            continue
-        exec_lines.add(tok.line)
-    return exec_lines
+def _executable_lines(source: str, *, ast_data: dict[str, object] | None = None) -> set[int]:
+    data = ast_data if ast_data is not None else ouro_ast.analyze_one(source)
+    raw = data.get("execLines")
+    return {int(ln) for ln in raw} if isinstance(raw, list) else set()
 
 
 def inject_uncovered_diff_files(
@@ -147,6 +137,7 @@ def inject_uncovered_diff_files(
     exclude: list[str] = (),
 ) -> None:
     excl = list(exclude)
+    pending: dict[str, tuple[set[int], str]] = {}
     for rel, mod_lines in diff_lines.items():
         if rel in all_cov_files or not mod_lines or Path(rel).suffix not in (".luau", ".lua"):
             continue
@@ -159,7 +150,12 @@ def inject_uncovered_diff_files(
             source = target.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        exec_lns = _executable_lines(source)
+        pending[rel] = (mod_lines, source)
+    if not pending:
+        return
+    ast_by_rel = ouro_ast.analyze_batch({rel: src for rel, (_, src) in pending.items()})
+    for rel, (mod_lines, source) in pending.items():
+        exec_lns = _executable_lines(source, ast_data=ast_by_rel[rel])
         uncovered = sorted(ln for ln in mod_lines if ln in exec_lns)
         if uncovered:
             filtered[rel] = {ln: False for ln in uncovered}

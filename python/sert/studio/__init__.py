@@ -39,7 +39,7 @@ import tempfile
 import threading
 import time
 
-from sert import agent, config as sert_config, graph as graph_mod, luau_lex, run as run_mod, snapshots as snapshots_mod
+from sert import agent, config as sert_config, graph as graph_mod, ouro_ast, run as run_mod, snapshots as snapshots_mod
 from sert.markers import (
     FILE,
     FRAME,
@@ -519,6 +519,8 @@ def _ensure_service_node(tree: dict, service: str) -> dict:
 
 def stage_zero_return_specs(root: str, spec_files: list[str], dest_dir: str) -> int:
     count = 0
+    readable: list[tuple[str, str, str, str]] = []
+    sources: dict[str, str] = {}
     for path in spec_files:
         rel = os.path.relpath(path, root).replace("\\", "/")
         parts = [p for p in rel.split("/") if p]
@@ -531,7 +533,12 @@ def stage_zero_return_specs(root: str, spec_files: list[str], dest_dir: str) -> 
             shutil.copy2(path, out_path)
             count += 1
             continue
-        if not luau_lex.has_top_level_return(source):
+        readable.append((rel, out_path, source, path))
+        sources[rel] = source
+
+    ast_by_rel = ouro_ast.analyze_batch(sources) if sources else {}
+    for rel, out_path, source, _path in readable:
+        if not bool(ast_by_rel[rel].get("hasTopLevelReturn", False)):
             suffix = "return nil\n" if source.endswith("\n") or not source else "\nreturn nil\n"
             source = source + suffix
         with open(out_path, "w", encoding="utf-8", newline="\n") as fh:

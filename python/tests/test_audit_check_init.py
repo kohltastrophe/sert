@@ -13,7 +13,7 @@ import unittest
 from unittest import mock
 
 import helpers
-from sert import audit, check, cli, fetch, graph, luau_lex, markers, run, studio, util
+from sert import audit, check, cli, fetch, graph, markers, run, studio, util
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -241,7 +241,7 @@ class AuditTest(helpers.Case):
             "end\n"
             "return M\n"
         )
-        exports = audit._extract_module_exports(luau_lex.tokenize(src), "src/Foo.luau")
+        exports = audit._extract_module_exports(src, "src/Foo.luau")
         self.assertEqual([(e.name, e.start_line, e.end_line) for e in exports], [("M.public", 2, 11)])
 
 

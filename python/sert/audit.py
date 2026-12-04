@@ -15,22 +15,15 @@ from sert import agent
 from sert import config as config_mod
 from sert import coverage as coverage_mod
 from sert import graph as graph_mod
-from sert import luau_lex
 from sert import markers as markers_mod
+from sert import ouro_ast
 from sert import run as run_mod
 from sert import util
 
-_EQ_METHODS = frozenset({"eq", "equals", "equal", "deepEq", "deepEqual", "strictEq"})
-_NE_METHODS = frozenset({"ne", "notEq", "notEqual"})
-_OK_METHODS = frozenset({"ok", "truthy"})
-_ASSERT_RECEIVERS = frozenset({"sert", "t", "expect", "assert"})
-_THROWS_METHODS = frozenset({"throws", "throwsAsync", "rejects"})
-_DOES_NOT_THROW_METHODS = frozenset({"doesNotThrow", "notThrows"})
 _REMOTE_EVENT_TOKENS = frozenset({"fuzzRemote", "remotePayload", "FireServer", "OnServerEvent"})
 _REMOTE_INVOKE_TOKENS = frozenset({"fuzzRemote", "remotePayload", "InvokeServer", "OnServerInvoke"})
 _REMOTE_COVER_TOKENS = _REMOTE_EVENT_TOKENS | _REMOTE_INVOKE_TOKENS
 _GENERIC_NAMES = frozenset({"remote", "event", "func", "function", "rf", "re", "self", "script", "remotes"})
-_REQ_TAIL_RE = re.compile(r"([A-Za-z0-9_.-]+)$")
 _EXPORT_LINE_RE = re.compile(r"^(.*?)(?::L\d+-L\d+)?$")
 
 
@@ -57,209 +50,20 @@ class ExportSpan:
         }
 
 
-def _sig_tokens(source: str) -> list[luau_lex.Token]:
-    return [tok for tok in luau_lex.tokenize(source, include_comments=False) if tok.kind != "COMMENT"]
-
-
-def _split_call_args(tokens: list[luau_lex.Token], open_idx: int, close_idx: int) -> list[list[luau_lex.Token]]:
-    args: list[list[luau_lex.Token]] = []
-    cur: list[luau_lex.Token] = []
-    paren = bracket = brace = 0
-    for tok in tokens[open_idx + 1 : close_idx]:
-        if tok.kind == "OP":
-            if tok.value == "(":
-                paren += 1
-            elif tok.value == ")":
-                paren = max(0, paren - 1)
-            elif tok.value == "[":
-                bracket += 1
-            elif tok.value == "]":
-                bracket = max(0, bracket - 1)
-            elif tok.value == "{":
-                brace += 1
-            elif tok.value == "}":
-                brace = max(0, brace - 1)
-            elif tok.value == "," and paren == 0 and bracket == 0 and brace == 0:
-                args.append(cur)
-                cur = []
-                continue
-        cur.append(tok)
-    if cur or args:
-        args.append(cur)
-    return args
-
-
-def _strip_outer_parens(expr: list[luau_lex.Token]) -> list[luau_lex.Token]:
-    out = list(expr)
-    while len(out) >= 2 and out[0].kind == "OP" and out[0].value == "(":
-        close = luau_lex.matching_close(out, 0)
-        if close == len(out) - 1:
-            out = out[1:-1]
-        else:
-            break
-    return out
-
-
-def _expr_sig(expr: list[luau_lex.Token]) -> tuple[tuple[str, str], ...]:
-    stripped = _strip_outer_parens(expr)
-    return tuple((tok.kind, tok.value) for tok in stripped)
-
-
-def _is_nil_literal(expr: list[luau_lex.Token]) -> bool:
-    stripped = _strip_outer_parens(expr)
-    return len(stripped) == 1 and stripped[0].kind == "KEYWORD" and stripped[0].value == "nil"
-
-
-def _is_non_nil_literal(expr: list[luau_lex.Token]) -> bool:
-    stripped = _strip_outer_parens(expr)
-    if not stripped:
-        return False
-    if len(stripped) == 1:
-        tok = stripped[0]
-        if tok.kind in ("NUMBER", "STRING", "INTERP_FULL"):
-            return True
-        if tok.kind == "KEYWORD" and tok.value in ("true", "false"):
-            return True
-        return False
-    first, last = stripped[0], stripped[-1]
-    if first.kind == "INTERP_BEGIN" and last.kind == "INTERP_END":
-        return True
-    if first.kind == "OP" and first.value == "{" and luau_lex.matching_close(stripped, 0) == len(stripped) - 1:
-        return True
-    if first.kind == "KEYWORD" and first.value == "function" and last.kind == "KEYWORD" and last.value == "end":
-        return True
-    if first.kind == "OP" and first.value in ("-", "#"):
-        return _is_non_nil_literal(stripped[1:])
-    if first.kind == "KEYWORD" and first.value == "not":
-        return len(stripped) > 1
-    return False
-
-
-def _extract_callee(tokens: list[luau_lex.Token], open_paren_idx: int) -> tuple[list[str], int] | None:
-    if open_paren_idx <= 0:
-        return None
-    idx = open_paren_idx - 1
-    if tokens[idx].kind != "IDENT":
-        return None
-    parts = [tokens[idx].value]
-    pos = idx - 1
-    while pos >= 1 and tokens[pos].kind == "OP" and tokens[pos].value in (".", ":") and tokens[pos - 1].kind == "IDENT":
-        parts.append(tokens[pos - 1].value)
-        pos -= 2
-    if pos >= 0 and tokens[pos].kind == "KEYWORD" and tokens[pos].value == "function":
-        return None
-    parts.reverse()
-    return parts, pos + 1
-
-
 def _to_path(item: Path | str, root: Path) -> Path:
     p = item if isinstance(item, Path) else Path(item)
     return p if p.is_absolute() else (root / p)
 
 
-def _has_call_token(expr: list[luau_lex.Token]) -> bool:
-    for idx, tok in enumerate(expr):
-        if tok.kind == "OP" and tok.value == "(" and idx > 0:
-            prev = expr[idx - 1]
-            if prev.kind == "IDENT" or (prev.kind == "OP" and prev.value in (")", "]", "}")):
-                return True
-        if tok.kind == "IDENT" and idx + 1 < len(expr):
-            nxt = expr[idx + 1]
-            if nxt.kind in ("STRING", "INTERP_FULL", "INTERP_BEGIN") or (nxt.kind == "OP" and nxt.value == "{"):
-                return True
-    return False
-
-
-def _parse_luau_number(expr: list[luau_lex.Token]) -> float | None:
-    stripped = _strip_outer_parens(expr)
-    neg = False
-    if len(stripped) == 2 and stripped[0].kind == "OP" and stripped[0].value == "-":
-        neg = True
-        stripped = stripped[1:]
-    if len(stripped) != 1 or stripped[0].kind != "NUMBER":
-        return None
-    num = luau_lex.parse_number(stripped[0].value)
-    if num is None:
-        return None
-    try:
-        val = float(num)
-    except OverflowError:
-        return None
-    if not math.isfinite(val):
-        return None
-    return -val if neg else val
-
-
-_BINOP_OPS = frozenset({"==", "~=", "<", "<=", ">", ">=", "..", "+", "-", "*", "/", "//", "%", "^"})
-
-
-def _has_top_binop(expr: list[luau_lex.Token]) -> bool:
-    depth = 0
-    for i, tok in enumerate(expr):
-        if tok.kind == "INTERP_BEGIN":
-            depth += 1
-        elif tok.kind == "INTERP_END":
-            depth = max(0, depth - 1)
-        elif tok.kind == "OP" and not tok.is_type_angle:
-            if tok.value in ("(", "[", "{"):
-                depth += 1
-            elif tok.value in (")", "]", "}"):
-                depth = max(0, depth - 1)
-            elif depth == 0 and tok.value in _BINOP_OPS:
-                if tok.value == "-" and (i == 0 or (expr[i - 1].kind == "OP" and expr[i - 1].value in ("(", "[", "{", ","))):
-                    continue
-                return True
-        elif depth == 0 and tok.kind == "KEYWORD" and tok.value in ("and", "or"):
-            return True
-    return False
-
-
-def _is_truthy_literal(expr: list[luau_lex.Token]) -> bool:
-    stripped = _strip_outer_parens(expr)
-    if not stripped or _has_top_binop(stripped):
-        return False
-    if len(stripped) == 1:
-        tok = stripped[0]
-        if tok.kind in ("NUMBER", "STRING", "INTERP_FULL"):
-            return True
-        return tok.kind == "KEYWORD" and tok.value == "true"
-    first, last = stripped[0], stripped[-1]
-    if first.kind == "INTERP_BEGIN" and last.kind == "INTERP_END":
-        return True
-    if first.kind == "OP" and first.value == "{" and luau_lex.matching_close(stripped, 0) == len(stripped) - 1:
-        return True
-    if first.kind == "KEYWORD" and first.value == "function" and last.kind == "KEYWORD" and last.value == "end":
-        return True
-    if first.kind == "OP" and first.value == "#" and len(stripped) >= 2:
-        return True
-    if first.kind == "OP" and first.value == "-" and len(stripped) == 2 and stripped[1].kind == "NUMBER":
-        return True
-    return False
-
-
-def _is_empty_fn_callback(expr: list[luau_lex.Token]) -> bool:
-    stripped = _strip_outer_parens(expr)
-    if len(stripped) < 4 or stripped[0].kind != "KEYWORD" or stripped[0].value != "function":
-        return False
-    if stripped[-1].kind != "KEYWORD" or stripped[-1].value != "end":
-        return False
-    p_idx = 1
-    if p_idx < len(stripped) and stripped[p_idx].kind == "OP" and stripped[p_idx].value == "<":
-        close_g = luau_lex.matching_close(stripped, p_idx)
-        if close_g is None:
-            return False
-        p_idx = close_g + 1
-    if p_idx >= len(stripped) or stripped[p_idx].kind != "OP" or stripped[p_idx].value != "(":
-        return False
-    close_p = luau_lex.matching_close(stripped, p_idx)
-    if close_p is None:
-        return False
-    return close_p + 1 == len(stripped) - 1
+def _slice_utf8(raw: bytes, start: int, finish: int) -> str:
+    return raw[start:finish].decode("utf-8", errors="replace").strip()
 
 
 def scan_spec_tautologies(spec_files: list[Path | str], root: Path) -> list[dict]:
-    """Statically scan spec files for tautological assertions using `luau_lex`."""
-    findings: list[dict] = []
+    """Statically scan spec files for tautological assertions using Ouro AST."""
+    sources: dict[str, str] = {}
+    raw_by_rel: dict[str, bytes] = {}
+    ordered_rels: list[str] = []
     for raw in spec_files:
         path = _to_path(raw, root)
         try:
@@ -267,97 +71,39 @@ def scan_spec_tautologies(spec_files: list[Path | str], root: Path) -> list[dict
         except OSError:
             continue
         rel = util.posix(path, root)
-        tokens = _sig_tokens(text)
-        throws_ranges: list[tuple[int, int]] = []
-        for idx, tok in enumerate(tokens):
-            if tok.kind != "OP" or tok.value != "(":
-                continue
-            callee_info = _extract_callee(tokens, idx)
-            if callee_info is None:
-                continue
-            parts, _ = callee_info
-            method = parts[-1]
-            if method in _THROWS_METHODS and (len(parts) == 1 or parts[-2] in _ASSERT_RECEIVERS):
-                end_idx = luau_lex.matching_close(tokens, idx)
-                if end_idx is not None:
-                    throws_ranges.append((idx, end_idx))
+        if rel not in sources:
+            sources[rel] = text
+            raw_by_rel[rel] = text.encode("utf-8")
+            ordered_rels.append(rel)
 
-        def in_throws(token_index: int) -> bool:
-            return any(lo < token_index < hi for lo, hi in throws_ranges)
+    if not sources:
+        return []
 
-        for idx, tok in enumerate(tokens):
-            if tok.kind != "OP" or tok.value != "(":
+    ast_by_rel = ouro_ast.analyze_batch(sources)
+    findings: list[dict] = []
+    for rel in ordered_rels:
+        raw_bytes = raw_by_rel[rel]
+        ast_data = ast_by_rel[rel]
+        for item in ast_data.get("tautologies") or ():
+            kind = str(item.get("kind", ""))
+            line = int(item.get("line", 0))
+            call_label = str(item.get("call", "assert"))
+            if kind == "tautology-eq":
+                lhs = _slice_utf8(raw_bytes, int(item["lhsStart"]), int(item["lhsFinish"]))
+                rhs = _slice_utf8(raw_bytes, int(item["rhsStart"]), int(item["rhsFinish"]))
+                msg = f"tautological {call_label}({lhs}, {rhs}) compares equivalent values"
+            elif kind == "tautology-ok":
+                lit = _slice_utf8(raw_bytes, int(item["lhsStart"]), int(item["lhsFinish"]))
+                msg = f"tautological {call_label}({lit}) always passes"
+            elif kind == "tautology-does-not-throw":
+                msg = f"tautological {call_label}(function() end) has an empty body"
+            elif kind == "tautology-ne-nil":
+                lhs = _slice_utf8(raw_bytes, int(item["lhsStart"]), int(item["lhsFinish"]))
+                rhs = _slice_utf8(raw_bytes, int(item["rhsStart"]), int(item["rhsFinish"]))
+                msg = f"tautological {call_label}({lhs}, {rhs}) checks literal non-nil against nil"
+            else:
                 continue
-            if in_throws(idx):
-                continue
-            callee_info = _extract_callee(tokens, idx)
-            if callee_info is None:
-                continue
-            parts, callee_start = callee_info
-            method = parts[-1]
-            is_sert_receiver = len(parts) >= 2 and parts[-2] in _ASSERT_RECEIVERS
-            is_assert_fn = len(parts) == 1 and method in ("assert", "sert")
-            if not (is_sert_receiver or is_assert_fn):
-                continue
-            end_idx = luau_lex.matching_close(tokens, idx)
-            if end_idx is None:
-                continue
-            args = _split_call_args(tokens, idx, end_idx)
-            line = tokens[callee_start].line
-            call_label = ".".join(parts)
-
-            if is_sert_receiver and method in _EQ_METHODS and len(args) >= 2:
-                sig0, sig1 = _expr_sig(args[0]), _expr_sig(args[1])
-                same_span = bool(sig0) and sig0 == sig1 and not _has_call_token(args[0])
-                num0, num1 = _parse_luau_number(args[0]), _parse_luau_number(args[1])
-                same_num = num0 is not None and num1 is not None and num0 == num1
-                if same_span or same_num:
-                    lhs = text[args[0][0].start : args[0][-1].end].strip()
-                    rhs = text[args[1][0].start : args[1][-1].end].strip()
-                    findings.append(
-                        {
-                            "file": rel,
-                            "line": line,
-                            "kind": "tautology-eq",
-                            "message": f"tautological {call_label}({lhs}, {rhs}) compares equivalent values",
-                        }
-                    )
-            elif ((is_sert_receiver and method in _OK_METHODS) or is_assert_fn) and len(args) >= 1:
-                value_consumed = callee_start > 0 and tokens[callee_start - 1].kind == "OP" and tokens[callee_start - 1].value in ("(", ",", "=", "{")
-                if not value_consumed and _is_truthy_literal(args[0]):
-                    lit = text[args[0][0].start : args[0][-1].end].strip()
-                    findings.append(
-                        {
-                            "file": rel,
-                            "line": line,
-                            "kind": "tautology-ok",
-                            "message": f"tautological {call_label}({lit}) always passes",
-                        }
-                    )
-            elif is_sert_receiver and method in _DOES_NOT_THROW_METHODS and len(args) >= 1:
-                if _is_empty_fn_callback(args[0]):
-                    findings.append(
-                        {
-                            "file": rel,
-                            "line": line,
-                            "kind": "tautology-does-not-throw",
-                            "message": f"tautological {call_label}(function() end) has an empty body",
-                        }
-                    )
-            elif is_sert_receiver and method in _NE_METHODS and len(args) >= 2:
-                if (_is_nil_literal(args[1]) and _is_non_nil_literal(args[0])) or (
-                    _is_nil_literal(args[0]) and _is_non_nil_literal(args[1])
-                ):
-                    lhs = text[args[0][0].start : args[0][-1].end].strip()
-                    rhs = text[args[1][0].start : args[1][-1].end].strip()
-                    findings.append(
-                        {
-                            "file": rel,
-                            "line": line,
-                            "kind": "tautology-ne-nil",
-                            "message": f"tautological {call_label}({lhs}, {rhs}) checks literal non-nil against nil",
-                        }
-                    )
+            findings.append({"file": rel, "line": line, "kind": kind, "message": msg})
     return findings
 
 
@@ -399,29 +145,31 @@ def _spec_coverage_index(root: Path, cfg) -> list[dict]:
                 if resolved.is_file() and resolved not in spec_files:
                     spec_files.append(resolved)
 
+    sources: dict[str, str] = {}
+    ordered_paths: list[tuple[Path, str]] = []
     for path in spec_files:
         try:
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        tokens = _sig_tokens(text)
-        idents = {tok.value for tok in tokens if tok.kind == "IDENT"}
-        strings = {tok.value[1:-1] for tok in tokens if tok.kind == "STRING" and len(tok.value) >= 2}
+        rel = util.posix(path, root)
+        if rel not in sources:
+            sources[rel] = text
+            ordered_paths.append((path, rel))
+
+    if not sources:
+        return []
+
+    ast_by_rel = ouro_ast.analyze_batch(sources)
+    for path, rel in ordered_paths:
+        spec_meta = ast_by_rel[rel].get("specIndex") or {}
+        idents = {str(x) for x in (spec_meta.get("idents") or ())}
+        strings = {str(x) for x in (spec_meta.get("strings") or ())}
+        req_stems = {str(x) for x in (spec_meta.get("reqStems") or ())}
         has_fuzz = ("fuzzRemote" in idents) or ("remotePayload" in idents)
         has_event_api = has_fuzz or bool(idents & _REMOTE_EVENT_TOKENS)
         has_invoke_api = has_fuzz or bool(idents & _REMOTE_INVOKE_TOKENS)
         has_remote_api = has_event_api or has_invoke_api
-        req_stems: set[str] = set()
-        for idx, tok in enumerate(tokens):
-            if tok.kind == "IDENT" and tok.value == "require" and idx + 2 < len(tokens):
-                for j in range(idx + 1, min(idx + 8, len(tokens))):
-                    if tokens[j].kind == "STRING":
-                        mod = tokens[j].value[1:-1].removesuffix(".luau").removesuffix(".lua")
-                        m = _REQ_TAIL_RE.search(mod.replace("\\", "/"))
-                        if m:
-                            req_stems.add(m.group(1).lower())
-                    elif tokens[j].kind == "OP" and tokens[j].value == ")":
-                        break
         index.append(
             {
                 "path": path,
@@ -437,67 +185,6 @@ def _spec_coverage_index(root: Path, cfg) -> list[dict]:
             }
         )
     return index
-
-
-def _extract_remote_bindings(tokens: list[luau_lex.Token], rel_path: str) -> list[dict]:
-    bindings: list[dict] = []
-    n = len(tokens)
-    for idx in range(n - 2):
-        tok = tokens[idx]
-        if tok.kind != "OP" or tok.value != ".":
-            continue
-        prop = tokens[idx + 1]
-        if prop.kind != "IDENT":
-            continue
-        # Walk receiver chain backwards from `.`: `a.b.remote`
-        recv_parts: list[str] = []
-        k = idx - 1
-        while k >= 0 and tokens[k].kind == "IDENT":
-            recv_parts.append(tokens[k].value)
-            if k >= 2 and tokens[k - 1].kind == "OP" and tokens[k - 1].value in (".", ":"):
-                k -= 2
-            else:
-                break
-        recv_parts.reverse()
-        remote_name = recv_parts[-1] if recv_parts else ""
-
-        if prop.value == "OnServerEvent" and idx + 4 < n:
-            if (
-                tokens[idx + 2].kind == "OP"
-                and tokens[idx + 2].value == ":"
-                and tokens[idx + 3].kind == "IDENT"
-                and tokens[idx + 3].value in ("Connect", "Once")
-                and tokens[idx + 4].kind == "OP"
-                and tokens[idx + 4].value == "("
-            ):
-                handler_name = ""
-                if idx + 5 < n and tokens[idx + 5].kind == "IDENT":
-                    handler_name = tokens[idx + 5].value
-                bindings.append(
-                    {
-                        "file": rel_path,
-                        "line": prop.line,
-                        "kind": "OnServerEvent",
-                        "remote": remote_name,
-                        "handler": handler_name,
-                    }
-                )
-        elif prop.value == "OnServerInvoke" and tokens[idx + 2].kind == "OP" and tokens[idx + 2].value == "=":
-            if idx + 3 < n and tokens[idx + 3].kind == "KEYWORD" and tokens[idx + 3].value == "nil":
-                continue
-            handler_name = ""
-            if idx + 3 < n and tokens[idx + 3].kind == "IDENT":
-                handler_name = tokens[idx + 3].value
-            bindings.append(
-                {
-                    "file": rel_path,
-                    "line": prop.line,
-                    "kind": "OnServerInvoke",
-                    "remote": remote_name,
-                    "handler": handler_name,
-                }
-            )
-    return bindings
 
 
 def _is_remote_covered(binding: dict, spec_index: list[dict], src_stem: str, *, handler_count: int = 1) -> bool:
@@ -527,15 +214,35 @@ def scan_remote_handlers(root: Path, cfg, *, diff_files: set[str] | None = None)
     """Find `.OnServerEvent:Connect` / `.OnServerInvoke` handlers without fuzz/test coverage."""
     src_files = _collect_source_files(root, cfg, diff_files=diff_files)
     spec_index = _spec_coverage_index(root, cfg)
-    findings: list[dict] = []
+    sources: dict[str, str] = {}
+    ordered: list[tuple[Path, str]] = []
     for path in src_files:
         try:
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
         rel = util.posix(path, root)
-        tokens = _sig_tokens(text)
-        bindings = _extract_remote_bindings(tokens, rel)
+        if rel not in sources:
+            sources[rel] = text
+            ordered.append((path, rel))
+    if not sources:
+        return []
+
+    ast_by_rel = ouro_ast.analyze_batch(sources)
+    findings: list[dict] = []
+    for path, rel in ordered:
+        raw_remotes = ast_by_rel[rel].get("remotes") or ()
+        bindings = [
+            {
+                "file": rel,
+                "line": int(item.get("line", 0)),
+                "kind": str(item.get("kind", "")),
+                "remote": str(item.get("remote", "")),
+                "handler": str(item.get("handler", "")),
+            }
+            for item in raw_remotes
+            if isinstance(item, dict)
+        ]
         for binding in bindings:
             if not _is_remote_covered(binding, spec_index, path.stem, handler_count=len(bindings)):
                 label = binding["remote"] or binding["kind"]
@@ -555,207 +262,28 @@ def scan_remote_handlers(root: Path, cfg, *, diff_files: set[str] | None = None)
     return findings
 
 
-def _extract_module_exports(tokens: list[luau_lex.Token], rel_path: str) -> list[ExportSpan]:
-    """Identify exported `M.foo` / `return { foo = ... }` functions and their Lx-Ly line spans."""
-    n = len(tokens)
-    block_stack: list[tuple[str, int, dict | None]] = []
-    paren_depth = brace_depth = bracket_depth = 0
-
-    named_exports: list[tuple[str, str, int, int]] = []  # (mod_var, fn_name, start_line, end_line)
-    local_funcs: dict[str, tuple[int, int]] = {}
-    alias_assigns: list[tuple[str, str, str]] = []  # (mod_var, export_name, target_local)
-    return_tables: list[tuple[int, int]] = []
-    returned_names: list[str] = []
-
-    idx = 0
-    while idx < n:
-        tok = tokens[idx]
-        if tok.kind == "OP":
-            if tok.value == "(":
-                paren_depth += 1
-            elif tok.value == ")":
-                paren_depth = max(0, paren_depth - 1)
-            elif tok.value == "{":
-                brace_depth += 1
-            elif tok.value == "}":
-                brace_depth = max(0, brace_depth - 1)
-            elif tok.value == "[":
-                bracket_depth += 1
-            elif tok.value == "]":
-                bracket_depth = max(0, bracket_depth - 1)
-            idx += 1
-            continue
-
-        if tok.kind == "KEYWORD":
-            if tok.value == "return" and not block_stack and paren_depth == 0 and brace_depth == 0:
-                if idx + 1 < n and tokens[idx + 1].kind == "IDENT":
-                    returned_names.append(tokens[idx + 1].value)
-                elif idx + 1 < n and tokens[idx + 1].kind == "OP" and tokens[idx + 1].value == "{":
-                    close = luau_lex.matching_close(tokens, idx + 1)
-                    if close is not None:
-                        return_tables.append((idx + 1, close))
-                elif (
-                    idx + 5 < n
-                    and tokens[idx + 1].kind == "IDENT"
-                    and tokens[idx + 2].kind == "OP"
-                    and tokens[idx + 2].value == "."
-                    and tokens[idx + 3].kind == "IDENT"
-                    and tokens[idx + 4].kind == "OP"
-                    and tokens[idx + 4].value == "("
-                    and tokens[idx + 5].kind == "IDENT"
-                ):
-                    returned_names.append(tokens[idx + 5].value)
-
-            if tok.value == "function":
-                meta: dict | None = None
-                if not block_stack and brace_depth == 0:
-                    # Pattern 1: function M.foo(...) or function M:foo(...)
-                    if (
-                        idx + 3 < n
-                        and tokens[idx + 1].kind == "IDENT"
-                        and tokens[idx + 2].kind == "OP"
-                        and tokens[idx + 2].value in (".", ":")
-                        and tokens[idx + 3].kind == "IDENT"
-                        and (idx + 4 < n and tokens[idx + 4].kind == "OP" and tokens[idx + 4].value in ("(", "<"))
-                    ):
-                        meta = {"kind": "export", "mod": tokens[idx + 1].value, "name": tokens[idx + 3].value, "start": tok.line}
-                    # Pattern 2: local function helper(...)
-                    elif (
-                        idx >= 1
-                        and tokens[idx - 1].kind == "KEYWORD"
-                        and tokens[idx - 1].value == "local"
-                        and idx + 1 < n
-                        and tokens[idx + 1].kind == "IDENT"
-                    ):
-                        meta = {"kind": "local", "name": tokens[idx + 1].value, "start": tok.line}
-                    # Pattern 3: M.foo = function(...)
-                    elif (
-                        idx >= 4
-                        and tokens[idx - 1].kind == "OP"
-                        and tokens[idx - 1].value == "="
-                        and tokens[idx - 2].kind == "IDENT"
-                        and tokens[idx - 3].kind == "OP"
-                        and tokens[idx - 3].value == "."
-                        and tokens[idx - 4].kind == "IDENT"
-                    ):
-                        meta = {
-                            "kind": "export",
-                            "mod": tokens[idx - 4].value,
-                            "name": tokens[idx - 2].value,
-                            "start": tokens[idx - 4].line,
-                        }
-                # Pattern 4: inside module-level table literal: foo = function(...)
-                if (
-                    meta is None
-                    and not block_stack
-                    and brace_depth > 0
-                    and idx >= 2
-                    and tokens[idx - 1].kind == "OP"
-                    and tokens[idx - 1].value == "="
-                    and tokens[idx - 2].kind == "IDENT"
-                ):
-                    meta = {
-                        "kind": "table_fn",
-                        "brace_depth": brace_depth,
-                        "name": tokens[idx - 2].value,
-                        "start": tokens[idx - 2].line,
-                        "pos": idx - 2,
-                    }
-                block_stack.append(("function", tok.line, meta))
-            elif tok.value == "do":
-                block_stack.append(("do", tok.line, None))
-            elif tok.value == "if":
-                if luau_lex.is_if_statement(tokens, idx):
-                    block_stack.append(("if", tok.line, None))
-            elif tok.value == "repeat":
-                block_stack.append(("repeat", tok.line, None))
-            elif tok.value == "until":
-                while block_stack:
-                    kind, _, _ = block_stack.pop()
-                    if kind == "repeat":
-                        break
-            elif tok.value == "end":
-                if block_stack:
-                    kind, start_line, meta = block_stack.pop()
-                    if kind == "function" and meta is not None:
-                        mkind = meta.get("kind")
-                        if mkind == "export":
-                            named_exports.append((str(meta["mod"]), str(meta["name"]), int(meta["start"]), tok.line))
-                        elif mkind == "local":
-                            local_funcs[str(meta["name"])] = (int(meta["start"]), tok.line)
-                        elif mkind == "table_fn":
-                            meta["end"] = tok.line
-                            alias_assigns.append((f"__tbl__{meta['pos']}", str(meta["name"]), f"{meta['start']}:{tok.line}"))
-
-        # Module-level alias: M.foo = localHelper
-        if (
-            not block_stack
-            and brace_depth == 0
-            and idx + 4 < n
-            and tok.kind == "IDENT"
-            and tokens[idx + 1].kind == "OP"
-            and tokens[idx + 1].value == "."
-            and tokens[idx + 2].kind == "IDENT"
-            and tokens[idx + 3].kind == "OP"
-            and tokens[idx + 3].value == "="
-            and tokens[idx + 4].kind == "IDENT"
-        ):
-            alias_assigns.append((tok.value, tokens[idx + 2].value, tokens[idx + 4].value))
-
-        idx += 1
-
-    active_mods = set(returned_names)
-    if not active_mods and named_exports:
-        active_mods = {named_exports[0][0]}
-
+def _extract_module_exports(
+    source: str,
+    rel_path: str,
+    *,
+    ast_data: dict[str, object] | None = None,
+) -> list[ExportSpan]:
+    """Identify exported `M.foo` / `return { foo = ... }` functions and their Lx-Ly line spans via Ouro AST."""
+    data = ast_data if ast_data is not None else ouro_ast.analyze_one(source, file_path=rel_path)
+    raw_exports = data.get("exports")
+    if not isinstance(raw_exports, list):
+        return []
     exports: list[ExportSpan] = []
-    seen_spans: set[tuple[str, int, int]] = set()
-    for mod, name, start_line, end_line in named_exports:
-        if mod in active_mods and (name, start_line, end_line) not in seen_spans:
-            seen_spans.add((name, start_line, end_line))
-            exports.append(ExportSpan(f"{mod}.{name}", rel_path, start_line, end_line))
-
-    for mod, name, target in alias_assigns:
-        if mod in active_mods and target in local_funcs:
-            s_ln, e_ln = local_funcs[target]
-            if (name, s_ln, e_ln) not in seen_spans:
-                seen_spans.add((name, s_ln, e_ln))
-                exports.append(ExportSpan(f"{mod}.{name}", rel_path, s_ln, e_ln))
-
-    # Extract returned table functions: return { foo = function(...) end, bar = localHelper }
-    for open_idx, close_idx in return_tables:
-        t_pos = open_idx + 1
-        depth = 0
-        while t_pos < close_idx:
-            t = tokens[t_pos]
-            if t.kind == "OP" and t.value == "{":
-                depth += 1
-            elif t.kind == "OP" and t.value == "}":
-                depth = max(0, depth - 1)
-            elif (
-                depth == 0
-                and t.kind == "IDENT"
-                and t_pos + 2 < close_idx
-                and tokens[t_pos + 1].kind == "OP"
-                and tokens[t_pos + 1].value == "="
-            ):
-                rhs = tokens[t_pos + 2]
-                if rhs.kind == "IDENT" and rhs.value in local_funcs:
-                    s_ln, e_ln = local_funcs[rhs.value]
-                    if (t.value, s_ln, e_ln) not in seen_spans:
-                        seen_spans.add((t.value, s_ln, e_ln))
-                        exports.append(ExportSpan(t.value, rel_path, s_ln, e_ln))
-                elif rhs.kind == "KEYWORD" and rhs.value == "function":
-                    for _, fn_name, enc_span in alias_assigns:
-                        if _ == f"__tbl__{t_pos}" and fn_name == t.value and ":" in enc_span:
-                            s_s, e_s = enc_span.split(":", 1)
-                            s_ln, e_ln = int(s_s), int(e_s)
-                            if (t.value, s_ln, e_ln) not in seen_spans:
-                                seen_spans.add((t.value, s_ln, e_ln))
-                                exports.append(ExportSpan(t.value, rel_path, s_ln, e_ln))
-            t_pos += 1
-
-    exports.sort(key=lambda item: (item.start_line, item.name))
+    for item in raw_exports:
+        if isinstance(item, dict):
+            exports.append(
+                ExportSpan(
+                    str(item["name"]),
+                    rel_path,
+                    int(item["startLine"]),
+                    int(item["endLine"]),
+                )
+            )
     return exports
 
 
@@ -771,14 +299,24 @@ def find_uncovered_exports(
     if coverage_files is None:
         return []
     src_files = _collect_source_files(root, cfg, diff_files=diff_files)
-    uncovered: list[ExportSpan] = []
+    sources: dict[str, str] = {}
+    ordered: list[str] = []
     for path in src_files:
         try:
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
         rel = util.posix(path, root)
-        exports = _extract_module_exports(_sig_tokens(text), rel)
+        if rel not in sources:
+            sources[rel] = text
+            ordered.append(rel)
+    if not sources:
+        return []
+
+    ast_by_rel = ouro_ast.analyze_batch(sources)
+    uncovered: list[ExportSpan] = []
+    for rel in ordered:
+        exports = _extract_module_exports(sources[rel], rel, ast_data=ast_by_rel[rel])
         if not exports:
             continue
         hits_map = coverage_files.get(rel)

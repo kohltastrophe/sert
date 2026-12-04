@@ -83,7 +83,7 @@ Discovers specs matching `[test].specs`, compiles `[test].stage` if configured, 
 
 ### `sert audit`
 
-Detects test reward-hacking and uncovered public exports using `luau_lex` static analysis and runtime telemetry (`.sert/last-telemetry.json`):
+Detects test reward-hacking and uncovered public exports using Ouro Luau AST static analysis and runtime telemetry (`.sert/last-telemetry.json`):
 
 | Flag | Description |
 | --- | --- |
@@ -131,7 +131,7 @@ Parses an LCOV tracefile (`coverage.out`), prints per-file line and function hit
 
 ### `sert mutate`
 
-Scores test thoroughness by lexing target `.luau` files with `sert`'s pure-Python Luau lexer (`luau_lex`), leaving comments, string literals, and type annotations untouched. `sert mutate` builds a zero-copy hardlink overlay in `.sert/mutate/overlay/` without modifying your working tree, routes each `(file, line)` automatically via `.sert/coverage-map.json` (fastest covering spec first, falling back to static reachability without needing `[mutate.specs]`), caches verdicts in `.sert/mutate/cache.json`, and switches active mutants via `@__SERT_MUTANT`.
+Scores test thoroughness by parsing target `.luau` files with `sert`'s vendored Ouro Luau AST worker, leaving comments, string literals, and type annotations untouched. `sert mutate` builds a zero-copy hardlink overlay in `.sert/mutate/overlay/` without modifying your working tree, routes each `(file, line)` automatically via `.sert/coverage-map.json` (fastest covering spec first, falling back to static reachability without needing `[mutate.specs]`), caches verdicts in `.sert/mutate/cache.json`, and switches active mutants via `@__SERT_MUTANT`.
 
 Built-in operators cover `stmt_del` (statement deletion), `ret_val` (return value replacement), `cond_inv` (`if`/`elseif` inversion), `rel_flip` (`==`/`~=`, `<`/`<=`/`>`/`>=`), `arith_op` (`+`/`-`, `*`/`/`), and `logic_op` (`and`/`or`). Four more operators target common Luau edge cases: `math_fn` (`math.min`/`max`, `floor`/`ceil`), `off_by_one` (`+ 1`/`- 1`), `nil_guard` (`~= nil`/`if not`), and `remote_guard`. Results report `KILLED`, `SURVIVED`, and `TIMEOUT` separately.
 

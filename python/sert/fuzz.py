@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -16,7 +17,7 @@ import time
 import tomllib
 from typing import Any
 
-from sert import agent, config as config_mod, coverage as coverage_mod, fetch, graph, luau_lex, mutate, run as run_mod
+from sert import agent, config as config_mod, coverage as coverage_mod, fetch, graph, mutate, ouro_ast, run as run_mod
 from sert.util import FAILED, SertError, as_list, expand_globs, has_glob, luau_string, posix, strip_jsonc, write_atomic
 
 FUZZ_DIR = Path(".sert") / "fuzz"
@@ -25,52 +26,6 @@ DICT_REL = FUZZ_DIR / "dict.json"
 OVERLAY_REL = FUZZ_DIR / "overlay"
 REGRESSIONS_REL = Path("test") / ".sert-regressions.toml"
 
-_CMP_OPS = frozenset({"==", "~=", "<", "<=", ">", ">="})
-_LHS_STOP_KEYWORDS = frozenset(
-    {
-        "and",
-        "or",
-        "if",
-        "elseif",
-        "then",
-        "else",
-        "while",
-        "until",
-        "do",
-        "return",
-        "local",
-        "const",
-        "in",
-        "for",
-        "function",
-    }
-)
-_LHS_STOP_OPS = frozenset(
-    {"=", "+=", "-=", "*=", "/=", "//=", "%=", "..=", ",", ";", "==", "~=", "<", "<=", ">", ">="}
-)
-_RHS_STOP_KEYWORDS = frozenset(
-    {
-        "and",
-        "or",
-        "then",
-        "do",
-        "else",
-        "elseif",
-        "until",
-        "end",
-        "return",
-        "local",
-        "const",
-        "for",
-        "while",
-        "repeat",
-        "break",
-        "continue",
-        "function",
-    }
-)
-_RHS_STOP_OPS = frozenset({",", ";", "=", "==", "~=", "<", "<=", ">", ">="})
-_TRIVIAL_NUMBERS = frozenset({0, 1, -1, 2})
 _RE_V1_TOKEN = re.compile(r"^v1:(-?\d+):(\d+):(.*)$")
 _RE_TAPE_TOKEN = re.compile(r"^v([12]):(-?\d+):(\d+):(.*)$")
 
@@ -146,159 +101,17 @@ def save_regression_token(root: Path, test_name: str, spec_file: str, token: str
     return len(added) > 0
 
 
-def _parse_luau_number(raw: str) -> int | float | None:
-    return luau_lex.parse_number(raw)
-
-
-def _is_unary_minus_prefix(tokens: list[luau_lex.Token], in_type: list[bool], k: int) -> bool:
-    if k <= 0 or in_type[k - 1]:
-        return False
-    prev = tokens[k - 1]
-    if prev.kind != "OP" or prev.value != "-":
-        return False
-    if k - 1 == 0:
-        return True
-    before = tokens[k - 2]
-    if in_type[k - 2]:
-        return False
-    if before.kind in ("IDENT", "NUMBER", "STRING", "INTERP_FULL", "INTERP_END"):
-        return False
-    if before.kind == "OP" and before.value in (")", "]", "}", "..."):
-        return False
-    if before.kind == "KEYWORD" and before.value in ("true", "false", "nil"):
-        return False
-    return True
-
-
-def _extract_dict_constants(tokens: list[luau_lex.Token], in_type: list[bool]) -> tuple[list[str], list[int | float]]:
-    strings: list[str] = []
-    numbers: list[int | float] = []
-    seen_s: set[str] = set()
-    seen_n: set[tuple[str, str]] = set()
-    for i, tok in enumerate(tokens):
-        if in_type[i]:
-            continue
-        if tok.kind == "STRING":
-            val = luau_lex.unquote_string(tok.value)
-            if val is not None and 2 <= len(val) <= 64 and not val.startswith(("@", "./", "../")):
-                if val not in seen_s:
-                    seen_s.add(val)
-                    strings.append(val)
-        elif tok.kind == "NUMBER":
-            num = _parse_luau_number(tok.value)
-            if num is None:
-                continue
-            if _is_unary_minus_prefix(tokens, in_type, i):
-                num = -num
-            if isinstance(num, int) and num in _TRIVIAL_NUMBERS:
-                continue
-            if isinstance(num, float) and num in (0.0, 1.0, -1.0, 2.0):
-                continue
-            key = (type(num).__name__, repr(num))
-            if key not in seen_n:
-                seen_n.add(key)
-                numbers.append(num)
-    return strings, numbers
-
-
-def _find_cmp_lhs_start(tokens: list[luau_lex.Token], in_type: list[bool], op_idx: int) -> int:
-    d = 0
-    blk = 0
-    k = op_idx - 1
-    while k >= 0:
-        if in_type[k]:
-            k -= 1
-            continue
-        tk = tokens[k]
-        if tk.kind == "INTERP_END":
-            d += 1
-        elif tk.kind == "INTERP_BEGIN":
-            if d == 0 and blk == 0:
-                return k + 1
-            d -= 1
-        elif tk.kind == "OP" and not tk.is_type_angle:
-            if tk.value in (")", "}", "]"):
-                d += 1
-            elif tk.value in ("(", "{", "["):
-                if d == 0 and blk == 0:
-                    return k + 1
-                d -= 1
-            elif d == 0 and blk == 0 and tk.value in _LHS_STOP_OPS:
-                return k + 1
-        elif tk.kind == "KEYWORD":
-            if tk.value == "end":
-                blk += 1
-            elif tk.value == "function":
-                if blk > 0:
-                    blk -= 1
-                else:
-                    return k + 1
-            elif blk > 0 and tk.value in ("do",):
-                blk -= 1
-            elif blk > 0 and tk.value == "if" and luau_lex.is_if_statement(tokens, k, in_type):
-                blk -= 1
-            elif d == 0 and blk == 0 and tk.value in _LHS_STOP_KEYWORDS:
-                return k + 1
-        k -= 1
-    return 0
-
-
-def _find_cmp_rhs_end(tokens: list[luau_lex.Token], in_type: list[bool], op_idx: int) -> int:
-    n = len(tokens)
-    d = 0
-    blk = 0
-    tern = 0
-    k = op_idx + 1
-    while k < n:
-        if in_type[k]:
-            k += 1
-            continue
-        tk = tokens[k]
-        if tk.kind == "INTERP_BEGIN":
-            d += 1
-        elif tk.kind == "INTERP_END":
-            if d == 0 and blk == 0:
-                return k
-            d -= 1
-        elif tk.kind == "OP" and not tk.is_type_angle:
-            if tk.value in ("(", "{", "["):
-                d += 1
-            elif tk.value in (")", "}", "]"):
-                if d == 0 and blk == 0:
-                    return k
-                d -= 1
-            elif d == 0 and blk == 0 and tern == 0 and tk.value in _RHS_STOP_OPS:
-                return k
-        elif tk.kind == "KEYWORD":
-            if blk > 0:
-                if tk.value in ("function", "do") or (tk.value == "if" and luau_lex.is_if_statement(tokens, k, in_type)):
-                    blk += 1
-                elif tk.value == "end":
-                    blk -= 1
-            elif tk.value == "function":
-                blk += 1
-            elif d == 0:
-                if tk.value == "if":
-                    if luau_lex.is_if_statement(tokens, k, in_type):
-                        return k
-                    tern += 1
-                elif tk.value == "else":
-                    if tern > 0:
-                        tern -= 1
-                    else:
-                        return k
-                elif tk.value in ("elseif", "then") and tern > 0:
-                    pass
-                elif tk.value in _RHS_STOP_KEYWORDS:
-                    return k
-        k += 1
-    return n
-
-
-def _is_condition_comparison(tokens: list[luau_lex.Token], in_type: list[bool], op_idx: int) -> bool:
-    """Return True if comparison is inside `if`/`elseif`/`while`/`until` condition OR a pure expression."""
-    # Check assignment LHS misuse (cannot happen for `==`/`<`/etc. in valid Luau except malformed tokens)
-    return not mutate._has_block_statements(tokens, in_type, max(0, op_idx - 1), min(len(tokens), op_idx + 2))
+_FUZZ_PREAMBLE = (
+    'local _SF_OK, _SF_RT: any = pcall(require, "@__SERT_FUZZ"); '
+    'local __SERT_F: any = if _SF_OK and type(_SF_RT) == "table" then _SF_RT '
+    'elseif type(_G) == "table" then (_G :: any).__SERT_FUZZ else nil; '
+    "local __SERT_FUZZ_EDGE: (number) -> () = if __SERT_F then __SERT_F.edge else function(_id: number) end; "
+    "local __SERT_FUZZ_CMP: (number, string, any, any) -> boolean = if __SERT_F then __SERT_F.cmp else "
+    'function(_id: number, op: string, a: any, b: any): boolean if op == "==" then return a == b '
+    'elseif op == "~=" then return a ~= b elseif op == "<" then return a < b '
+    'elseif op == "<=" then return a <= b elseif op == ">" then return a > b '
+    'elseif op == ">=" then return a >= b end return false end; '
+)
 
 
 def instrument_fuzz_source(
@@ -309,10 +122,13 @@ def instrument_fuzz_source(
     start_cmp_id: int = 1,
     include_edges: bool = True,
     include_cmps: bool = True,
+    ast_data: dict[str, Any] | None = None,
+    luau_bin: str | None = None,
+    runner: str = "luau",
 ) -> tuple[str, dict[str, Any]]:
-    """Apply line-preserving edge + relational comparison instrumentation and extract literal dictionary entries."""
+    """Apply line-preserving Ouro AST edge + relational comparison instrumentation and extract literal dictionary entries."""
     norm_path = file_path.replace("\\", "/")
-    empty_meta = {
+    empty_meta: dict[str, Any] = {
         "file": norm_path,
         "edges": 0,
         "cmps": 0,
@@ -321,98 +137,46 @@ def instrument_fuzz_source(
         "strings": [],
         "numbers": [],
     }
-    if norm_path.endswith(("core/mutant.luau", ".spec.luau", ".spec.lua")):
+    if norm_path.endswith(("core/mutant.luau", ".spec.luau", ".spec.lua")) or not source_text.strip():
         return source_text, empty_meta
 
-    tokens = luau_lex.tokenize(source_text, include_comments=False)
-    if not tokens:
+    if ast_data is None:
+        ast_data = ouro_ast.extract_one("fuzz", source_text, file_path=file_path, luau_bin=luau_bin, runner=runner)
+    if not ast_data.get("ok"):
+        print(f"fuzz: skipping {ouro_ast.format_diagnostics(file_path, ast_data)}", file=sys.stderr)
         return source_text, empty_meta
-    in_type = mutate._mark_type_tokens(tokens)
-    strings, numbers = _extract_dict_constants(tokens, in_type)
 
-    # Identify branch block points and relational comparisons
-    n = len(tokens)
-    # List of `(offset, priority, text)` insertions/replacements `(start, end, text)`
-    edits: list[tuple[int, int, int, str]] = []
+    strings: list[str] = list(ast_data.get("strings") or ())
+    numbers: list[int | float] = list(ast_data.get("numbers") or ())
+    raw = source_text.encode("utf-8")
+
+    # List of `(start, end, priority, text_bytes)` edits; higher prio wraps outside at `start`, lower wraps outside at `end`.
+    edits: list[tuple[int, int, int, bytes]] = []
     edge_id = start_edge_id
     cmp_id = start_cmp_id
 
     if include_edges:
-        block_stack: list[str] = []
-        fn_sig_until = -1
-        for i, tok in enumerate(tokens):
-            if in_type[i] or i < fn_sig_until:
-                continue
-            if tok.kind != "KEYWORD":
-                continue
-            val = tok.value
-            if val == "function":
-                fn_sig_until = mutate._function_body_start(tokens, i, in_type)
-            elif val == "if":
-                block_stack.append("if_stmt_cond" if luau_lex.is_if_statement(tokens, i, in_type) else "if_expr_cond")
-            elif val == "elseif":
-                if block_stack and block_stack[-1] == "if_stmt_body":
-                    block_stack[-1] = "if_stmt_cond"
-                elif not block_stack or block_stack[-1] != "if_expr_cond":
-                    block_stack.append("if_stmt_cond")
-            elif val == "then":
-                if block_stack and block_stack[-1] == "if_stmt_cond":
-                    block_stack[-1] = "if_stmt_body"
-                    eid = edge_id
-                    edge_id += 1
-                    edits.append((tok.end, tok.end, 20, f" __SERT_FUZZ_EDGE({eid});"))
-                elif block_stack and block_stack[-1] == "if_expr_cond":
-                    block_stack[-1] = "if_expr_body"
-            elif val == "else":
-                if block_stack and block_stack[-1] == "if_expr_body":
-                    block_stack.pop()
-            elif val in ("while", "for"):
-                block_stack.append("loop_cond")
-            elif val == "do":
-                if block_stack and block_stack[-1] == "loop_cond":
-                    block_stack.pop()
-                    eid = edge_id
-                    edge_id += 1
-                    edits.append((tok.end, tok.end, 20, f" __SERT_FUZZ_EDGE({eid});"))
-            elif val == "repeat":
-                eid = edge_id
-                edge_id += 1
-                edits.append((tok.end, tok.end, 20, f" __SERT_FUZZ_EDGE({eid});"))
-            elif val == "end":
-                for idx in range(len(block_stack) - 1, -1, -1):
-                    if block_stack[idx] == "if_stmt_body":
-                        del block_stack[idx:]
-                        break
+        for offset in ast_data.get("edges") or ():
+            off = int(offset)
+            eid = edge_id
+            edge_id += 1
+            edits.append((off, off, 20, f" __SERT_FUZZ_EDGE({eid});".encode("utf-8")))
 
     if include_cmps:
-        fn_sig_until = -1
-        for i, tok in enumerate(tokens):
-            if in_type[i]:
-                continue
-            if i < fn_sig_until:
-                continue
-            if tok.kind == "KEYWORD" and tok.value == "function":
-                fn_sig_until = mutate._function_body_start(tokens, i, in_type)
-                continue
-            if tok.kind != "OP" or tok.is_type_angle or tok.value not in _CMP_OPS:
-                continue
-            lhs_lo = _find_cmp_lhs_start(tokens, in_type, i)
-            rhs_hi = _find_cmp_rhs_end(tokens, in_type, i)
-            if lhs_lo >= i or rhs_hi <= i + 1:
-                continue
-            if mutate._has_block_statements(tokens, in_type, lhs_lo, i) or mutate._has_block_statements(
-                tokens, in_type, i + 1, rhs_hi
-            ):
-                continue
-            if not _is_condition_comparison(tokens, in_type, i):
-                continue
+        for cmp_site in ast_data.get("cmps") or ():
             cid = cmp_id
             cmp_id += 1
-            lhs_start = tokens[lhs_lo].start
-            rhs_end = tokens[rhs_hi - 1].end
-            edits.append((lhs_start, lhs_start, 30, f'__SERT_FUZZ_CMP({cid}, "{tok.value}", '))
-            edits.append((tok.start, tok.end, 10, ", "))
-            edits.append((rhs_end, rhs_end, 5, ")"))
+            lhs_start = int(cmp_site["lhsStart"])
+            op_start = int(cmp_site["opStart"])
+            op_finish = int(cmp_site["opFinish"])
+            rhs_finish = int(cmp_site["rhsFinish"])
+            op_tok = str(cmp_site["op"])
+            depth = int(cmp_site.get("depth", 1))
+            open_prio = max(100, 1000 - depth)
+            close_prio = min(99, max(1, depth))
+            edits.append((lhs_start, lhs_start, open_prio, f'__SERT_FUZZ_CMP({cid}, "{op_tok}", '.encode("utf-8")))
+            edits.append((op_start, op_finish, 500, b", "))
+            edits.append((rhs_finish, rhs_finish, close_prio, b")"))
 
     edges_count = edge_id - start_edge_id
     cmps_count = cmp_id - start_cmp_id
@@ -427,26 +191,14 @@ def instrument_fuzz_source(
             "numbers": numbers,
         }
 
-    first_off = luau_lex.first_code_offset(source_text)
-    preamble = (
-        'local _SF_OK, _SF_RT: any = pcall(require, "@__SERT_FUZZ"); '
-        'local __SERT_F: any = if _SF_OK and type(_SF_RT) == "table" then _SF_RT '
-        'elseif type(_G) == "table" then (_G :: any).__SERT_FUZZ else nil; '
-        "local __SERT_FUZZ_EDGE: (number) -> () = if __SERT_F then __SERT_F.edge else function(_id: number) end; "
-        "local __SERT_FUZZ_CMP: (number, string, any, any) -> boolean = if __SERT_F then __SERT_F.cmp else "
-        'function(_id: number, op: string, a: any, b: any): boolean if op == "==" then return a == b '
-        'elseif op == "~=" then return a ~= b elseif op == "<" then return a < b '
-        'elseif op == "<=" then return a <= b elseif op == ">" then return a > b '
-        'elseif op == ">=" then return a >= b end return false end; '
-    )
-    edits.append((first_off, first_off, 100, preamble))
+    first_off = int(ast_data.get("firstCodeOffset", 0))
+    edits.append((first_off, first_off, 2000, _FUZZ_PREAMBLE.encode("utf-8")))
 
-    # Apply edits in descending offset order; at equal offset apply smaller priority last (so outer wrappers come before inner)
     edits.sort(key=lambda item: (item[0], item[1], -item[2]), reverse=True)
-    buf = list(source_text)
-    for start, end, _prio, text in edits:
-        buf[start:end] = list(text)
-    instrumented = "".join(buf)
+    buf = bytearray(raw)
+    for start, end, _prio, data in edits:
+        buf[start:end] = data
+    instrumented = buf.decode("utf-8")
 
     meta = {
         "file": norm_path,
@@ -483,8 +235,13 @@ def instrument_and_validate(
     start_edge_id: int,
     start_cmp_id: int,
     check_dir: Path,
+    ast_data: dict[str, Any] | None = None,
+    runner: str = "luau",
 ) -> tuple[str, dict[str, Any]]:
     """Instrument `source_text` and validate syntax via `luau`, falling back cleanly if an expression cannot wrap."""
+    if ast_data is None and source_text.strip():
+        ast_data = ouro_ast.extract_one("fuzz", source_text, file_path=file_path, luau_bin=luau_bin, runner=runner)
+
     inst, meta = instrument_fuzz_source(
         source_text,
         file_path=file_path,
@@ -492,6 +249,9 @@ def instrument_and_validate(
         start_cmp_id=start_cmp_id,
         include_edges=True,
         include_cmps=True,
+        ast_data=ast_data,
+        luau_bin=luau_bin,
+        runner=runner,
     )
     if (meta["edges"] > 0 or meta["cmps"] > 0) and _check_luau_compiles(luau_bin, inst, check_dir):
         return inst, meta
@@ -504,6 +264,9 @@ def instrument_and_validate(
             start_cmp_id=start_cmp_id,
             include_edges=True,
             include_cmps=False,
+            ast_data=ast_data,
+            luau_bin=luau_bin,
+            runner=runner,
         )
         if _check_luau_compiles(luau_bin, inst_edges, check_dir):
             return inst_edges, meta_edges
@@ -646,6 +409,29 @@ def _install_fuzz_runtime_alias(work: Path) -> None:
             mutate._write_unlinked(rc_path, json.dumps(data, indent=2) + "\n")
 
 
+def _parse_dict_number(raw: str) -> int | float | None:
+    s = raw.replace("_", "").strip()
+    if not s:
+        return None
+    sign = -1 if s.startswith("-") else 1
+    body = s[1:] if s[0] in ("+", "-") else s
+    if not body:
+        return None
+    try:
+        if body.lower().startswith("0b"):
+            return sign * int(body[2:], 2)
+        if body.lower().startswith("0x"):
+            if "." in body or "p" in body.lower():
+                return sign * float.fromhex(body)
+            return sign * int(body[2:], 16)
+        if any(ch in body for ch in (".", "e", "E")):
+            val = float(body)
+            return sign * val if math.isfinite(val) else None
+        return sign * int(body, 10)
+    except ValueError:
+        return None
+
+
 def _load_extra_dict(dict_path: Path) -> tuple[list[str], list[int | float]]:
     if not dict_path.is_file():
         raise SertError(f"fuzz: --dict file not found: {dict_path}")
@@ -659,7 +445,7 @@ def _load_extra_dict(dict_path: Path) -> tuple[list[str], list[int | float]]:
             s = line.strip()
             if not s or s.startswith("#"):
                 continue
-            num = _parse_luau_number(s)
+            num = _parse_dict_number(s)
             if num is not None:
                 numbers.append(num)
             elif 1 <= len(s) <= 64:
@@ -823,33 +609,24 @@ def _estimate_prop_count(
         base = norm.rsplit("/", 1)[-1]
         if any(norm == w or base == w or norm.endswith("/" + w) for w in wanted):
             matched_rels.append(rel)
-    prop_variants = frozenset({"prop", "roblox", "server", "client", "focus"})
-    count = 0
+    sources: dict[str, str] = {}
     for rel in matched_rels:
         p = root / rel
         if not p.is_file():
             continue
         try:
-            tokens = luau_lex.tokenize(p.read_text(encoding="utf-8", errors="replace"))
+            sources[rel] = p.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        for idx, tok in enumerate(tokens):
-            if tok.kind != "IDENT" or tok.value != "prop":
-                continue
-            j = idx + 1
-            while (
-                j + 1 < len(tokens)
-                and tokens[j].kind == "OP"
-                and tokens[j].value == "."
-                and tokens[j + 1].kind == "IDENT"
-                and tokens[j + 1].value in prop_variants
-            ):
-                j += 2
-            if j >= len(tokens) or tokens[j].kind != "OP" or tokens[j].value != "(":
-                continue
-            name_val: str | None = None
-            if j + 1 < len(tokens) and tokens[j + 1].kind == "STRING":
-                name_val = luau_lex.unquote_string(tokens[j + 1].value)
+
+    if not sources:
+        return 1
+
+    ast_by_rel = ouro_ast.analyze_batch(sources)
+    count = 0
+    for rel in sources:
+        for raw_name in ast_by_rel[rel].get("propCalls") or ():
+            name_val = raw_name if isinstance(raw_name, str) else None
             if name_val is not None:
                 if filt and filt.lower() not in name_val.lower():
                     continue
@@ -1031,7 +808,12 @@ def main(args) -> int:
         d_strs, d_nums = _load_extra_dict(extra_path)
         add_dict_items(d_strs, d_nums)
 
-    # Instrument target files in memory first, validating against Luau compiler
+    # Instrument target files in memory first (single batched Ouro AST pass), validating against Luau compiler
+    sources_by_rel: dict[str, str] = {}
+    for rel in target_files:
+        sources_by_rel[rel] = (cfg.root / rel).read_text(encoding="utf-8", errors="replace")
+    ast_by_rel = ouro_ast.extract_batch("fuzz", sources_by_rel, luau_bin=luau_bin, runner="luau")
+
     instrumented_by_rel: dict[str, str] = {}
     edge_id = 1
     cmp_id = 1
@@ -1040,7 +822,7 @@ def main(args) -> int:
     with tempfile.TemporaryDirectory(prefix="sert-fuzz-chk-") as tmp_chk:
         chk_dir = Path(tmp_chk)
         for rel in target_files:
-            orig_src = (cfg.root / rel).read_text(encoding="utf-8", errors="replace")
+            orig_src = sources_by_rel[rel]
             inst_src, meta = instrument_and_validate(
                 luau_bin,
                 orig_src,
@@ -1048,6 +830,8 @@ def main(args) -> int:
                 start_edge_id=edge_id,
                 start_cmp_id=cmp_id,
                 check_dir=chk_dir,
+                ast_data=ast_by_rel.get(rel),
+                runner="luau",
             )
             edge_id = int(meta["next_edge_id"])
             cmp_id = int(meta["next_cmp_id"])
@@ -1084,9 +868,17 @@ def main(args) -> int:
         sert_target = run_mod._sert_require_target(work_root)
         dt_target = run_mod._sert_datatypes_require_target(work_root) if roblox_globals else None
 
-        setup_reqs = [(rel, run_mod.stage_zero_return_luau(work_root, rel)) for rel in setup_rels]
-        spec_reqs = [(rel, run_mod.stage_zero_return_luau(work_root, rel)) for rel in spec_rels]
-        entry_reqs = [(rel, run_mod.stage_zero_return_luau(work_root, rel)) for rel in entry_rels]
+        stage_sources: dict[str, str] = {}
+        for rel in (*setup_rels, *spec_rels, *entry_rels):
+            if rel not in stage_sources:
+                p = work_root / rel
+                if p.is_file():
+                    stage_sources[rel] = p.read_text(encoding="utf-8", errors="replace")
+        stage_ast = ouro_ast.analyze_batch(stage_sources) if stage_sources else {}
+
+        setup_reqs = [(rel, run_mod.stage_zero_return_luau(work_root, rel, ast_data=stage_ast.get(rel))) for rel in setup_rels]
+        spec_reqs = [(rel, run_mod.stage_zero_return_luau(work_root, rel, ast_data=stage_ast.get(rel))) for rel in spec_rels]
+        entry_reqs = [(rel, run_mod.stage_zero_return_luau(work_root, rel, ast_data=stage_ast.get(rel))) for rel in entry_rels]
 
         corpus_by_prop = _load_corpus(corpus_dir)
         regressions_by_test = load_regressions_toml(cfg.root)
