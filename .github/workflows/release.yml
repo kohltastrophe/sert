@@ -12,39 +12,37 @@ on:
         default: true
 
 permissions:
+  actions: read
   contents: write
   pull-requests: write
-  actions: read
 
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
-defaults:
-  run:
-    shell: bash
-
-env:
-  PYTHONPATH: python
-
 jobs:
-  release:
-    name: Release
+  prepare:
+    uses: kohltastrophe/release/.github/workflows/release.yml@v1
+    with:
+      wait-for-ci: ci.yml
+      publish: false
+    secrets: inherit
+
+  pack:
+    name: Pack release
+    needs: prepare
+    if: needs.prepare.outputs.should_build == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      PYTHONPATH: python
+      VERSION: ${{ needs.prepare.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Release PR or Release
-        id: release
-        uses: kohltastrophe/release@v1
-        with:
-          wait-for-ci: ci.yml
-
-      - name: Pack release
-        if: steps.release.outputs.should_build == 'true'
-        env:
-          VERSION: ${{ steps.release.outputs.version }}
+      - name: Pack and verify reproducibility
+        shell: bash
         run: |
           python3 scripts/pack.py --out dist/
           python3 scripts/pack.py --out "$RUNNER_TEMP/again/"
@@ -59,13 +57,24 @@ jobs:
             python3 "sert-$VERSION.pyz" --help > /dev/null
           )
 
-      - name: Create GitHub release
-        if: steps.release.outputs.should_build == 'true'
-        uses: kohltastrophe/release@v1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          mode: publish
-          title: sert {version}
-          files: |
-            dist/sert-{version}.zip
-            dist/sert-{version}.pyz
-            dist/SHA256SUMS
+          name: release
+          path: dist/
+          if-no-files-found: error
+          overwrite: true
+
+  publish:
+    needs: [prepare, pack]
+    if: needs.prepare.outputs.should_build == 'true'
+    uses: kohltastrophe/release/.github/workflows/release.yml@v1
+    with:
+      mode: publish
+      artifact-name: release
+      artifact-path: dist
+      title: sert {version}
+      files: |
+        dist/sert-{version}.zip
+        dist/sert-{version}.pyz
+        dist/SHA256SUMS
+    secrets: inherit
