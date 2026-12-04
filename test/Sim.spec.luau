@@ -2380,4 +2380,34 @@ describe("Scheduler.explore and Sim.explore state-hashed pruning", function()
 		w:converge()
 		sert.eq(arrivedName, "OwnedByScheduler")
 	end)
+
+	test("World.onFrame, World.runUntil, and World.digest drive deterministic stepping", function()
+		local function runScenario(): (number, number, number)
+			local w = Sim.new({ seed = 1337 })
+			local frames = 0
+			local dtSum = 0
+			local stop = w:onFrame(function(dt: number)
+				frames += 1
+				dtSum += dt
+			end)
+
+			local reached = w:runUntil(function() return frames >= 3 end, 1)
+			sert.eq(reached, true)
+			sert.eq(frames, 3)
+
+			stop()
+			local timedOut = w:runUntil(function() return frames >= 4 end, 0.1)
+			sert.eq(timedOut, false)
+			sert.eq(frames, 3)
+
+			return frames, dtSum, w:digest()
+		end
+
+		local framesA, dtA, digestA = runScenario()
+		local framesB, dtB, digestB = runScenario()
+		sert.eq(framesA, framesB)
+		sert.near(dtA, dtB, 1e-9)
+		sert.eq(digestA, digestB)
+		sert.ok(type(digestA) == "number")
+	end)
 end)

@@ -1,6 +1,8 @@
 --!strict
 -- Headless Roblox datatypes and engine services exposed through `sert.env.new()`.
 
+local Generated = require("../src/engine/generated")
+local InstanceDouble = require("../src/engine/instance")
 local Signal = require("../src/engine/signal")
 local sert = require("../src")
 
@@ -1285,5 +1287,58 @@ describe("Scheduler helpers and Signal.fromWorld", function()
 		sert.eq(got, nil)
 		w:converge()
 		sert.eq(got, 42)
+	end)
+
+	test("Generated metadata helpers expose ancestry, members, tags, abstractness, and sorted names", function()
+		sert.eq(Generated.isA("Part", "BasePart"), true)
+		sert.eq(Generated.isA("Part", "Instance"), true)
+		sert.eq(Generated.isA("Part", "Part"), true)
+		sert.eq(Generated.isA("Part", "GuiObject"), false)
+		sert.eq(Generated.isA("NoSuchClass", "Instance"), false)
+		-- Second call hits the ancestry cache
+		sert.eq(Generated.isA("Part", "PVInstance"), true)
+
+		local touched = Generated.event("Part", "Touched")
+		sert.ok(touched ~= nil)
+		sert.eq(Generated.event("Part", "NoSuchEvent"), nil)
+
+		local destroyFn = Generated.method("Part", "Destroy")
+		sert.ok(destroyFn ~= nil)
+		sert.eq(Generated.method("Part", "NoSuchMethod"), nil)
+
+		local invokeCb = Generated.callback("RemoteFunction", "OnServerInvoke")
+		sert.ok(invokeCb ~= nil)
+		sert.eq(Generated.callback("Part", "NoSuchCallback"), nil)
+
+		local basePartTags = Generated.tags("BasePart")
+		sert.eq(basePartTags.Abstract, true)
+		sert.eq(basePartTags.NotCreatable, true)
+		sert.eq(Generated.tags("NoSuchClass"), {})
+
+		sert.eq(Generated.isAbstract("BasePart"), true)
+		sert.eq(Generated.isAbstract("Part"), false)
+		sert.eq(Generated.isAbstract("NoSuchClass"), false)
+
+		local classNames = Generated.classNames()
+		sert.ok(#classNames > 100)
+		sert.contains(classNames, "Instance")
+		sert.contains(classNames, "Part")
+		sert.ok(classNames[1] < classNames[#classNames])
+
+		local enumNames = Generated.enumNames()
+		sert.ok(#enumNames > 50)
+		sert.contains(enumNames, "Material")
+		sert.ok(enumNames[1] < enumNames[#enumNames])
+	end)
+
+	test("InstanceDouble.new constructs standalone instances with optional parent", function()
+		local folder = InstanceDouble.new("Folder")
+		sert.eq(folder.ClassName, "Folder")
+		sert.eq(folder.Parent, nil)
+
+		local part = InstanceDouble.new("Part", folder)
+		sert.eq(part.ClassName, "Part")
+		sert.eq(part.Parent, folder)
+		sert.eq(folder:FindFirstChild("Part"), part)
 	end)
 end)
