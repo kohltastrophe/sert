@@ -68,7 +68,7 @@ Run tests with `sert.test.roblox`, `sert.test.server`, or `sert.test.client` whe
 
 | Platform | Headless CLI (`run`, `lint`, `mutate`, `fuzz`) | `sert studio` launcher resolution | Warm Studio (`--warm`) |
 | --- | --- | --- | --- |
-| Linux | Full (`.sert/bin/sert`) | Flatpak Vinegar (`org.vinegarhq.Vinegar`), native `vinegar studio run` on `PATH`, or `--launcher CMD` (Wine/Proton/umu Z:-path mapping automatic) | `[studio].bridge`, `SERT_STUDIO_BRIDGE`, `STUDIO_LINK`, or `sert-studio-bridge` / `studio-link` on `PATH` |
+| Linux | Full (`.sert/bin/sert`) | Cellar (`cellar-test` / `roblox-studio-test` / `cellar`), native `vinegar studio run`, Flatpak Vinegar (`org.vinegarhq.Vinegar`), or `--launcher CMD` / `SERT_STUDIO_LAUNCHER` (Wine/Proton/umu Z:-path mapping automatic) | `[studio].bridge`, `SERT_STUDIO_BRIDGE`, `STUDIO_LINK`, or `sert-studio-bridge` / `studio-link` on `PATH` |
 | macOS | Full (`.sert/bin/sert`) | `/Applications/RobloxStudio.app/Contents/MacOS/RobloxStudio` or `--launcher CMD` | Same portable bridge contract |
 | Windows | Full (`.sert/bin/sert.cmd`) | `%LOCALAPPDATA%\Roblox\Versions\*\RobloxStudioBeta.exe` (`pwsh`/`wmic`/`tasklist` PID detection) or `--launcher CMD` | Same portable bridge contract |
 

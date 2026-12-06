@@ -287,6 +287,166 @@ class OutputProcessAndAttemptTest(unittest.TestCase):
             self.assertTrue(os.path.isdir(win_live_py))
             self.assertFalse(os.path.exists(win_dead_py))
 
+    def test_cellar_detection_paths_logs_process_filtering_and_env_override(self):
+        # Linux auto-detection prefers verified Cellar shims even when Flatpak Vinegar exists,
+        # and refuses to hijack non-Cellar wrapper scripts named `roblox-studio` or `cellar`.
+        with tempfile.TemporaryDirectory() as bin_tmp:
+            cellar_test_bin = os.path.join(bin_tmp, "cellar-test")
+            rs_test_bin = os.path.join(bin_tmp, "roblox-studio-test")
+            cellar_main_bin = os.path.join(bin_tmp, "cellar")
+            non_cellar_rs = os.path.join(bin_tmp, "roblox-studio")
+            for path in (cellar_test_bin, rs_test_bin, cellar_main_bin):
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write("#!/usr/bin/env bash\nexec python3 -m studio_launcher run --profile test -- \"$@\"\n")
+            with open(non_cellar_rs, "w", encoding="utf-8") as fh:
+                fh.write("#!/bin/sh\nexec flatpak run org.vinegarhq.Vinegar \"$@\"\n")
+
+            with (
+                mock.patch.object(runscript.os.path, "isdir", return_value=True),
+                mock.patch.object(
+                    runscript.shutil,
+                    "which",
+                    side_effect=lambda b: {
+                        "cellar-test": cellar_test_bin,
+                        "cellar": cellar_main_bin,
+                        "vinegar": "/usr/bin/vinegar",
+                    }.get(b),
+                ),
+            ):
+                self.assertEqual(runscript.default_launcher(platform="linux"), ("cellar-test", None))
+
+            with (
+                mock.patch.object(runscript.os.path, "isdir", return_value=True),
+                mock.patch.object(
+                    runscript.shutil,
+                    "which",
+                    side_effect=lambda b: rs_test_bin if b == "roblox-studio-test" else None,
+                ),
+            ):
+                self.assertEqual(runscript.default_launcher(platform="linux"), ("roblox-studio-test", None))
+
+            with (
+                mock.patch.object(runscript.os.path, "isdir", return_value=True),
+                mock.patch.object(
+                    runscript.shutil,
+                    "which",
+                    side_effect=lambda b: cellar_main_bin if b == "cellar" else None,
+                ),
+            ):
+                self.assertEqual(
+                    runscript.default_launcher(platform="linux"),
+                    ("cellar run --profile test --no-update --", None),
+                )
+
+            # Non-Cellar `roblox-studio` wrapper must NOT be hijacked with Cellar subcommand flags
+            with (
+                mock.patch.object(runscript.os.path, "isdir", return_value=True),
+                mock.patch.object(
+                    runscript.shutil,
+                    "which",
+                    side_effect=lambda b: non_cellar_rs if b == "roblox-studio" else None,
+                ),
+            ):
+                self.assertEqual(runscript.default_launcher(platform="linux"), (None, None))
+                self.assertFalse(runscript.uses_cellar(runscript.Options("p.rbxl", "play", launcher="roblox-studio")))
+                self.assertFalse(runscript.uses_cellar(runscript.Options("p.rbxl", "play", launcher=non_cellar_rs)))
+
+        # Wrapper, Wine Z:\ paths, staging in tempdir (not Flatpak VINEGAR_DATA), and profile detection
+        opts_ct = runscript.Options("p.rbxl", "play", launcher="cellar-test")
+        self.assertTrue(runscript.uses_cellar(opts_ct))
+        self.assertFalse(runscript.uses_vinegar(opts_ct))
+        self.assertTrue(runscript.uses_wrapper(opts_ct))
+        self.assertTrue(runscript.uses_wine_paths(opts_ct))
+        self.assertEqual(runscript.cellar_profile(opts_ct), "test")
+        self.assertIsNone(runscript.vinegar_problem(opts_ct))
+        self.assertTrue(runscript.studio_path(opts_ct, "/tmp/stage/place.rbxl").startswith("Z:\\"))
+        self.assertTrue(runscript.run_marker(opts_ct, "/tmp/stage")[0].endswith("\\"))
+        self.assertNotIn(runscript.VINEGAR_APP, runscript.stage_root(opts_ct))
+
+        opts_cm = runscript.Options("p.rbxl", "play", launcher="cellar")
+        self.assertTrue(runscript.uses_cellar(opts_cm))
+        self.assertEqual(runscript.cellar_profile(opts_cm), "main")
+
+        # `--profile` stops at `--` and rejects invalid/path-traversal profiles; `-m` must precede `studio_launcher`
+        self.assertEqual(runscript.cellar_profile(runscript.Options("p.rbxl", "play", launcher="cellar run -- --profile test")), "main")
+        self.assertEqual(runscript.cellar_profile(runscript.Options("p.rbxl", "play", launcher="cellar run --profile ../evil")), "test")
+        opts_mod = runscript.Options("p.rbxl", "play", launcher="python3 -m studio_launcher.cli run --profile test --")
+        self.assertTrue(runscript.uses_cellar(opts_mod))
+        self.assertEqual(runscript.cellar_profile(opts_mod), "test")
+        self.assertFalse(runscript.uses_cellar(runscript.Options("p.rbxl", "play", launcher="python3 -m other -- studio_launcher")))
+
+        # Cellar log discovery orders preferred profile first (`test` before `main` for cellar-test)
+        with tempfile.TemporaryDirectory() as tmp:
+            user = "tester"
+            test_logs = os.path.join(tmp, runscript.CELLAR_APP, "prefixes", "test", "drive_c", "users", user, "AppData", "Local", "Roblox", "logs")
+            main_logs = os.path.join(tmp, runscript.CELLAR_APP, "prefixes", "main", "drive_c", "users", user, "AppData", "Local", "Roblox", "logs")
+            os.makedirs(test_logs)
+            os.makedirs(main_logs)
+            with (
+                mock.patch.dict(os.environ, {"XDG_DATA_HOME": tmp}, clear=False),
+                mock.patch.object(runscript.getpass, "getuser", return_value=user),
+            ):
+                self.assertEqual(runscript.studio_log_dirs(opts_ct)[:2], [test_logs, main_logs])
+                self.assertEqual(runscript.studio_log_dirs(opts_cm)[:2], [main_logs, test_logs])
+
+        # `studio_processes` allowlists real RobloxStudio executables and rejects all wrappers/CrashHandler
+        linux_table = {
+            1001: "C:\\windows\\system32\\explorer.exe /desktop=RobloxStudioTest,2560x1400 Z:\\tmp\\r1\\RobloxStudioBeta.exe -outputFile Z:\\tmp\\r1\\output.log",
+            1002: "start.exe /exec explorer /desktop=RobloxStudioTest,2560x1400 Z:\\tmp\\r1\\RobloxStudioBeta.exe -outputFile Z:\\tmp\\r1\\output.log",
+            1003: "/usr/bin/wine explorer /desktop=RobloxStudioTest,2560x1400 Z:\\tmp\\r1\\RobloxStudioBeta.exe -outputFile Z:\\tmp\\r1\\output.log",
+            1004: "Z:\\home\\u\\.local\\share\\roblox-studio-linux\\versions\\v1\\RobloxStudioBeta.exe -task RunScript -outputFile Z:\\tmp\\r1\\output.log",
+            1005: "Z:\\home\\u\\.local\\share\\roblox-studio-linux\\versions\\v1\\RobloxCrashHandler.exe --annotation=RobloxProduct=RobloxStudio -outputFile Z:\\tmp\\r1\\output.log",
+            1006: "Z:\\home\\u\\.local\\share\\roblox-studio-linux\\versions\\v1\\RobloxStudioBeta.exe -task EditFile -localPlaceFile Z:\\other\\game.rbxl",
+            1007: "gamescope -W 1920 -- wine Z:\\tmp\\r1\\RobloxStudioBeta.exe -outputFile Z:\\tmp\\r1\\output.log",
+            1008: "/usr/bin/env FOO=1 /usr/bin/wine Z:\\tmp\\r1\\RobloxStudioBeta.exe -outputFile Z:\\tmp\\r1\\output.log",
+            1009: "sh -c 'exec mangohud gamemoderun Z:\\tmp\\r1\\RobloxStudioBeta.exe -outputFile Z:\\tmp\\r1\\output.log'",
+            1010: "C:\\Users\\John Doe\\AppData\\Local\\Roblox\\Versions\\v1\\RobloxCrashHandler.exe --annotation=RobloxProduct=RobloxStudio -outputFile Z:\\tmp\\r1\\output.log",
+            1011: "C:\\Users\\John Doe\\AppData\\Local\\Roblox\\Versions\\v1\\RobloxStudioBeta.exe -task RunScript -outputFile Z:\\tmp\\r1\\output.log",
+            1012: "/home/john doe/bin/wrapper Z:\\tmp\\r1\\RobloxStudioBeta.exe -outputFile Z:\\tmp\\r1\\output.log",
+        }
+        self.assertEqual(runscript.studio_processes(linux_table, ("r1", "output.log")), {1004, 1011})
+        self.assertEqual(runscript.studio_processes(linux_table), {1004, 1006, 1011})
+
+        # `SERT_STUDIO_LAUNCHER` env override takes effect when non-empty and falls back when whitespace-only
+        with tempfile.TemporaryDirectory() as tmp:
+            report = os.path.join(tmp, "env_report.json")
+            seen_launchers: list[str | None] = []
+
+            def fake_execute(opts, _run_id, _stage):
+                seen_launchers.append(opts.launcher)
+                return runscript.Outcome(0, "passed", "ok", result={"ok": True})
+
+            with (
+                mock.patch.dict(os.environ, {"SERT_STUDIO_LAUNCHER": "cellar-test"}),
+                mock.patch.object(runscript, "execute", side_effect=fake_execute),
+                mock.patch("sys.stderr", io.StringIO()),
+            ):
+                rc = runscript.run("p.rbxl", mode="play", report=report)
+            self.assertEqual(rc, 0)
+            self.assertEqual(seen_launchers, ["cellar-test"])
+
+            # Whitespace-only SERT_STUDIO_LAUNCHER must NOT raise `--launcher is empty` in `studio.launch()`
+            from sert import studio as sert_studio
+
+            seen_kwargs: list[dict] = []
+
+            def fake_run(_place, **kw):
+                seen_kwargs.append(kw)
+                Path(kw["report"]).write_text('{"status":"passed","result":{"ok":true}}\n', encoding="utf-8")
+                return 0
+
+            with (
+                mock.patch.dict(os.environ, {"SERT_STUDIO_LAUNCHER": "   "}),
+                mock.patch.object(runscript, "run", side_effect=fake_run),
+            ):
+                dummy_settings = types.SimpleNamespace(
+                    launcher=None, out=tmp, root=tmp, runner_path=None, bridge=None, device=None, warm=False, studio_id=None
+                )
+                dummy_opts = types.SimpleNamespace(launcher=None, timeout=30.0, keep=False, warm=False, bridge=None)
+                dummy_hooks = types.SimpleNamespace(has=lambda _k: False, call=lambda *_a, **_kw: None)
+                sert_studio.launch(dummy_settings, dummy_opts, dummy_hooks, "play", "p.rbxl", {}, tmp, "r2")
+            self.assertEqual(seen_kwargs[0]["launcher"], None)
+
 
 if __name__ == "__main__":
     unittest.main()

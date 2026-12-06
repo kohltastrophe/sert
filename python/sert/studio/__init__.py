@@ -1205,7 +1205,7 @@ def launch(
             "prelude": prelude,
             "timeout": opts.timeout,
             "keep": opts.keep,
-            "launcher": opts.launcher or settings.launcher,
+            "launcher": opts.launcher or settings.launcher or os.environ.get("SERT_STUDIO_LAUNCHER", "").strip() or None,
         }
         if warm:
             run_kwargs.update(
@@ -1916,7 +1916,7 @@ def add_arguments(parser: argparse.ArgumentParser, settings: Settings | None = N
     parser.add_argument(
         "--launcher",
         metavar="CMD",
-        help="start Studio with CMD instead of the platform's Studio (default [studio].launcher)",
+        help="start Studio with CMD instead of the platform's Studio (default [studio].launcher or SERT_STUDIO_LAUNCHER)",
     )
     parser.add_argument(
         "--affected",

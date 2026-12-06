@@ -1,8 +1,8 @@
 r"""
 sert.studio.runscript: one session of `sert studio` in a fresh, unattended Roblox Studio (or a warm Studio via
 `studio_link.py` when `warm=True`). `run(...)` is its entry point. Studio by platform, unless a launcher names another:
-the Vinegar flatpak on Linux, the newest %LOCALAPPDATA%\Roblox\Versions\<version>\RobloxStudioBeta.exe on Windows, and
-/Applications/RobloxStudio.app on macOS.
+Cellar (`cellar-test` / `cellar`) or Vinegar (native / flatpak) on Linux, the newest
+%LOCALAPPDATA%\Roblox\Versions\<version>\RobloxStudioBeta.exe on Windows, and /Applications/RobloxStudio.app on macOS.
 """
 
 from __future__ import annotations
@@ -30,6 +30,11 @@ from sert.util import INFRA, INTERRUPTED, TIMEOUT, SertError, interrupt, luau_st
 
 VINEGAR_APP = "org.vinegarhq.Vinegar"
 VINEGAR_DATA = os.path.join(os.path.expanduser("~"), ".var", "app", VINEGAR_APP, "data")
+CELLAR_APP = "roblox-studio-linux"
+CELLAR_TEST_BINS = ("cellar-test", "roblox-studio-test")
+CELLAR_MAIN_BINS = ("cellar", "roblox-studio")
+CELLAR_BINS = CELLAR_TEST_BINS + CELLAR_MAIN_BINS
+CELLAR_PROFILES = ("main", "test")
 MODES = ("edit", "play", "run")
 MAC_STUDIO = "/Applications/RobloxStudio.app/Contents/MacOS/RobloxStudio"
 STUDIO_MARK = "RobloxStudio"
@@ -310,6 +315,38 @@ def windows_studio(local_appdata=None):
     return max(found, key=os.path.getmtime) if found else None
 
 
+def _cellar_data_dir() -> str:
+    xdg_data = os.environ.get("XDG_DATA_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share")
+    return os.path.join(xdg_data, CELLAR_APP)
+
+
+def _is_cellar_executable(path: str | None) -> bool:
+    if not path:
+        return False
+    exe = os.path.basename(path).lower()
+    if os.path.isfile(path):
+        try:
+            with open(path, "rb") as fh:
+                head = fh.read(4096)
+            if b"studio_launcher" in head:
+                return True
+            if head.startswith(b"#!"):
+                return False
+        except OSError:
+            return False
+    return exe in ("cellar-test", "cellar") and os.path.isdir(_cellar_data_dir())
+
+
+def _is_studio_launcher_module(prefix: list[str]) -> bool:
+    for idx, tok in enumerate(prefix[:-1]):
+        if tok == "--":
+            return False
+        if tok == "-m":
+            mod = prefix[idx + 1]
+            return mod == "studio_launcher" or mod.startswith("studio_launcher.")
+    return False
+
+
 def default_launcher(platform=None, local_appdata=None):
     name = platform_name(platform)
     if name == "windows":
@@ -323,8 +360,15 @@ def default_launcher(platform=None, local_appdata=None):
             None,
             f"Roblox Studio not found at {MAC_STUDIO}; install it or pass --launcher CMD",
         )
-    if name == "linux" and not os.path.isdir(VINEGAR_DATA) and shutil.which("vinegar"):
-        return ("vinegar studio run", None)
+    if name == "linux":
+        for bin_name in CELLAR_TEST_BINS:
+            if _is_cellar_executable(shutil.which(bin_name)):
+                return (bin_name, None)
+        for bin_name in CELLAR_MAIN_BINS:
+            if _is_cellar_executable(shutil.which(bin_name)):
+                return (f"{bin_name} run --profile test --no-update --", None)
+        if not os.path.isdir(VINEGAR_DATA) and shutil.which("vinegar"):
+            return ("vinegar studio run", None)
     return None, None
 
 
@@ -352,8 +396,55 @@ def uses_vinegar(opts) -> bool:
     return VINEGAR_APP in prefix
 
 
+def uses_cellar(opts) -> bool:
+    launcher = getattr(opts, "launcher", None)
+    if not launcher:
+        return False
+    try:
+        prefix = launcher_prefix(opts)
+    except ValueError:
+        return False
+    if not prefix:
+        return False
+    if _is_studio_launcher_module(prefix):
+        return True
+    exe = os.path.basename(prefix[0]).lower()
+    if exe not in CELLAR_BINS:
+        return False
+    resolved = prefix[0] if os.path.isfile(prefix[0]) else shutil.which(prefix[0])
+    if resolved and os.path.isfile(resolved):
+        return _is_cellar_executable(resolved)
+    return exe in ("cellar-test", "roblox-studio-test", "cellar")
+
+
+def cellar_profile(opts) -> str:
+    try:
+        prefix = launcher_prefix(opts)
+    except ValueError:
+        return "test"
+    if not prefix:
+        return "test"
+    exe = os.path.basename(prefix[0]).lower()
+    if exe in CELLAR_TEST_BINS:
+        return "test"
+    for idx, tok in enumerate(prefix):
+        if tok == "--":
+            break
+        if tok == "--profile" and idx + 1 < len(prefix):
+            val = prefix[idx + 1]
+            return val if val in CELLAR_PROFILES else "test"
+        if tok.startswith("--profile="):
+            val = tok.split("=", 1)[1]
+            return val if val in CELLAR_PROFILES else "test"
+    return "main"
+
+
+def uses_wrapper(opts) -> bool:
+    return uses_vinegar(opts) or uses_cellar(opts)
+
+
 def uses_wine_paths(opts) -> bool:
-    if uses_vinegar(opts):
+    if uses_wrapper(opts):
         return True
     try:
         prefix = launcher_prefix(opts)
@@ -535,12 +626,43 @@ def carries(text, marker):
     return all(part in text for part in marker)
 
 
+def _is_studio_exe(name: str) -> bool:
+    low = name.lower()
+    return ("robloxstudio" in low) and ("crashhandler" not in low)
+
+
+def _is_studio_command(cmd: str) -> bool:
+    if STUDIO_MARK not in cmd:
+        return False
+    text = cmd.strip()
+    if not text:
+        return False
+    if text[0] in ('"', "'"):
+        quote = text[0]
+        end = text.find(quote, 1)
+        first = text[1:end] if end > 0 else text[1:]
+        return _is_studio_exe(first.replace("\\", "/").rsplit("/", 1)[-1])
+    first_tok = text.split(None, 1)[0]
+    first_base = first_tok.replace("\\", "/").rsplit("/", 1)[-1]
+    if _is_studio_exe(first_base):
+        return True
+    # Handle unquoted paths containing spaces (e.g. `C:\Users\John Doe\...\RobloxStudioBeta.exe -task ...`)
+    # without matching wrappers (`explorer.exe`, `wine`, `env`, `gamescope`, `mangohud`, `sh`, `bwrap`).
+    if "." in first_base or not (
+        (len(first_tok) >= 3 and first_tok[1] == ":" and first_tok[2] in ("\\", "/"))
+        or first_tok.startswith(("/Applications/", "/Users/", "/home/"))
+    ):
+        return False
+    head = re.split(r"\s+(?:[-/]|[A-Za-z]:[\\/])", text, maxsplit=1)[0]
+    return _is_studio_exe(head.replace("\\", "/").rsplit("/", 1)[-1])
+
+
 def studio_processes(table, marker=None):
     # Never match unmarked Studio processes when `marker` is provided so a user's open Studio is never killed.
     return {
         pid
         for pid, cmd in (table or {}).items()
-        if STUDIO_MARK in cmd and pid != os.getpid() and (marker is None or carries(cmd, marker))
+        if _is_studio_command(cmd) and pid != os.getpid() and (marker is None or carries(cmd, marker))
     }
 
 
@@ -586,7 +708,7 @@ def stop(opts, attempt):
     table = process_table()
     targets = sorted(studio_processes(table, attempt.marker) & attempt.tracked)
     stop_child = child.poll() is None and (
-        not uses_vinegar(opts)
+        not uses_wrapper(opts)
         or (not attempt.tracked and table is not None and not (studio_processes(table, attempt.marker) - attempt.before))
     )
     terminate(targets, attempt.marker, child if stop_child else None)
@@ -666,17 +788,31 @@ def native_vinegar_logs():
     return os.path.join(xdg_data, "vinegar", "prefixes", "studio", "drive_c", "users", user, "AppData", "Local", "Roblox", "logs")
 
 
+def cellar_logs(profile: str = "test"):
+    try:
+        user = getpass.getuser()
+    except OSError:
+        return None
+    xdg_data = os.environ.get("XDG_DATA_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share")
+    return os.path.join(
+        xdg_data, CELLAR_APP, "prefixes", profile, "drive_c", "users", user, "AppData", "Local", "Roblox", "logs"
+    )
+
+
 def studio_log_dirs(opts):
     if uses_vinegar(opts):
         candidates = [os.path.join(VINEGAR_DATA, "vinegar", "appdata", "Roblox", "logs")]
+    elif uses_cellar(opts):
+        primary = cellar_profile(opts)
+        secondary = "main" if primary == "test" else "test"
+        candidates = [cellar_logs(primary), cellar_logs(secondary), wine_logs()]
     else:
         local = os.environ.get("LOCALAPPDATA")
         candidates = ([os.path.join(local, "Roblox", "logs")] if local else []) + [
             os.path.join(os.path.expanduser("~"), "Library", "Logs", "Roblox")
         ]
         if platform_name() == "linux":
-            candidates.append(native_vinegar_logs())
-            candidates.append(wine_logs())
+            candidates.extend([cellar_logs("test"), cellar_logs("main"), native_vinegar_logs(), wine_logs()])
     return [folder for folder in candidates if folder and os.path.isdir(folder)]
 
 
@@ -992,7 +1128,7 @@ def run_attempt(opts, stage, run_id, place, driver, driver_source):
     attempt = CURRENT = Attempt(child, marker, before)
     say(f"launched {' '.join(prefix)} (pid {child.pid})")
 
-    is_vinegar = uses_vinegar(opts)
+    is_wrapper = uses_wrapper(opts)
     studio_log = tail = signin_tail = result_seen = signin_seen = child_exit = None
     note = ""
     needle = f"[FLog::CreatorOutput] {VERDICT} ".encode("utf-8")
@@ -1023,7 +1159,7 @@ def run_attempt(opts, stage, run_id, place, driver, driver_source):
                 f"Roblox Studio is signed out (waiting at Quick Sign-In; killed {what}); sign in to Studio once and retry",
                 studio_log=studio_log,
             )
-        if ours or (not is_vinegar and code is None):
+        if ours or (not is_wrapper and code is None):
             if result_seen is not None and now - result_seen > QUIT_GRACE:
                 note = (
                     f"Studio printed its result but had not quit {QUIT_GRACE:.0f} s later; killed "
@@ -1034,7 +1170,7 @@ def run_attempt(opts, stage, run_id, place, driver, driver_source):
         elif attempt.tracked:
             break
         elif child_exit is not None:
-            if not is_vinegar and (table is None or file_size(out_path) > 0):
+            if not is_wrapper and (table is None or file_size(out_path) > 0):
                 break
             if now - child_exit > (LAUNCH_GRACE if code == 0 else LAUNCH_ERROR_GRACE):
                 return Outcome(
@@ -1066,7 +1202,7 @@ def run_attempt(opts, stage, run_id, place, driver, driver_source):
             )
         time.sleep(POLL_SECONDS)
 
-    if is_vinegar:
+    if is_wrapper:
         linger = time.monotonic() + LAUNCHER_LINGER
         while child.poll() is None and time.monotonic() < linger:
             time.sleep(0.25)
@@ -1198,6 +1334,10 @@ def run(
     runner_path=None,
 ):
     global CURRENT
+    if launcher is None:
+        env_launcher = os.environ.get("SERT_STUDIO_LAUNCHER", "").strip()
+        if env_launcher:
+            launcher = env_launcher
     opts = options(
         place,
         mode,
