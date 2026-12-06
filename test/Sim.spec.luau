@@ -1205,7 +1205,8 @@ describe("Sim.explore, BFS Sim.check, verifyTrace diffs, and Sim.vopr modifiers"
 		end)
 		sert.eq(headlessRes.passed, 1)
 		sert.eq(headlessRes.skipped, 7)
-		sert.eq(headlessRes.skippedRoblox, 6)
+		sert.eq(headlessRes.skippedRoblox, 3)
+		sert.eq(headlessRes.skippedByReason.explicit, 4)
 		sert.eq(executed, { "portable", "portable" })
 
 		table.clear(executed)

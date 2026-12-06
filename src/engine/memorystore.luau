@@ -1,599 +1,433 @@
 --!strict
--- Headless `MemoryStoreService` engine double separating `MemoryStoreHashMap`, `MemoryStoreSortedMap`, and `MemoryStoreQueue` with virtual TTLs, leases, quotas, and fault injection.
+-- Headless `MemoryStoreService` engine double (`HashMap`, `SortedMap`, `Queue`) with virtual TTLs, leases, and faults.
 
 local DataStore = require("./datastore")
 local serialize = require("./serialize")
 
 local copy = serialize.cloneTree
 local MemoryStore = {}
+local DEFAULT_INVIS, DEFAULT_WAIT_CAP = 30, 300
+local MAX_EXP, MAX_KEY, MAX_SORT, MAX_ITEM = 3888000, 128, 128, 32 * 1024
 
-local DEFAULT_INVISIBILITY = 30
-local DEFAULT_WAIT_CAP = 300
-local MAX_EXPIRATION = 3888000
-local MAX_KEY_BYTES = 128
-local MAX_SORT_KEY_BYTES = 128
-local MAX_ITEM_BYTES = 32 * 1024
-
-local function checkMapName(where: string, name: any)
-	if type(name) ~= "string" or #name == 0 or #name > 128 then
-		error(`{where}: name must be a non-empty string up to 128 bytes`, 0)
-	end
-end
-
-local function checkKey(where: string, key: any)
-	if type(key) ~= "string" or #key == 0 or #key > MAX_KEY_BYTES or utf8.len(key) == nil then
-		error(`{where}: key must be a valid non-empty UTF-8 string up to {MAX_KEY_BYTES} bytes`, 0)
-	end
-end
-
-local function checkExpiration(where: string, expiry: any)
-	if type(expiry) ~= "number" or expiry ~= expiry or expiry <= 0 or expiry > MAX_EXPIRATION then
-		error(`{where}: expiration must be a positive number in (0, {MAX_EXPIRATION}]`, 0)
-	end
-end
-
-local function checkSortKey(where: string, sortKey: any)
-	if sortKey == nil then return end
-	if type(sortKey) == "number" then
-		if sortKey ~= sortKey or math.abs(sortKey) == math.huge then
-			error(`{where}: numeric sortKey must be finite`, 0)
-		end
-		return
-	elseif type(sortKey) == "string" then
-		if #sortKey > MAX_SORT_KEY_BYTES or utf8.len(sortKey) == nil then
-			error(`{where}: string sortKey must be valid UTF-8 up to {MAX_SORT_KEY_BYTES} bytes`, 0)
-		end
-		return
-	end
-	error(`{where}: sortKey must be nil, number, or string`, 0)
-end
-
-local function validateValue(where: string, value: any): any
-	if value == nil then error(`{where}: value cannot be nil`, 0) end
-	local cloned, _ = serialize.datastore(value, {
-		maxBytes = MAX_ITEM_BYTES,
-		label = "MemoryStore",
-	})
-	return cloned
-end
-
-local function invokeTransformNoYield(where: string, fn: any, ...: any): ...any
-	if type(fn) ~= "function" then error(`{where}: transform function expected`, 0) end
-	local co = coroutine.create(fn)
-	local packed = table.pack(coroutine.resume(co, ...))
-	if not packed[1] then error(packed[2], 0) end
-	if coroutine.status(co) ~= "dead" then
-		pcall(coroutine.close, co)
-		error(`{where}: transform function cannot yield`, 0)
-	end
-	return table.unpack(packed, 2, packed.n)
-end
-
--- `nil` sortKeys sort before numbers, which sort before strings; equal sortKeys break ties by `key`.
-local function rank(value: any): number
-	return if value == nil then 0 elseif type(value) == "number" then 1 elseif type(value) == "string" then 2 else 3
-end
-
-local function lessSortKey(aKey: any, bKey: any): boolean
-	local ra, rb = rank(aKey), rank(bKey)
-	if ra ~= rb then return ra < rb end
-	if aKey ~= bKey then return aKey < bKey end
-	return false
-end
-
-local function lessEntry(a: any, b: any): boolean
-	if a.sortKey ~= b.sortKey then return lessSortKey(a.sortKey, b.sortKey) end
-	return (a.key or "") < (b.key or "")
-end
-
--- Bounds in `GetRangeAsync` may provide `{ key, sortKey }`, `{ sortKey }`, or `{ key }` alone.
-local function aboveLower(lower: any, entry: any): boolean
-	if lower.key ~= nil and lower.sortKey ~= nil then
-		return lessEntry(lower, entry)
-	elseif lower.sortKey ~= nil then
-		return lessSortKey(lower.sortKey, entry.sortKey)
-	elseif lower.key ~= nil then
-		return lower.key < entry.key
-	end
-	return true
-end
-
-local function belowUpper(entry: any, upper: any): boolean
-	if upper.key ~= nil and upper.sortKey ~= nil then
-		return lessEntry(entry, upper)
-	elseif upper.sortKey ~= nil then
-		return lessSortKey(entry.sortKey, upper.sortKey)
-	elseif upper.key ~= nil then
-		return entry.key < upper.key
-	end
-	return true
-end
-
-local function pruneMapData(data: { [string]: any }, now: number, targetKey: string?)
-	if targetKey ~= nil then
-		local target = data[targetKey]
-		if target ~= nil and target.expiry <= now then data[targetKey] = nil end
-		return
-	end
-	for key, entry in data do
-		if entry.expiry <= now then data[key] = nil end
-	end
-end
-
-local function evictMapData(data: { [string]: any }, now: number, key: string?): string?
-	pruneMapData(data, now, nil)
-	if key ~= nil then
-		if data[key] == nil then return nil end
-		data[key] = nil
-		return key
-	end
-	local keys: { string } = {}
-	for k in data do
-		table.insert(keys, k)
-	end
-	if #keys == 0 then return nil end
-	table.sort(keys)
-	local victim = keys[1]
-	data[victim] = nil
-	return victim
-end
-
-local function createHashMap(service: any, name: string): any
-	checkMapName("MemoryStoreService:GetHashMap", name)
-	local identity = `hash:{name}`
-	if service.maps[identity] then return service.maps[identity] end
-	local m: any = { data = {} }
-
-	function m.prune(self: any, targetKey: string?) pruneMapData(self.data, service.now, targetKey) end
-	function m.evict(self: any, key: string?): string? return evictMapData(self.data, service.now, key) end
-	function m.entries(self: any): { any }
-		self:prune()
-		local entries = {}
-		for key, entry in self.data do
-			table.insert(entries, { key = key, value = copy(entry.value), sortKey = nil })
-		end
-		table.sort(entries, lessEntry)
-		return entries
-	end
-
-	function m.GetAsync(self: any, key: string): any
-		checkKey("MemoryStoreHashMap:GetAsync", key)
-		service:touch("GetAsync", false)
-		self:prune(key)
-		local entry = self.data[key]
-		service:touch("GetAsync", true)
-		return if entry ~= nil then copy(entry.value) else nil
-	end
-
-	function m.SetAsync(self: any, key: string, value: any, expiry: number): boolean
-		checkKey("MemoryStoreHashMap:SetAsync", key)
-		checkExpiration("MemoryStoreHashMap:SetAsync", expiry)
-		local cloned = validateValue("MemoryStoreHashMap:SetAsync", value)
-		service:touch("SetAsync", false)
-		self:prune(key)
-		local overwritten = self.data[key] ~= nil
-		self.data[key] = { value = cloned, expiry = service.now + expiry }
-		service:touch("SetAsync", true)
-		return overwritten
-	end
-
-	function m.RemoveAsync(self: any, key: string)
-		checkKey("MemoryStoreHashMap:RemoveAsync", key)
-		service:touch("RemoveAsync", false)
-		self.data[key] = nil
-		service:touch("RemoveAsync", true)
-	end
-
-	function m.UpdateAsync(self: any, key: string, fn: (any) -> any, expiry: number): any
-		checkKey("MemoryStoreHashMap:UpdateAsync", key)
-		checkExpiration("MemoryStoreHashMap:UpdateAsync", expiry)
-		service:touch("UpdateAsync", false)
-		self:prune(key)
-		local function invoke(): any
-			local old = self.data[key]
-			return (invokeTransformNoYield("MemoryStoreHashMap:UpdateAsync", fn, if old then copy(old.value) else nil))
-		end
-		local value = invoke()
-		local conflict: ((any, string) -> ())? = service.conflict
-		if conflict ~= nil then
-			service.conflict = nil
-			conflict(self, key)
-			value = invoke()
-		end
-		if value == nil then
-			service:touch("UpdateAsync", true)
-			return nil
-		end
-		local cloned = validateValue("MemoryStoreHashMap:UpdateAsync", value)
-		self.data[key] = { value = cloned, expiry = service.now + expiry }
-		service:touch("UpdateAsync", true)
-		return copy(cloned)
-	end
-
-	function m.ListItemsAsync(self: any, count: number?): any
-		local pageSize = if count ~= nil then count else 50
-		if type(pageSize) ~= "number" or pageSize < 1 or pageSize > 200 or pageSize % 1 ~= 0 then
-			error("MemoryStoreHashMap:ListItemsAsync: count must be an integer in 1..200", 0)
-		end
-		service:touch("ListItemsAsync", false)
-		self:prune()
-		local items: { { key: string, value: any } } = {}
-		for key, entry in self.data do
-			table.insert(items, { key = key, value = copy(entry.value) })
-		end
-		table.sort(
-			items,
-			function(a: { key: string, value: any }, b: { key: string, value: any }): boolean return a.key < b.key end
+local function checkStr(where: string, v: any, limit: number, allowEmpty: boolean, utf8Req: boolean, what: string)
+	if type(v) ~= "string" or (not allowEmpty and #v == 0) or #v > limit or (utf8Req and utf8.len(v) == nil) then
+		error(
+			`{where}: {what} must be a valid {if allowEmpty then "" else "non-empty "}UTF-8 string up to {limit} bytes`,
+			0
 		)
-		local pages = DataStore.makePages(items, pageSize, function()
-			service:touch("AdvanceToNextPageAsync", false)
-			service:touch("AdvanceToNextPageAsync", true)
-		end)
-		service:touch("ListItemsAsync", true)
-		return pages
 	end
-
-	service.maps[identity] = m
-	return m
+end
+local function checkExp(where: string, exp: any)
+	if type(exp) ~= "number" or exp ~= exp or exp <= 0 or exp > MAX_EXP then
+		error(`{where}: expiration must be a positive number in (0, {MAX_EXP}]`, 0)
+	end
+end
+local function checkSort(where: string, sk: any)
+	if sk == nil then return end
+	if type(sk) == "number" then
+		if sk ~= sk or math.abs(sk) == math.huge then error(`{where}: numeric sortKey must be finite`, 0) end
+	elseif type(sk) == "string" then
+		checkStr(where, sk, MAX_SORT, true, true, "string sortKey")
+	else
+		error(`{where}: sortKey must be nil, number, or string`, 0)
+	end
+end
+local function checkVal(where: string, value: any): any
+	if value == nil then error(`{where}: value cannot be nil`, 0) end
+	return (serialize.datastore(value, { maxBytes = MAX_ITEM, label = "MemoryStore" }))
+end
+local function checkCount(where: string, c: any)
+	if type(c) ~= "number" or c < 1 or c > 200 or c % 1 ~= 0 then
+		error(`{where}: count must be an integer in 1..200`, 0)
+	end
+end
+local function rank(v: any): number
+	return if v == nil then 0 elseif type(v) == "number" then 1 elseif type(v) == "string" then 2 else 3
+end
+local function lessSort(a: any, b: any): boolean
+	local ra, rb = rank(a), rank(b)
+	return if ra ~= rb then ra < rb else a ~= b and a < b
+end
+local function lessEntry(a: any, b: any): boolean
+	return if a.sortKey ~= b.sortKey then lessSort(a.sortKey, b.sortKey) else (a.key or "") < (b.key or "")
+end
+local function inBound(b: any, e: any, lo: boolean): boolean
+	if b.key ~= nil then return if lo then lessEntry(b, e) else lessEntry(e, b) end
+	if b.sortKey ~= nil then return if lo then lessSort(b.sortKey, e.sortKey) else lessSort(e.sortKey, b.sortKey) end
+	return true
+end
+local function sortedKeys(t: { [string]: any }): { string }
+	local out = {}
+	for k in t do
+		table.insert(out, k)
+	end
+	table.sort(out)
+	return out
+end
+local function pruneMap(data: { [string]: any }, now: number, k: string?)
+	if k ~= nil then
+		if data[k] ~= nil and data[k].expiry <= now then data[k] = nil end
+		return
+	end
+	for key, e in data do
+		if e.expiry <= now then data[key] = nil end
+	end
+end
+local function normSort(sorted: boolean, sk: any): any
+	return if not sorted then nil elseif type(sk) == "number" and sk == 0 then 0 else sk
 end
 
-local function createSortedMap(service: any, name: string): any
-	checkMapName("MemoryStoreService:GetSortedMap", name)
-	local identity = `sorted:{name}`
-	if service.maps[identity] then return service.maps[identity] end
+local function createMap(svc: any, name: string, sorted: boolean): any
+	local cls = if sorted then "MemoryStoreSortedMap" else "MemoryStoreHashMap"
+	checkStr(
+		if sorted then "MemoryStoreService:GetSortedMap" else "MemoryStoreService:GetHashMap",
+		name,
+		128,
+		false,
+		false,
+		"name"
+	)
+	local id = `{if sorted then "sorted" else "hash"}:{name}`
+	if svc.maps[id] then return svc.maps[id] end
 	local m: any = { data = {} }
-
-	function m.prune(self: any, targetKey: string?) pruneMapData(self.data, service.now, targetKey) end
-	function m.evict(self: any, key: string?): string? return evictMapData(self.data, service.now, key) end
-
-	function m.GetAsync(self: any, key: string): ...any
-		checkKey("MemoryStoreSortedMap:GetAsync", key)
-		service:touch("GetAsync", false)
-		self:prune(key)
-		local entry = self.data[key]
-		service:touch("GetAsync", true)
-		if entry ~= nil then return copy(entry.value), entry.sortKey end
-		return nil, nil
-	end
-
-	function m.SetAsync(self: any, key: string, value: any, expiry: number, sortKey: any?): boolean
-		checkKey("MemoryStoreSortedMap:SetAsync", key)
-		checkExpiration("MemoryStoreSortedMap:SetAsync", expiry)
-		checkSortKey("MemoryStoreSortedMap:SetAsync", sortKey)
-		local cloned = validateValue("MemoryStoreSortedMap:SetAsync", value)
-		service:touch("SetAsync", false)
-		self:prune(key)
-		local overwritten = self.data[key] ~= nil
-		local normSort = if type(sortKey) == "number" and sortKey == 0 then 0 else sortKey
-		self.data[key] = { value = cloned, expiry = service.now + expiry, sortKey = normSort }
-		service:touch("SetAsync", true)
-		return overwritten
-	end
-
-	function m.RemoveAsync(self: any, key: string)
-		checkKey("MemoryStoreSortedMap:RemoveAsync", key)
-		service:touch("RemoveAsync", false)
-		self.data[key] = nil
-		service:touch("RemoveAsync", true)
-	end
-
-	function m.UpdateAsync(self: any, key: string, fn: (any, any) -> (any, any), expiry: number): ...any
-		checkKey("MemoryStoreSortedMap:UpdateAsync", key)
-		checkExpiration("MemoryStoreSortedMap:UpdateAsync", expiry)
-		service:touch("UpdateAsync", false)
-		self:prune(key)
-		local function invoke(): (any, any)
-			local old = self.data[key]
-			return invokeTransformNoYield(
-				"MemoryStoreSortedMap:UpdateAsync",
-				fn,
-				if old then copy(old.value) else nil,
-				if old then old.sortKey else nil
-			)
+	local function call(op: string, fn: (...any) -> ...any): (...any) -> ...any
+		return function(...: any): ...any
+			svc:touch(op, false)
+			local res = table.pack(fn(...))
+			svc:touch(op, true)
+			return table.unpack(res, 1, res.n)
 		end
-		local value, sortKey = invoke()
-		local conflict: ((any, string) -> ())? = service.conflict
-		if conflict ~= nil then
-			service.conflict = nil
-			conflict(self, key)
-			value, sortKey = invoke()
-		end
-		if value == nil then
-			service:touch("UpdateAsync", true)
-			return nil, nil
-		end
-		checkSortKey("MemoryStoreSortedMap:UpdateAsync", sortKey)
-		local cloned = validateValue("MemoryStoreSortedMap:UpdateAsync", value)
-		local normSort = if type(sortKey) == "number" and sortKey == 0 then 0 else sortKey
-		self.data[key] = { value = cloned, expiry = service.now + expiry, sortKey = normSort }
-		service:touch("UpdateAsync", true)
-		return copy(cloned), normSort
 	end
-
-	function m.entries(self: any): { any }
+	m.prune = function(self: any, k: string?) pruneMap(self.data, svc.now, k) end
+	m.evict = function(self: any, k: string?): string?
 		self:prune()
-		local entries = {}
-		for key, entry in self.data do
-			table.insert(entries, { key = key, value = copy(entry.value), sortKey = entry.sortKey })
-		end
-		table.sort(entries, lessEntry)
-		return entries
+		local tgt = k or sortedKeys(self.data)[1]
+		if tgt == nil or self.data[tgt] == nil then return nil end
+		self.data[tgt] = nil
+		return tgt
 	end
-
-	function m.GetRangeAsync(self: any, direction: any, count: number, lower: any?, upper: any?): { any }
-		if type(count) ~= "number" or count < 1 or count > 200 or count % 1 ~= 0 then
-			error("MemoryStoreSortedMap:GetRangeAsync: count must be an integer in 1..200", 0)
+	m.entries = function(self: any): { any }
+		self:prune()
+		local out = {}
+		for k, e in self.data do
+			table.insert(out, { key = k, value = copy(e.value), sortKey = if sorted then e.sortKey else nil })
 		end
-		if lower ~= nil and type(lower) ~= "table" then
-			error("MemoryStoreSortedMap:GetRangeAsync: exclusiveLowerBound must be a table", 0)
-		end
-		if upper ~= nil and type(upper) ~= "table" then
-			error("MemoryStoreSortedMap:GetRangeAsync: exclusiveUpperBound must be a table", 0)
-		end
-		service:touch("GetRangeAsync", false)
-		local entries = self:entries()
-		local result = {}
-		local desc = direction == "Descending" or string.find(tostring(direction), "Descending", 1, true) ~= nil
-		for i = 1, #entries do
-			local entry = entries[if desc then #entries - i + 1 else i]
-			if (lower == nil or aboveLower(lower, entry)) and (upper == nil or belowUpper(entry, upper)) then
-				table.insert(result, entry)
-				if #result == count then break end
+		table.sort(out, lessEntry)
+		return out
+	end
+	m.GetAsync = function(self: any, key: string): ...any
+		checkStr(`{cls}:GetAsync`, key, MAX_KEY, false, true, "key")
+		return call("GetAsync", function(): ...any
+			self:prune(key)
+			local e = self.data[key]
+			if sorted then return if e then copy(e.value) else nil, if e then e.sortKey else nil end
+			return if e then copy(e.value) else nil
+		end)()
+	end
+	m.SetAsync = function(self: any, key: string, value: any, expiry: number, sortKey: any?): boolean
+		local where = `{cls}:SetAsync`
+		checkStr(where, key, MAX_KEY, false, true, "key")
+		checkExp(where, expiry)
+		if sorted then checkSort(where, sortKey) end
+		local cloned = checkVal(where, value)
+		return call("SetAsync", function(): boolean
+			self:prune(key)
+			local ov = self.data[key] ~= nil
+			self.data[key] = { value = cloned, expiry = svc.now + expiry, sortKey = normSort(sorted, sortKey) }
+			return ov
+		end)()
+	end
+	m.RemoveAsync = function(self: any, key: string)
+		checkStr(`{cls}:RemoveAsync`, key, MAX_KEY, false, true, "key")
+		call("RemoveAsync", function() self.data[key] = nil end)()
+	end
+	m.UpdateAsync = function(self: any, key: string, fn: any, expiry: number): ...any
+		local where = `{cls}:UpdateAsync`
+		checkStr(where, key, MAX_KEY, false, true, "key")
+		checkExp(where, expiry)
+		return call("UpdateAsync", function(): ...any
+			local function invoke(): (any, any)
+				self:prune(key)
+				local old = self.data[key]
+				local ov = if old then copy(old.value) else nil
+				if sorted then return DataStore.invokeNoYield(where, fn, ov, if old then old.sortKey else nil) end
+				return (DataStore.invokeNoYield(where, fn, ov)), nil
 			end
-		end
-		service:touch("GetRangeAsync", true)
-		return result
+			local value, sortKey = invoke()
+			local conflict: ((any, string) -> ())? = svc.conflict
+			if conflict ~= nil then
+				svc.conflict = nil
+				conflict(self, key)
+				value, sortKey = invoke()
+			end
+			if value == nil then
+				if sorted then return nil, nil end
+				return nil
+			end
+			if sorted then checkSort(where, sortKey) end
+			local cloned, sk = checkVal(where, value), normSort(sorted, sortKey)
+			self.data[key] = { value = cloned, expiry = svc.now + expiry, sortKey = sk }
+			if sorted then return copy(cloned), sk end
+			return copy(cloned)
+		end)()
 	end
 
-	function m.GetSizeAsync(self: any): number
-		service:touch("GetSizeAsync", false)
-		self:prune()
-		local size = 0
-		for _ in self.data do
-			size += 1
+	if not sorted then
+		m.ListItemsAsync = function(self: any, count: number?): any
+			local ps = if count ~= nil then count else 50
+			checkCount("MemoryStoreHashMap:ListItemsAsync", ps)
+			return call("ListItemsAsync", function(): any
+				self:prune()
+				local items: { { key: string, value: any } } = {}
+				for k, e in self.data do
+					table.insert(items, { key = k, value = copy(e.value) })
+				end
+				table.sort(items, function(a: any, b: any) return a.key < b.key end)
+				return DataStore.makePages(items, ps, function()
+					svc:touch("AdvanceToNextPageAsync", false)
+					svc:touch("AdvanceToNextPageAsync", true)
+				end)
+			end)()
 		end
-		service:touch("GetSizeAsync", true)
-		return size
+	else
+		m.GetRangeAsync = function(self: any, dir: any, count: number, lower: any?, upper: any?): { any }
+			checkCount("MemoryStoreSortedMap:GetRangeAsync", count)
+			if lower ~= nil and type(lower) ~= "table" then
+				error("MemoryStoreSortedMap:GetRangeAsync: exclusiveLowerBound must be a table", 0)
+			end
+			if upper ~= nil and type(upper) ~= "table" then
+				error("MemoryStoreSortedMap:GetRangeAsync: exclusiveUpperBound must be a table", 0)
+			end
+			return call("GetRangeAsync", function(): { any }
+				local entries, result = self:entries(), {}
+				local desc = dir == "Descending" or string.find(tostring(dir), "Descending", 1, true) ~= nil
+				for i = 1, #entries do
+					local e = entries[if desc then #entries - i + 1 else i]
+					if (lower == nil or inBound(lower, e, true)) and (upper == nil or inBound(upper, e, false)) then
+						table.insert(result, e)
+						if #result == count then break end
+					end
+				end
+				return result
+			end)()
+		end
+		m.GetSizeAsync = call("GetSizeAsync", function(self: any): number
+			self:prune()
+			local n = 0
+			for _ in self.data do
+				n += 1
+			end
+			return n
+		end)
 	end
-
-	service.maps[identity] = m
+	svc.maps[id] = m
 	return m
 end
 
 local function pruneQueue(q: any, now: number)
-	local data = q.data
-	local write = 1
-	for read = 1, #data do
-		local entry = data[read]
-		if entry.expiry > now then
-			if write ~= read then data[write] = entry end
-			write += 1
+	local data, w = q.data, 1
+	for r = 1, #data do
+		local e = data[r]
+		if e.expiry > now then
+			if w ~= r then data[w] = e end
+			w += 1
 		end
 	end
-	for idx = write, #data do
-		data[idx] = nil
+	for i = w, #data do
+		data[i] = nil
 	end
-	if q.receipts ~= nil then
-		for id, receipt in q.receipts do
-			if receipt.expires <= now then q.receipts[id] = nil end
-		end
+	for id, r in q.receipts or {} do
+		if r.expires < now or (r.expires == now and not r.zeroTtl) then q.receipts[id] = nil end
 	end
 end
 
-local function createQueue(
-	service: any,
-	name: string,
-	invisibilityTimeout: number?,
-	longPoll: ((seconds: number) -> ())?
-): any
-	checkMapName("MemoryStoreService:GetQueue", name)
-	local invisibility = if invisibilityTimeout ~= nil then invisibilityTimeout else DEFAULT_INVISIBILITY
-	if type(invisibility) ~= "number" or invisibility < 0 then
-		error("MemoryStoreService:GetQueue: invisibilityTimeout must be non-negative", 0)
+local function createQueue(svc: any, name: string, invisArg: number?, longPoll: ((number) -> ())?): any
+	checkStr("MemoryStoreService:GetQueue", name, 128, false, false, "name")
+	local invis = if invisArg ~= nil then invisArg else DEFAULT_INVIS
+	if type(invis) ~= "number" or invis ~= invis or invis == math.huge or invis < 0 then
+		error("MemoryStoreService:GetQueue: invisibilityTimeout must be a finite non-negative number", 0)
 	end
-	local storage: any = service.queues[name]
-	if not storage then
-		storage = { data = {}, receipts = {}, sequence = 0 }
-		service.queues[name] = storage
+	local st: any = svc.queues[name]
+	if not st then
+		st = { data = {}, receipts = {}, sequence = 0 }
+		svc.queues[name] = st
 	end
-	local q: any = { data = storage.data, receipts = storage.receipts }
-
-	function q.prune(qself: any) pruneQueue(qself, service.now) end
-
-	function q.AddAsync(qself: any, value: any, expiry: number, priority: number?)
-		checkExpiration("MemoryStoreQueue:AddAsync", expiry)
+	local q: any = { data = st.data, receipts = st.receipts }
+	q.prune = function(self: any) pruneQueue(self, svc.now) end
+	q.AddAsync = function(self: any, value: any, expiry: number, priority: number?)
+		checkExp("MemoryStoreQueue:AddAsync", expiry)
 		if
 			priority ~= nil and (type(priority) ~= "number" or priority ~= priority or math.abs(priority) == math.huge)
 		then
 			error("MemoryStoreQueue:AddAsync: priority must be a finite number", 0)
 		end
-		local cloned = validateValue("MemoryStoreQueue:AddAsync", value)
-		service:touch("AddAsync", false)
-		qself:prune()
-		storage.sequence += 1
-		table.insert(qself.data, {
+		local cloned = checkVal("MemoryStoreQueue:AddAsync", value)
+		svc:touch("AddAsync", false)
+		self:prune()
+		st.sequence += 1
+		table.insert(self.data, {
 			value = cloned,
-			expiry = service.now + expiry,
-			visible = service.now,
-			priority = if priority ~= nil then priority else 0,
-			order = storage.sequence,
+			expiry = svc.now + expiry,
+			visible = svc.now,
+			priority = priority or 0,
+			order = st.sequence,
 		})
-		service:touch("AddAsync", true)
+		svc:touch("AddAsync", true)
 	end
-
-	function q.ReadAsync(qself: any, count: number, allOrNothing: boolean?, waitTimeout: number?): ...any
-		if type(count) ~= "number" or count < 1 or count > 200 or count % 1 ~= 0 then
-			error("MemoryStoreQueue:ReadAsync: count must be an integer in 1..200", 0)
-		end
-		local mustHaveAll = allOrNothing == true
-		-- Roblox defaults `waitTimeout` to `-1` (wait until items arrive); `0` performs an immediate non-blocking poll.
-		local effectiveWait = if waitTimeout == nil or waitTimeout < 0 then DEFAULT_WAIT_CAP else waitTimeout
-		service:touch("ReadAsync", false)
-
+	q.ReadAsync = function(self: any, count: number, allOrNothing: boolean?, waitTimeout: number?): ...any
+		checkCount("MemoryStoreQueue:ReadAsync", count)
+		local mustAll, wait =
+			allOrNothing == true, if waitTimeout == nil or waitTimeout < 0 then DEFAULT_WAIT_CAP else waitTimeout
+		svc:touch("ReadAsync", false)
 		local function collect(): { any }
-			qself:prune()
-			local available: { any } = {}
-			for _, entry in qself.data do
-				if entry.expiry > service.now and entry.visible <= service.now then table.insert(available, entry) end
+			self:prune()
+			local avail: { any } = {}
+			for _, e in self.data do
+				if e.expiry > svc.now and e.visible <= svc.now then table.insert(avail, e) end
 			end
 			table.sort(
-				available,
-				function(a: any, b: any): boolean
+				avail,
+				function(a: any, b: any)
 					return if a.priority == b.priority then a.order < b.order else a.priority > b.priority
 				end
 			)
-			return available
+			return avail
 		end
-
-		local function short(available: { any }): boolean return #available == 0 or (mustHaveAll and #available < count) end
-
-		local available = collect()
-		if short(available) then
-			local deadline = service.now + effectiveWait
-			while short(available) and service.now < deadline do
-				local before = service.now
-				local poll = longPoll
-				if poll ~= nil then
-					poll(math.min(1 / 60, deadline - before))
+		local function short(a: { any }): boolean return #a == 0 or (mustAll and #a < count) end
+		local avail = collect()
+		if short(avail) then
+			local deadline = svc.now + wait
+			while short(avail) and svc.now < deadline do
+				local before = svc.now
+				if longPoll ~= nil then
+					(longPoll :: (number) -> ())(math.min(1 / 60, deadline - before))
 				else
-					-- Without an external scheduler advancing concurrent producers, only advance if an invisible item can become visible before `deadline`.
-					local nextVisible: number? = nil
-					for _, entry in qself.data do
-						if entry.expiry > before and entry.visible > before and entry.visible < entry.expiry then
-							if nextVisible == nil or entry.visible < nextVisible then nextVisible = entry.visible end
+					local nextVis: number? = nil
+					for _, e in self.data do
+						if
+							e.expiry > before
+							and e.visible > before
+							and e.visible < e.expiry
+							and (nextVis == nil or e.visible < nextVis)
+						then
+							nextVis = e.visible
 						end
 					end
-					if nextVisible ~= nil and nextVisible <= deadline then
-						service:step(nextVisible - before)
+					if nextVis ~= nil and nextVis <= deadline then
+						svc:step(nextVis - before)
 					else
-						if waitTimeout ~= nil and waitTimeout > 0 then service:step(deadline - before) end
+						if waitTimeout ~= nil and waitTimeout > 0 then svc:step(deadline - before) end
 						break
 					end
 				end
-				available = collect()
-				if service.now <= before then break end
+				avail = collect()
+				if svc.now <= before then break end
 			end
-			if short(available) then
-				service:touch("ReadAsync", true)
+			if short(avail) then
+				svc:touch("ReadAsync", true)
 				return {}, nil
 			end
 		end
-
 		local values, entries = {}, {}
-		storage.sequence += 1
-		local id = `receipt:{storage.sequence}`
-		for i = 1, math.min(count, #available) do
-			local entry = available[i]
-			entry.visible = service.now + invisibility
-			entry.receipt = id
-			table.insert(entries, entry)
-			table.insert(values, copy(entry.value))
+		st.sequence += 1
+		local id = `receipt:{st.sequence}`
+		for i = 1, math.min(count, #avail) do
+			local e = avail[i]
+			e.visible, e.receipt = svc.now + invis, id
+			table.insert(entries, e)
+			table.insert(values, copy(e.value))
 		end
-		qself.receipts[id] = { entries = entries, expires = service.now + invisibility }
-		service:touch("ReadAsync", true)
+		self.receipts[id] = { entries = entries, expires = svc.now + invis, zeroTtl = invis == 0 }
+		svc:touch("ReadAsync", true)
 		return values, id
 	end
-
-	function q.RemoveAsync(qself: any, id: string)
-		service:touch("RemoveAsync", false)
-		local receipt = qself.receipts[id]
-		if receipt and receipt.expires > service.now then
-			for _, entry in receipt.entries do
-				if entry.receipt == id then entry.expiry = service.now end
+	q.RemoveAsync = function(self: any, id: string)
+		svc:touch("RemoveAsync", false)
+		local r = self.receipts[id]
+		if r and (r.expires > svc.now or (r.zeroTtl and r.expires == svc.now)) then
+			for _, e in r.entries do
+				if e.receipt == id then e.expiry = svc.now end
 			end
 		end
-		qself.receipts[id] = nil
-		qself:prune()
-		service:touch("RemoveAsync", true)
+		self.receipts[id] = nil
+		self:prune()
+		svc:touch("RemoveAsync", true)
 	end
-
-	function q.GetSizeAsync(qself: any, excludeInvisible: boolean?): number
-		service:touch("GetSizeAsync", false)
-		qself:prune()
-		local count = 0
-		for _, entry in qself.data do
-			if entry.expiry > service.now and (not excludeInvisible or entry.visible <= service.now) then
-				count += 1
+	q.GetSizeAsync = function(self: any, exclInvis: boolean?): number
+		svc:touch("GetSizeAsync", false)
+		self:prune()
+		local n = 0
+		for _, e in self.data do
+			if e.expiry > svc.now and (not exclInvis or e.visible <= svc.now) then
+				n += 1
 			end
 		end
-		service:touch("GetSizeAsync", true)
-		return count
+		svc:touch("GetSizeAsync", true)
+		return n
 	end
-
-	function q.evict(qself: any, index: number?): boolean
-		qself:prune()
-		if #qself.data == 0 then return false end
-		table.remove(qself.data, math.clamp(index or 1, 1, #qself.data))
+	q.evict = function(self: any, idx: number?): boolean
+		self:prune()
+		if #self.data == 0 then return false end
+		table.remove(self.data, math.clamp(idx or 1, 1, #self.data))
 		return true
 	end
-
 	return q
 end
 
---- Creates a headless `MemoryStoreService` double.
-function MemoryStore.new(clock: { now: number }?, options: { wait: ((seconds: number) -> ())? }?): any
-	local service: any = { calls = {}, maps = {}, queues = {}, failures = {}, conflict = nil }
-	local longPoll = if options ~= nil then options.wait else nil
-	local source: any = clock
-	if source == nil then
-		service.now = 0
-		source = service
+function MemoryStore.new(clock: { now: number }?, options: { wait: ((number) -> ())? }?): any
+	local s: any = { calls = {}, maps = {}, queues = {}, failures = {}, conflict = nil }
+	local longPoll, src: any = if options ~= nil then options.wait else nil, clock
+	if src == nil then
+		s.now, src = 0, s
 	else
-		setmetatable(service :: any, {
-			__index = function(_self: any, key: any): any return if key == "now" then source.now else nil end,
-		})
+		setmetatable(
+			s :: any,
+			{ __index = function(_: any, k: any): any return if k == "now" then src.now else nil end }
+		)
 	end
-
-	function service.step(_self: any, seconds: number)
-		source.now += seconds
+	s.step = function(_: any, sec: number)
+		src.now += sec
 	end
-
-	function service.stored(self: any): { values: number, bytes: number }
+	s.fail = function(self: any, method: string, msg: string?, after: boolean?)
+		table.insert(self.failures, { method = method, message = msg, after = after == true })
+	end
+	s.touch = function(self: any, method: string, after: boolean)
+		if not after then self.calls[method] = (self.calls[method] or 0) + 1 end
+		for i, f in self.failures do
+			if f.method == method and f.after == after then
+				table.remove(self.failures, i)
+				error(f.message or `MemoryStore double: injected failure in {method}`, 0)
+			end
+		end
+	end
+	s.GetHashMap = function(self: any, name: string): any return createMap(self, name, false) end
+	s.GetSortedMap = function(self: any, name: string): any return createMap(self, name, true) end
+	s.GetQueue = function(self: any, name: string, invis: number?): any return createQueue(self, name, invis, longPoll) end
+	s.stored = function(self: any): { values: number, bytes: number }
 		local values, bytes = 0, 0
-		local function count(value: any)
+		local function add(v: any)
 			values += 1
-			bytes += if type(value) == "buffer" then buffer.len(value) elseif type(value) == "string" then #value else 0
+			bytes += if type(v) == "buffer" then buffer.len(v) elseif type(v) == "string" then #v else 0
 		end
 		for _, m in self.maps do
 			m:prune()
-			for _, entry in m.data do
-				count(entry.value)
+			for _, e in m.data do
+				add(e.value)
 			end
 		end
-		for _, storage in self.queues do
-			for _, entry in storage.data do
-				if entry.expiry > source.now then count(entry.value) end
+		for _, st in self.queues do
+			for _, e in st.data do
+				if e.expiry > src.now then add(e.value) end
 			end
 		end
 		return { values = values, bytes = bytes }
 	end
-
-	function service.fail(self: any, method: string, message: string?, after: boolean?)
-		table.insert(self.failures, { method = method, message = message, after = after == true })
-	end
-
-	function service.touch(self: any, method: string, after: boolean)
-		if not after then self.calls[method] = (self.calls[method] or 0) + 1 end
-		for index, fail in self.failures do
-			if fail.method == method and fail.after == after then
-				table.remove(self.failures, index)
-				error(fail.message or `MemoryStore double: injected failure in {method}`, 0)
-			end
-		end
-	end
-
-	function service.GetHashMap(self: any, name: string): any return createHashMap(self, name) end
-	function service.GetSortedMap(self: any, name: string): any return createSortedMap(self, name) end
-	function service.GetQueue(self: any, name: string, invisibilityTimeout: number?): any
-		return createQueue(self, name, invisibilityTimeout, longPoll)
-	end
-
-	function service.evict(self: any, name: string?, key: string?, pickFn: (({ any }) -> any)?): string?
+	s.evict = function(self: any, name: string?, key: string?, pickFn: (({ any }) -> any)?): string?
 		if name ~= nil then
 			local m = self.maps[`hash:{name}`] or self.maps[`sorted:{name}`] or self.maps[name]
 			if m ~= nil then
-				local victim = m:evict(key)
-				return if victim ~= nil then `{name}/{victim}` else nil
+				local v = m:evict(key)
+				return if v ~= nil then `{name}/{v}` else nil
 			end
 			local q = self.queues[name]
 			if q ~= nil then
@@ -605,65 +439,43 @@ function MemoryStore.new(clock: { now: number }?, options: { wait: ((seconds: nu
 			end
 			return nil
 		end
-		local candidates: { any } = {}
-		local mapNames: { string } = {}
-		for identity in self.maps do
-			table.insert(mapNames, identity)
-		end
-		table.sort(mapNames)
-		for _, identity in mapNames do
-			local m = self.maps[identity]
+		local cands: { any } = {}
+		for _, id in sortedKeys(self.maps) do
+			local m = self.maps[id]
 			m:prune()
-			if key ~= nil then
-				if m.data[key] ~= nil then
-					table.insert(candidates, { kind = "map", identity = identity, map = m, key = key })
-				end
-			else
-				local keys: { string } = {}
-				for k in m.data do
-					table.insert(keys, k)
-				end
-				table.sort(keys)
-				for _, k in keys do
-					table.insert(candidates, { kind = "map", identity = identity, map = m, key = k })
-				end
+			local ks: { string } = if key ~= nil
+				then (if m.data[key] ~= nil then { key } else {})
+				else sortedKeys(m.data)
+			for _, k in ks do
+				table.insert(cands, { kind = "map", identity = id, map = m, key = k })
 			end
 		end
 		if key == nil then
-			local queueNames: { string } = {}
-			for qname in self.queues do
-				table.insert(queueNames, qname)
-			end
-			table.sort(queueNames)
-			for _, qname in queueNames do
-				local storage = self.queues[qname]
-				pruneQueue(storage, self.now)
-				if #storage.data > 0 then
-					table.insert(candidates, { kind = "queue", name = qname, storage = storage })
-				end
+			for _, qn in sortedKeys(self.queues) do
+				local st = self.queues[qn]
+				pruneQueue(st, self.now)
+				if #st.data > 0 then table.insert(cands, { kind = "queue", name = qn, storage = st }) end
 			end
 		end
-		if #candidates == 0 then return nil end
-		local chosen = if pickFn ~= nil then pickFn(candidates) else candidates[1]
-		if chosen.kind == "map" then
-			chosen.map.data[chosen.key] = nil
-			return `{chosen.identity}/{chosen.key}`
+		if #cands == 0 then return nil end
+		local ch = if pickFn ~= nil then pickFn(cands) else cands[1]
+		if ch.kind == "map" then
+			ch.map.data[ch.key] = nil
+			return `{ch.identity}/{ch.key}`
 		end
-		table.remove(chosen.storage.data, 1)
-		return `queue:{chosen.name}`
+		table.remove(ch.storage.data, 1)
+		return `queue:{ch.name}`
 	end
-
-	function service.flush(self: any)
+	s.flush = function(self: any)
 		for _, m in self.maps do
 			table.clear(m.data)
 		end
-		for _, storage in self.queues do
-			table.clear(storage.data)
-			table.clear(storage.receipts)
+		for _, st in self.queues do
+			table.clear(st.data)
+			table.clear(st.receipts)
 		end
 	end
-
-	return service
+	return s
 end
 
 return table.freeze(MemoryStore)

@@ -1,6 +1,5 @@
 --!strict
--- Multi-peer VOPR cloud and remote fault fabric (`DataStoreService`, `MemoryStoreService`, `MessagingService`,
--- `HttpService`, `TeleportService`, `MarketplaceService`, `Players`, and real `RemoteEvent`/`RemoteFunction` routing).
+-- Multi-peer VOPR cloud and remote fault fabric (DataStore, MemoryStore, Messaging, Http, Teleport, Marketplace, Remotes).
 
 local DataStore = require("../engine/datastore")
 local Datatypes = require("../engine/datatypes")
@@ -12,54 +11,62 @@ local serialize = require("../engine/serialize")
 local util = require("../core/util")
 
 local copy = DataStore.copy
-
 local Fabric = {}
+local HISTORY_DEPTH, UNRELIABLE_MAX_BYTES, RECEIPT_DEADLINE, CACHE_TTL = 4, 900, 30, 4
+local REPLICATED_ROOTS = { "ReplicatedStorage", "Workspace", "Players" }
 
-local HISTORY_DEPTH = 4
-local UNRELIABLE_MAX_BYTES = 900
-local RECEIPT_DEADLINE = 30
-
-type QueueWaiter = {
-	id: number,
-	active: boolean,
-	wake: () -> (),
+type QueueWaiter = { id: number, active: boolean, wake: () -> () }
+type PendingCaller = { id: number, active: boolean, thread: thread, abortIfDead: () -> () }
+type Subscription = { id: number, topic: string, server: any, callback: (any) -> (), disconnected: boolean }
+type FifoItem = {
+	fireAt: number,
+	pktId: number,
+	payload: { [number]: any, n: number },
+	deliver: ({ [number]: any, n: number }) -> (),
 }
+type FifoQueue = { lastAt: number, items: { FifoItem } }
 
-type PendingCaller = {
-	id: number,
-	active: boolean,
-	thread: thread,
-	clearPacket: (() -> ())?,
-	abortIfDead: (() -> ())?,
-}
-
-type Subscription = {
-	id: number,
-	topic: string,
-	server: any,
-	callback: (any) -> (),
-	disconnected: boolean,
-}
-
-local function checkAlive(server: any, op: string)
-	if not server.alive then error(`{op}: server '{server.name}' has stopped`, 0) end
+local function checkAlive(srv: any, op: string)
+	if not srv.alive then error(`{op}: server '{srv.name}' has stopped`, 0) end
+end
+local function fault(w: any, srv: any, svc: string, m: string, key: string, when: string)
+	local trig, msg = w:shouldFault(srv, svc, m, key, when)
+	if trig then error(msg or `{m}: connection lost (injected {when})`, 0) end
+end
+local function chanceFault(w: any, rate: number?, tag: string): boolean
+	return (rate or 0) > 0 and w.scheduler:chance(rate :: number, tag)
+end
+local function wakeCo(w: any, co: thread?, ...: any)
+	if co ~= nil and coroutine.status(co) == "suspended" then w.scheduler:resume(co, ...) end
+end
+local function removeItem(list: { any }, target: any)
+	local idx = table.find(list, target)
+	if idx ~= nil then table.remove(list, idx) end
+end
+local function unpackV(p: { [number]: any, n: number }): ...any return table.unpack(p, 1, p.n) end
+local function setSvc(srv: any, name: string, svc: any)
+	srv[name], srv.host[name] = svc, svc
 end
 
-local function fault(w: any, server: any, service: string, method: string, key: string, when: string)
-	local triggered, msg = w:shouldFault(server, service, method, key, when)
-	if triggered then error(msg or `{method}: connection lost (injected {when})`, 0) end
+local function findClient(srv: any, target: any, reqConn: boolean?): any?
+	if target == nil then return nil end
+	local uid = if type(target) == "table" then target.UserId else nil
+	for _, cli in srv.clients do
+		if
+			(not reqConn or (cli.connected and cli.server == srv))
+			and (cli == target or cli.player == target or cli.userId == target or (uid ~= nil and cli.userId == uid))
+		then
+			return cli
+		end
+	end
+	return nil
 end
 
-local function packValues(...: any): { [number]: any, n: number } return table.pack(...) end
-
-local function unpackValues(packed: { [number]: any, n: number }): ...any return table.unpack(packed, 1, packed.n) end
-
-local function makeWorldSignal(w: any, owner: any?, syncFire: boolean?, onError: ((err: any) -> ())?): any
+function Fabric.makeSignal(w: any, owner: any?, syncFire: boolean?, onErr: ((any) -> ())?, spawnEach: boolean?): any
 	local s = w.scheduler
-	local behavior: Signal.SignalBehavior = if syncFire then "Immediate" else (w.signalBehavior or "Deferred")
 	return Signal.new({
-		signalBehavior = behavior,
-		onError = onError,
+		signalBehavior = if syncFire then "Immediate" else (w.signalBehavior or "Deferred"),
+		onError = onErr,
 		shouldPark = function(): boolean return s ~= nil and (s:running() or coroutine.running() == s.testThread) end,
 		park = function(onPark: (co: thread) -> ()): ...any
 			if s:running() then onPark(coroutine.running()) end
@@ -71,7 +78,9 @@ local function makeWorldSignal(w: any, owner: any?, syncFire: boolean?, onError:
 		dispatch = if not syncFire
 				and s ~= nil
 				and owner ~= nil
-			then function(fn: (...any) -> (), ...: any) s:defer(owner, fn, ...) end
+			then (if spawnEach
+				then function(fn: (...any) -> (), ...: any) s:spawn(owner, fn, ...) end
+				else function(fn: (...any) -> (), ...: any) s:defer(owner, fn, ...) end)
 			else nil,
 		resume = if s ~= nil
 			then function(wt: thread, ...: any)
@@ -82,221 +91,205 @@ local function makeWorldSignal(w: any, owner: any?, syncFire: boolean?, onError:
 	})
 end
 
--- Runs `fn(localAck)` on `server` with latency, `before`/`after`/`late` fault injection, and crash cancellation.
 local function serverCall(
 	w: any,
-	server: any,
-	service: string,
-	method: string,
-	mutates: boolean,
-	fn: (localAck: boolean) -> ...any,
-	onAfterFault: (() -> ())?
+	srv: any,
+	svc: string,
+	m: string,
+	mut: boolean,
+	fn: (boolean) -> ...any,
+	onAfter: (() -> ())?
 ): ...any
-	checkAlive(server, method)
-	local key = `{service}.{method}`
-	local delay = w:latency(service)
-	local late = mutates and (w:shouldFault(server, service, method, key, "late")) or false
-	local lateMsg = if late then `{method}: request timed out (simulated late write)` else nil
-
-	if not mutates then
-		if delay > 0 then
-			w:sleep(delay)
-			checkAlive(server, method)
-		end
-		fault(w, server, service, method, key, "before")
-		local results = packValues(fn(true))
-		local okAfter, afterErr = pcall(fault :: (...any) -> ...any, w, server, service, method, key, "after")
-		if not okAfter then
-			if onAfterFault ~= nil then onAfterFault() end
-			error(afterErr, 0)
-		end
-		return unpackValues(results)
+	checkAlive(srv, m)
+	local key = `{svc}.{m}`
+	local gate = if w.gates ~= nil then w.gates[key] else nil
+	if gate ~= nil then
+		gate:enter()
+		checkAlive(srv, m)
 	end
-
-	-- Register mutating call in `server.inflight` (monotonic array + lookup) so crash/shutdown deadline can detach it.
-	local caller = coroutine.running()
-	local settled = false
-	local results: { [number]: any, n: number }? = nil
-	local runErr: any = nil
-
-	local entry: any = nil
-	local function removeInflight()
+	local delay = w:latency(svc)
+	local late = mut and (w:shouldFault(srv, svc, m, key, "late")) or false
+	local settled, entry: any = false, nil
+	local function doneInflight()
+		settled = true
 		if entry == nil or not entry.active then return end
 		entry.active = false
 		w.pendingCloud = math.max(0, (w.pendingCloud or 0) - 1)
-		local list = server.inflightList
-		for i = #list, 1, -1 do
-			if list[i] == entry then
-				table.remove(list, i)
-				break
+		removeItem(srv.inflightList, entry)
+	end
+	if mut then
+		local caller = coroutine.running()
+		entry = {
+			id = srv._nextInflightId,
+			active = true,
+			mutates = true,
+			service = svc,
+			method = m,
+			remainingDelay = math.max(0.05, delay),
+			run = function(ack: boolean) return fn(ack) end,
+			onCancel = function()
+				if not settled then
+					settled = true
+					wakeCo(w, caller, false, `{m}: server '{srv.name}' stopped during request`)
+				end
+			end,
+		}
+		srv._nextInflightId, w.pendingCloud = srv._nextInflightId + 1, (w.pendingCloud or 0) + 1
+		table.insert(srv.inflightList, entry)
+		if delay > 0 then
+			local timer = w.scheduler:after(delay, nil, function()
+				if not settled then wakeCo(w, caller, true) end
+			end)
+			local ok, stopErr = coroutine.yield()
+			w.scheduler:cancel(timer)
+			if not ok then
+				doneInflight()
+				error(stopErr, 0)
 			end
 		end
+	elseif delay > 0 then
+		w:sleep(delay)
 	end
-
-	entry = {
-		id = server._nextInflightId,
-		active = true,
-		mutates = true,
-		service = service,
-		method = method,
-		remainingDelay = math.max(0.05, delay),
-		run = function(localAck: boolean) return fn(localAck) end,
-		onCancel = function()
-			if not settled and caller ~= nil and coroutine.status(caller) == "suspended" then
-				settled = true
-				w.scheduler:resume(caller, false, `{method}: server '{server.name}' stopped during request`)
-			end
-		end,
-	}
-	server._nextInflightId += 1
-	w.pendingCloud = (w.pendingCloud or 0) + 1
-	table.insert(server.inflightList, entry)
-
-	if delay > 0 then
-		local timer = w.scheduler:after(delay, nil, function()
-			if not settled and caller ~= nil and coroutine.status(caller) == "suspended" then
-				w.scheduler:resume(caller, true)
-			end
-		end)
-		local ok, stopErr = coroutine.yield()
-		w.scheduler:cancel(timer)
-		if not ok then
-			removeInflight()
-			error(stopErr, 0)
-		end
+	if not srv.alive then
+		doneInflight()
+		error(`{m}: server '{srv.name}' has stopped`, 0)
 	end
-
-	if not server.alive then
-		removeInflight()
-		error(`{method}: server '{server.name}' has stopped`, 0)
+	local okB, errB = pcall(fault :: (...any) -> ...any, w, srv, svc, m, key, "before")
+	if not okB then
+		doneInflight()
+		error(errB, 0)
 	end
-
-	local okBefore, beforeErr = pcall(fault :: (...any) -> ...any, w, server, service, method, key, "before")
-	if not okBefore then
-		settled = true
-		removeInflight()
-		error(beforeErr, 0)
-	end
-
 	if late then
-		settled = true
-		removeInflight()
-		local lateDelay = math.max(0.05, if delay > 0 then delay * 2 else 0.25)
-		w:detach(lateDelay, function() pcall(fn, false) end)
-		error(lateMsg or `{method}: request timed out (simulated late write)`, 0)
+		doneInflight()
+		w:detach(math.max(0.05, if delay > 0 then delay * 2 else 0.25), function() pcall(fn, false) end)
+		error(`{m}: request timed out (simulated late write)`, 0)
 	end
-
-	settled = true
-	removeInflight()
-	local okRun, packedOrErr = pcall(function() return packValues(fn(true)) end)
-	if not okRun then
-		runErr = packedOrErr
-		error(runErr, 0)
+	doneInflight()
+	local okRun, res = pcall(function() return table.pack(fn(true)) end)
+	if not okRun then error(res, 0) end
+	local okA, errA = pcall(fault :: (...any) -> ...any, w, srv, svc, m, key, "after")
+	if not okA then
+		if onAfter ~= nil then onAfter() end
+		error(errA, 0)
 	end
-	results = packedOrErr
-
-	-- `after` fault: backing mutation already committed, but caller loses ACK (and local cache is invalidated).
-	local okAfter, afterErr = pcall(fault :: (...any) -> ...any, w, server, service, method, key, "after")
-	if not okAfter then
-		if onAfterFault ~= nil then onAfterFault() end
-		error(afterErr, 0)
-	end
-
-	return unpackValues(results :: { [number]: any, n: number })
+	return unpackV(res)
 end
 
--- Backing cloud stores -----------------------------------------------------------------------------------------------
+local function fwd(w: any, srv: any, svc: string, raw: any, m: string, mut: boolean, pre: ((string) -> ())?)
+	return function(_s: any, ...: any): ...any
+		local args = table.pack(...)
+		return serverCall(w, srv, svc, m, mut, function()
+			if pre ~= nil then pre(m) end
+			return raw[m](raw, unpackV(args))
+		end)
+	end
+end
+
+local function wrapRetransform(w: any, tag: string, fn: (...any) -> ...any, two: boolean): (...any) -> ...any
+	local retry, ran = chanceFault(w, w.faults.retransform, tag), false
+	return function(a: any, b: any): ...any
+		if retry and not ran then
+			ran = true
+			if two then
+				fn(copy(a), copy(b))
+			else
+				fn(copy(a))
+			end
+		end
+		if two then return fn(copy(a), copy(b)) end
+		return fn(copy(a)), nil
+	end
+end
+
+-- Backing stores & HttpService ---------------------------------------------------------------------------------------
 
 function Fabric.newBacking(w: any): any
 	local backing: any = {
 		history = {},
 		queueWaiters = {} :: { [string]: { QueueWaiter } },
+		queueWakeTimers = {} :: { [string]: thread },
 		nextWaiterId = 1,
+		datastore = DataStore.new({ clock = function() return w:unix() end, budget = w.datastoreBudget }),
+		memorystore = MemoryStore.new(w.scheduler),
 	}
-
-	backing.datastore = DataStore.new({
-		clock = function() return w:unix() end,
-		budget = w.datastoreBudget,
-	})
-
-	backing.memorystore = MemoryStore.new(w.scheduler)
-
-	local bus = {
-		nextSubId = 1,
-		nextMsgId = 1,
-		subscriptions = {} :: { Subscription },
-		queue = {} :: { any },
-		deliver = function(_msg: any) end,
-		drain = function() end,
-	}
-
+	local bus: any = { nextSubId = 1, nextMsgId = 1, subscriptions = {} :: { Subscription }, queue = {} :: { any } }
 	function bus.deliver(msg: any)
 		if msg.delivered then return end
 		msg.delivered = true
-		for i = #bus.queue, 1, -1 do
-			if bus.queue[i] == msg then
-				table.remove(bus.queue, i)
-				break
-			end
-		end
-
-		local snapshot: { Subscription } = table.clone(bus.subscriptions)
-		for _, sub in snapshot do
-			if not sub.disconnected and sub.server.alive and sub.topic == msg.topic then
-				if not w:isPartitioned(msg.origin, sub.server) then
-					local payload = { Data = copy(msg.data), Sent = msg.sent }
-					sub.server:spawn(function()
-						if not sub.disconnected and sub.server.alive then sub.callback(payload) end
-					end)
-				end
+		removeItem(bus.queue, msg)
+		for _, sub in table.clone(bus.subscriptions) :: { any } do
+			if
+				not sub.disconnected
+				and sub.server.alive
+				and sub.topic == msg.topic
+				and not w:isPartitioned(msg.origin, sub.server)
+			then
+				local payload = { Data = copy(msg.data), Sent = msg.sent }
+				sub.server:spawn(function()
+					if not sub.disconnected and sub.server.alive then sub.callback(payload) end
+				end)
 			end
 		end
 	end
-
 	function bus.drain()
 		while #bus.queue > 0 do
-			local nextMsg = table.remove(bus.queue, 1)
-			if nextMsg ~= nil then bus.deliver(nextMsg) end
+			local m = table.remove(bus.queue, 1)
+			if m ~= nil then bus.deliver(m) end
 		end
 	end
-
 	backing.messaging = bus
-
-	function backing.notifyQueue(queueName: string)
-		local waiters: { QueueWaiter }? = backing.queueWaiters[queueName]
-		if waiters == nil or #waiters == 0 then return end
-		local snapshot: { QueueWaiter } = table.clone(waiters)
-		for _, waiter in snapshot do
-			if waiter.active then waiter.wake() end
+	function backing.notifyQueue(qName: string)
+		local waiters: { QueueWaiter }? = backing.queueWaiters[qName]
+		if waiters ~= nil then
+			for _, wt in table.clone(waiters) do
+				if wt.active then wt.wake() end
+			end
 		end
 	end
-
 	return backing
 end
 
--- HttpService --------------------------------------------------------------------------------------------------------
-
-local function urlEncode(str: string): string
-	return (string.gsub(str, "([^%w%-_%.~])", function(ch: string) return string.format("%%%02X", string.byte(ch)) end))
+local function attachHttpHelpers(t: any)
+	local function req(self: any, name: string, opts: any): string
+		local r = self:RequestAsync(opts)
+		if not r.Success then error(`HttpService:{name} failed ({r.StatusCode} {r.StatusMessage})`, 0) end
+		return r.Body
+	end
+	t.GetAsync = function(self: any, url: string, _nc: boolean?, h: any?)
+		return req(self, "GetAsync", { Url = url, Method = "GET", Headers = h })
+	end
+	t.PostAsync = function(self: any, url: string, data: string, _ct: any?, _cp: boolean?, h: any?)
+		return req(self, "PostAsync", { Url = url, Method = "POST", Body = data, Headers = h })
+	end
 end
 
 function Fabric.newHttpService(w: any): any
-	local seq = 0
-	local handlers: { { match: any, fn: (any) -> any } } = {}
-	local requests: { any } = {}
-
+	local seq, handlers, requests = 0, {} :: { { match: any, fn: (any) -> any } }, {} :: { any }
 	local http: any = {
 		HttpEnabled = true,
 		_requests = requests,
+		JSONEncode = function(_s: any, v: any) return format.json(v) end,
+		JSONDecode = function(_s: any, t: string) return format.jsonDecode(t) end,
+		UrlEncode = function(_s: any, s: string)
+			return (
+				string.gsub(
+					tostring(s),
+					"([^%w%-_%.~])",
+					function(ch: string) return string.format("%%%02X", string.byte(ch)) end
+				)
+			)
+		end,
+		mock = function(_s: any, matcher: any, fn: (any) -> any) table.insert(handlers, { match = matcher, fn = fn }) end,
+		RequestAsync = function(self: any, opts: any) return self:dispatch(opts) end,
 	}
-
-	function http.GenerateGUID(_self: any, wrapInCurlyBraces: boolean?): string
+	function http.GenerateGUID(_s: any, wrap: boolean?): string
 		seq += 1
-		local a = w.rng:int(0, 0xFFFFFFFF)
-		local b = w.rng:int(0, 0xFFFFFFFF)
-		local c = bit32.bor(bit32.band(w.rng:int(0, 0xFFFFFFFF), 0x0FFF), 0x4000)
-		local d = bit32.bor(bit32.band(w.rng:int(0, 0xFFFFFFFF), 0x3FFF), 0x8000)
-		local guid = string.format(
+		local r = w.rng
+		local a, b = r:int(0, 0xFFFFFFFF), r:int(0, 0xFFFFFFFF)
+		local c, d =
+			bit32.bor(bit32.band(r:int(0, 0xFFFFFFFF), 0x0FFF), 0x4000),
+			bit32.bor(bit32.band(r:int(0, 0xFFFFFFFF), 0x3FFF), 0x8000)
+		local g = string.format(
 			"%08x-%04x-%04x-%04x-%08x%04x",
 			a,
 			bit32.rshift(b, 16),
@@ -305,38 +298,27 @@ function Fabric.newHttpService(w: any): any
 			bit32.band(b, 0xFFFF),
 			seq % 0x10000
 		)
-		return if wrapInCurlyBraces == false then guid else `\{{guid}\}`
+		return if wrap == false then g else `\{{g}\}`
 	end
-
-	function http.JSONEncode(_self: any, value: any): string return format.json(value) end
-
-	function http.JSONDecode(_self: any, text: string): any return format.jsonDecode(text) end
-
-	function http.UrlEncode(_self: any, input: string): string return urlEncode(tostring(input)) end
-
-	function http.mock(_self: any, matcher: any, responder: (any) -> any)
-		table.insert(handlers, { match = matcher, fn = responder })
-	end
-
-	function http.dispatch(_self: any, req: any): any
+	function http.dispatch(_s: any, req: any): any
 		table.insert(requests, util.copy(req))
 		local url = tostring(req.Url or "")
 		for i = #handlers, 1, -1 do
 			local h = handlers[i]
-			local matched = if type(h.match) == "string"
+			local ok = if type(h.match) == "string"
 				then string.find(url, h.match, 1, true) ~= nil
 				elseif type(h.match) == "function" then (h.match :: (any) -> boolean)(req)
 				else true
-			if matched then
+			if ok then
 				local resp = h.fn(util.copy(req))
 				if type(resp) == "string" then
 					return { Success = true, StatusCode = 200, StatusMessage = "OK", Headers = {}, Body = resp }
 				end
-				local status = resp.StatusCode or 200
+				local st = resp.StatusCode or 200
 				return {
-					Success = if resp.Success ~= nil then resp.Success else (status >= 200 and status < 300),
-					StatusCode = status,
-					StatusMessage = resp.StatusMessage or (if status == 200 then "OK" else "Error"),
+					Success = if resp.Success ~= nil then resp.Success else (st >= 200 and st < 300),
+					StatusCode = st,
+					StatusMessage = resp.StatusMessage or (if st == 200 then "OK" else "Error"),
 					Headers = util.copy(resp.Headers or {}),
 					Body = tostring(resp.Body or ""),
 				}
@@ -344,1626 +326,984 @@ function Fabric.newHttpService(w: any): any
 		end
 		return { Success = false, StatusCode = 404, StatusMessage = "Not Found", Headers = {}, Body = "" }
 	end
-
-	function http.RequestAsync(self: any, options: any): any return self:dispatch(options) end
-
-	function http.GetAsync(self: any, url: string, _nocache: boolean?, headers: any?): string
-		local res = self:RequestAsync({ Url = url, Method = "GET", Headers = headers })
-		if not res.Success then error(`HttpService:GetAsync failed ({res.StatusCode} {res.StatusMessage})`, 0) end
-		return res.Body
-	end
-
-	function http.PostAsync(
-		self: any,
-		url: string,
-		data: string,
-		_contentType: any?,
-		_compress: boolean?,
-		headers: any?
-	): string
-		local res = self:RequestAsync({ Url = url, Method = "POST", Body = data, Headers = headers })
-		if not res.Success then error(`HttpService:PostAsync failed ({res.StatusCode} {res.StatusMessage})`, 0) end
-		return res.Body
-	end
-
+	attachHttpHelpers(http)
 	return http
 end
 
-function Fabric.attachHttp(w: any, server: any)
+function Fabric.attachHttp(w: any, srv: any)
 	local shared = w.http
-	local svc: any = setmetatable({}, { __index = shared })
-
-	function svc.RequestAsync(_self: any, options: any): any
-		return serverCall(
-			w,
-			server,
-			"HttpService",
-			"RequestAsync",
-			true,
-			function(_localAck: boolean) return shared:dispatch(options) end
-		)
-	end
-
-	function svc.GetAsync(self: any, url: string, _nocache: boolean?, headers: any?): string
-		local res = self:RequestAsync({ Url = url, Method = "GET", Headers = headers })
-		if not res.Success then error(`HttpService:GetAsync failed ({res.StatusCode} {res.StatusMessage})`, 0) end
-		return res.Body
-	end
-
-	function svc.PostAsync(self: any, url: string, data: string, _ct: any?, _comp: boolean?, headers: any?): string
-		local res = self:RequestAsync({ Url = url, Method = "POST", Body = data, Headers = headers })
-		if not res.Success then error(`HttpService:PostAsync failed ({res.StatusCode} {res.StatusMessage})`, 0) end
-		return res.Body
-	end
-
-	server.HttpService = svc
-	server.host.HttpService = svc
+	local svc: any = setmetatable({
+		RequestAsync = function(_s: any, opts: any)
+			return serverCall(w, srv, "HttpService", "RequestAsync", true, function() return shared:dispatch(opts) end)
+		end,
+	}, { __index = shared })
+	attachHttpHelpers(svc)
+	setSvc(srv, "HttpService", svc)
 end
 
 -- DataStoreService ---------------------------------------------------------------------------------------------------
 
-local CACHE_TTL = 4
-
-local function wrapStore(w: any, server: any, raw: any, ordered: boolean, budget: any): any
-	local cache: { [string]: { value: any, info: any, expires: number } } = {}
-	local store: any = {}
-
-	local function chargeBudget(method: string)
-		local group = if ordered then DataStore.REQUEST_TYPES.ordered else DataStore.REQUEST_TYPES.standard
-		local reqTypes = group[method]
-		if reqTypes ~= nil then
-			local exhausted = budget:charge(reqTypes)
-			if exhausted ~= nil then error(`DataStore request was throttled ({exhausted} budget exhausted)`, 0) end
-			if (w.faults.budget or 0) > 0 and w.scheduler:chance(w.faults.budget, "DataStore.budget") then
-				error(`DataStore request was throttled (simulated budget fault on {method})`, 0)
-			end
+local function wrapStore(w: any, srv: any, raw: any, ordered: boolean, budget: any): any
+	local cache: { [string]: { value: any, info: any, expires: number } }, store: any = {}, {}
+	local function charge(m: string)
+		local rt = (if ordered then DataStore.REQUEST_TYPES.ordered else DataStore.REQUEST_TYPES.standard)[m]
+		if rt == nil then return end
+		local ex = budget:charge(rt)
+		if ex ~= nil then error(`DataStore request was throttled ({ex} budget exhausted)`, 0) end
+		if chanceFault(w, w.faults.budget, "DataStore.budget") then
+			error(`DataStore request was throttled (simulated budget fault on {m})`, 0)
 		end
 	end
-
-	function store.GetAsync(_self: any, key: string, options: any?): (any, any)
-		local useCache = true
-		if type(options) == "table" and options.UseCache == false then useCache = false end
-		return serverCall(w, server, "DataStore", "GetAsync", false, function(_localAck: boolean)
-			local now = server:now()
-			if useCache then
-				local hit = cache[key]
-				if hit ~= nil and hit.expires > now then return copy(hit.value), copy(hit.info) end
+	local function setC(key: string, val: any, info: any)
+		cache[key] = { value = copy(val), info = copy(info), expires = srv:now() + CACHE_TTL }
+	end
+	local function mut(key: string, m: string, fn: (boolean) -> ...any): ...any
+		return serverCall(w, srv, "DataStore", m, true, function(ack: boolean)
+			charge(m)
+			return fn(ack)
+		end, function() cache[key] = nil end)
+	end
+	function store.GetAsync(_s: any, key: string, opts: any?): (any, any)
+		local useC = type(opts) ~= "table" or opts.UseCache ~= false
+		return serverCall(w, srv, "DataStore", "GetAsync", false, function()
+			if useC and cache[key] ~= nil and cache[key].expires > srv:now() then
+				return copy(cache[key].value), copy(cache[key].info)
 			end
-			chargeBudget("GetAsync")
-			local val, info = raw:GetAsync(key, options)
-			if useCache then
-				cache[key] = { value = copy(val), info = copy(info), expires = server:now() + CACHE_TTL }
-			end
+			charge("GetAsync")
+			local val, info = raw:GetAsync(key, opts)
+			if useC then setC(key, val, info) end
 			return copy(val), copy(info)
 		end)
 	end
-
-	function store.SetAsync(_self: any, key: string, value: any, userIds: any?, options: any?): any
-		local snapVal = copy(value)
-		local snapUsers = copy(userIds)
-		return serverCall(w, server, "DataStore", "SetAsync", true, function(localAck: boolean)
-			chargeBudget("SetAsync")
-			local version = raw:SetAsync(key, snapVal, snapUsers, options)
-			-- Never populate the caller's 4s read cache on `late` or detached writes where the server got no ACK.
-			if localAck and server.alive then
+	function store.SetAsync(_s: any, key: string, val: any, uids: any?, opts: any?): any
+		local sv, su = copy(val), copy(uids)
+		return mut(key, "SetAsync", function(ack)
+			local ver = raw:SetAsync(key, sv, su, opts)
+			if ack and srv.alive then
 				local _, info = raw:GetAsync(key, { UseCache = false })
-				cache[key] = { value = copy(snapVal), info = copy(info), expires = server:now() + CACHE_TTL }
+				setC(key, sv, info)
 			end
-			return version
-		end, function() cache[key] = nil end)
+			return ver
+		end)
 	end
-
-	function store.IncrementAsync(_self: any, key: string, delta: number?, userIds: any?, options: any?): (any, any)
-		local snapUsers = copy(userIds)
-		return serverCall(w, server, "DataStore", "IncrementAsync", true, function(localAck: boolean)
-			chargeBudget("IncrementAsync")
-			local nextVal, info = raw:IncrementAsync(key, delta, snapUsers, options)
-			if localAck and server.alive then
-				cache[key] = { value = copy(nextVal), info = copy(info), expires = server:now() + CACHE_TTL }
-			end
-			return copy(nextVal), copy(info)
-		end, function() cache[key] = nil end)
+	function store.IncrementAsync(_s: any, key: string, delta: number?, uids: any?, opts: any?): (any, any)
+		local su = copy(uids)
+		return mut(key, "IncrementAsync", function(ack)
+			local nv, info = raw:IncrementAsync(key, delta, su, opts)
+			if ack and srv.alive then setC(key, nv, info) end
+			return copy(nv), copy(info)
+		end)
 	end
-
-	function store.RemoveAsync(_self: any, key: string): (any, any)
-		return serverCall(w, server, "DataStore", "RemoveAsync", true, function(localAck: boolean)
-			chargeBudget("RemoveAsync")
+	function store.RemoveAsync(_s: any, key: string): (any, any)
+		return mut(key, "RemoveAsync", function(ack)
 			local prev, info = raw:RemoveAsync(key)
-			if localAck and server.alive then
-				cache[key] = { value = nil, info = nil, expires = server:now() + CACHE_TTL }
-			end
+			if ack and srv.alive then setC(key, nil, nil) end
 			return copy(prev), copy(info)
-		end, function() cache[key] = nil end)
+		end)
 	end
-
-	function store.UpdateAsync(_self: any, key: string, transform: (any, any) -> (any, any?, any?)): (any, any)
-		checkAlive(server, "UpdateAsync")
-		return serverCall(w, server, "DataStore", "UpdateAsync", true, function(localAck: boolean)
-			chargeBudget("UpdateAsync")
-			local retransform = (w.faults.retransform or 0) > 0
-				and w.scheduler:chance(w.faults.retransform, "DataStore.retransform")
-			local ranOnce = false
-			local val, info = raw:UpdateAsync(key, function(current: any, keyInfo: any)
-				if retransform and not ranOnce then
-					ranOnce = true
-					transform(copy(current), copy(keyInfo))
-				end
-				return transform(copy(current), copy(keyInfo))
-			end)
-			if localAck and server.alive and info ~= nil then
-				cache[key] = { value = copy(val), info = copy(info), expires = server:now() + CACHE_TTL }
-			end
+	function store.UpdateAsync(_s: any, key: string, fn: (any, any) -> (any, any?, any?)): (any, any)
+		checkAlive(srv, "UpdateAsync")
+		return mut(key, "UpdateAsync", function(ack)
+			local val, info = raw:UpdateAsync(key, wrapRetransform(w, "DataStore.retransform", fn, true))
+			if ack and srv.alive and info ~= nil then setC(key, val, info) end
 			return copy(val), copy(info)
-		end, function() cache[key] = nil end)
+		end)
 	end
-
-	if ordered then
-		function store.GetSortedAsync(
-			_self: any,
-			ascending: boolean,
-			pageSize: number,
-			minValue: number?,
-			maxValue: number?
-		): any
-			return serverCall(w, server, "DataStore", "GetSortedAsync", false, function(_localAck: boolean)
-				chargeBudget("GetSortedAsync")
-				return raw:GetSortedAsync(ascending, pageSize, minValue, maxValue)
-			end)
-		end
-	else
-		function store.ListKeysAsync(
-			_self: any,
-			prefix: string?,
-			pageSize: number?,
-			cursor: string?,
-			excludeDeleted: boolean?
-		): any
-			return serverCall(w, server, "DataStore", "ListKeysAsync", false, function(_localAck: boolean)
-				chargeBudget("ListKeysAsync")
-				return raw:ListKeysAsync(prefix, pageSize, cursor, excludeDeleted)
-			end)
-		end
-		function store.ListVersionsAsync(
-			_self: any,
-			key: string,
-			sortDirection: any?,
-			minDate: number?,
-			maxDate: number?,
-			pageSize: number?
-		): any
-			return serverCall(w, server, "DataStore", "ListVersionsAsync", false, function(_localAck: boolean)
-				chargeBudget("ListVersionsAsync")
-				return raw:ListVersionsAsync(key, sortDirection, minDate, maxDate, pageSize)
-			end)
-		end
-		function store.GetVersionAsync(_self: any, key: string, version: string): (any, any)
-			return serverCall(w, server, "DataStore", "GetVersionAsync", false, function(_localAck: boolean)
-				chargeBudget("GetVersionAsync")
-				return raw:GetVersionAsync(key, version)
-			end)
-		end
-		function store.RemoveVersionAsync(_self: any, key: string, version: string)
-			serverCall(w, server, "DataStore", "RemoveVersionAsync", true, function(_localAck: boolean)
-				chargeBudget("RemoveVersionAsync")
-				raw:RemoveVersionAsync(key, version)
-			end)
-		end
+	local extra: { { any } } = if ordered
+		then { { "GetSortedAsync", false } }
+		else {
+			{ "ListKeysAsync", false },
+			{ "ListVersionsAsync", false },
+			{ "GetVersionAsync", false },
+			{ "RemoveVersionAsync", true },
+		}
+	for _, spec in extra do
+		store[spec[1]] = fwd(w, srv, "DataStore", raw, spec[1], spec[2], charge)
 	end
-
 	return store
 end
 
-function Fabric.attachDataStore(w: any, server: any)
-	local backing = w.backing.datastore
-	local stores: { [string]: any } = {}
-	local budget = DataStore.budget(function() return server:now() end, w.datastoreBudget)
-
-	local svc: any = { _budget = budget }
-
-	function svc.GetDataStore(_self: any, name: string, scope: string?, options: any?): any
-		local allScopes = type(options) == "table" and options.AllScopes == true
-		if allScopes then
-			if scope ~= nil and scope ~= "" then
+function Fabric.attachDataStore(w: any, srv: any)
+	local backing, stores = w.backing.datastore, {} :: { [string]: any }
+	local budget = DataStore.budget(function() return srv:now() end, w.datastoreBudget)
+	local function getStore(id: string, rawFn: () -> any, ord: boolean): any
+		stores[id] = stores[id] or wrapStore(w, srv, rawFn(), ord, budget)
+		return stores[id]
+	end
+	setSvc(srv, "DataStoreService", {
+		_budget = budget,
+		GetGlobalDataStore = function(self: any) return self:GetDataStore("_global", "global") end,
+		GetRequestBudgetForRequestType = function(_s: any, rt: any) return budget:remaining(rt) or DataStore.UNMODELLED end,
+		ListDataStoresAsync = fwd(w, srv, "DataStore", backing, "ListDataStoresAsync", false),
+		GetDataStore = function(_s: any, name: string, scope: string?, opts: any?): any
+			local allS = type(opts) == "table" and opts.AllScopes == true
+			if allS and scope ~= nil and scope ~= "" then
 				error("GetDataStore: scope must be empty when AllScopes is true", 0)
 			end
-			local id = `all:{name}`
-			if stores[id] == nil then
-				stores[id] = wrapStore(w, server, backing:GetDataStore(name, scope, options), false, budget)
-			end
-			return stores[id]
-		end
-		local sc = scope or "global"
-		local id = `std:{name}:{sc}`
-		if stores[id] == nil then
-			stores[id] = wrapStore(w, server, backing:GetDataStore(name, sc, options), false, budget)
-		end
-		return stores[id]
-	end
-
-	function svc.GetGlobalDataStore(self: any): any return self:GetDataStore("_global", "global") end
-
-	function svc.GetOrderedDataStore(_self: any, name: string, scope: string?): any
-		local sc = scope or "global"
-		local id = `ord:{name}:{sc}`
-		if stores[id] == nil then
-			stores[id] = wrapStore(w, server, backing:GetOrderedDataStore(name, sc), true, budget)
-		end
-		return stores[id]
-	end
-
-	function svc.GetRequestBudgetForRequestType(_self: any, requestType: any): number
-		return budget:remaining(requestType) or DataStore.UNMODELLED
-	end
-
-	function svc.ListDataStoresAsync(_self: any, prefix: string?, pageSize: number?, cursor: string?): any
-		return serverCall(
-			w,
-			server,
-			"DataStore",
-			"ListDataStoresAsync",
-			false,
-			function(_localAck: boolean) return backing:ListDataStoresAsync(prefix, pageSize, cursor) end
-		)
-	end
-
-	server.DataStoreService = svc
-	server.host.DataStoreService = svc
+			local sc = if allS then scope else (scope or "global")
+			return getStore(
+				if allS then `all:{name}` else `std:{name}:{sc}`,
+				function() return backing:GetDataStore(name, sc, opts) end,
+				false
+			)
+		end,
+		GetOrderedDataStore = function(_s: any, name: string, scope: string?): any
+			local sc = scope or "global"
+			return getStore(`ord:{name}:{sc}`, function() return backing:GetOrderedDataStore(name, sc) end, true)
+		end,
+	})
 end
 
--- MemoryStoreService -------------------------------------------------------------------------------------------------
+-- MemoryStoreService & MessagingService ------------------------------------------------------------------------------
 
-local function cloneSnapshotEntries(entries: { any }): { any }
+local function cloneEntries(entries: { any }): { any }
 	local out = table.create(#entries)
 	for i, e in entries do
-		out[i] = { key = e.key, value = copy(e.value), sortKey = e.sortKey }
+		out[i] = { key = e.key, value = copy(e.value), sortKey = copy(e.sortKey) }
 	end
 	return out
 end
-
 local function pushRing(ring: { any }, item: any)
 	table.insert(ring, item)
 	while #ring > HISTORY_DEPTH do
 		table.remove(ring, 1)
 	end
 end
-
-function Fabric.attachMemoryStore(w: any, server: any)
-	local backing = w.backing
-	local rawSvc = backing.memorystore
-	local history = backing.history
-
-	local function recordMapHistory(mapId: string, rawMap: any, key: string, value: any, sortKey: any)
-		local bucket = history[mapId]
-		if bucket == nil then
-			bucket = { keys = {}, _all = {} }
-			history[mapId] = bucket
-		end
-		local keyRing = bucket.keys[key]
-		if keyRing == nil then
-			keyRing = {}
-			bucket.keys[key] = keyRing
-		end
-		pushRing(keyRing, { value = copy(value), sortKey = sortKey })
-		pushRing(bucket._all, cloneSnapshotEntries(rawMap:entries()))
-	end
-
-	local function wrapMap(mapId: string, rawMap: any, sorted: boolean): any
-		local map: any = {}
-
-		local function maybeEvict()
-			if (w.faults.evict or 0) > 0 and w.scheduler:chance(w.faults.evict, "MemoryStore.evict") then
-				rawMap:evict()
-			end
-		end
-
-		function map.GetAsync(_self: any, key: string): ...any
-			return serverCall(w, server, "MemoryStore", "GetAsync", false, function(_localAck: boolean)
-				maybeEvict()
-				local doStale = w:shouldFault(server, "MemoryStore", "GetAsync", "MemoryStore.GetAsync", "stale")
-				if doStale then
-					local bucket = history[mapId]
-					local ring = if bucket ~= nil then bucket.keys[key] else nil
-					if ring ~= nil and #ring > 1 then
-						local historical = table.move(ring, 1, #ring - 1, 1, table.create(#ring - 1))
-						local h = if w.mode == "random"
-							then w.scheduler:pick(historical, "MemoryStore.staleEntry")
-							else historical[#historical]
-						if sorted then return copy(h.value), copy(h.sortKey) end
-						return copy(h.value)
-					end
-				end
-				if sorted then
-					local val, sk = rawMap:GetAsync(key)
-					return copy(val), copy(sk)
-				end
-				local val = rawMap:GetAsync(key)
-				return copy(val)
-			end)
-		end
-
-		function map.SetAsync(_self: any, key: string, value: any, expiry: number, sortKey: any?): boolean
-			local snapVal = copy(value)
-			local snapSk = copy(sortKey)
-			return serverCall(w, server, "MemoryStore", "SetAsync", true, function(_localAck: boolean)
-				local ok = rawMap:SetAsync(key, snapVal, expiry, if sorted then snapSk else nil)
-				recordMapHistory(mapId, rawMap, key, snapVal, if sorted then snapSk else nil)
-				return ok
-			end)
-		end
-
-		function map.RemoveAsync(_self: any, key: string)
-			serverCall(w, server, "MemoryStore", "RemoveAsync", true, function(_localAck: boolean)
-				rawMap:RemoveAsync(key)
-				recordMapHistory(mapId, rawMap, key, nil, nil)
-			end)
-		end
-
-		function map.UpdateAsync(_self: any, key: string, transform: (any, any?) -> (any, any?), expiry: number): ...any
-			return serverCall(w, server, "MemoryStore", "UpdateAsync", true, function(_localAck: boolean)
-				local retransform = (w.faults.retransform or 0) > 0
-					and w.scheduler:chance(w.faults.retransform, "MemoryStore.retransform")
-				local ranOnce = false
-				local val, sk = rawMap:UpdateAsync(key, function(curVal: any, curSk: any)
-					if retransform and not ranOnce then
-						ranOnce = true
-						if sorted then
-							transform(copy(curVal), copy(curSk))
-						else
-							transform(copy(curVal))
-						end
-					end
-					if sorted then return transform(copy(curVal), copy(curSk)) end
-					local nextVal = transform(copy(curVal))
-					return nextVal, nil
-				end, expiry)
-				if val ~= nil then recordMapHistory(mapId, rawMap, key, val, sk) end
-				if sorted then return copy(val), copy(sk) end
-				return copy(val)
-			end)
-		end
-
-		function map.GetSizeAsync(_self: any): number
-			return serverCall(
-				w,
-				server,
-				"MemoryStore",
-				"GetSizeAsync",
-				false,
-				function(_localAck: boolean) return rawMap:GetSizeAsync() end
-			)
-		end
-
-		if sorted then
-			function map.GetRangeAsync(_self: any, direction: any, count: number, lower: any?, upper: any?): { any }
-				return serverCall(w, server, "MemoryStore", "GetRangeAsync", false, function(_localAck: boolean)
-					maybeEvict()
-					local doStale =
-						w:shouldFault(server, "MemoryStore", "GetRangeAsync", "MemoryStore.GetRangeAsync", "stale")
-					if doStale then
-						local bucket = history[mapId]
-						local allRing = if bucket ~= nil then bucket._all else nil
-						if allRing ~= nil and #allRing > 1 then
-							local historical = table.move(allRing, 1, #allRing - 1, 1, table.create(#allRing - 1))
-							local snap = if w.mode == "random"
-								then w.scheduler:pick(historical, "MemoryStore.staleRange")
-								else historical[#historical]
-							local desc = direction == "Descending"
-								or string.find(tostring(direction), "Descending", 1, true) ~= nil
-							local out = {}
-							for i = 1, #snap do
-								local entry = snap[if desc then #snap - i + 1 else i]
-								table.insert(out, {
-									key = entry.key,
-									value = copy(entry.value),
-									sortKey = copy(entry.sortKey),
-								})
-								if #out >= count then break end
-							end
-							return out
-						end
-					end
-					return cloneSnapshotEntries(rawMap:GetRangeAsync(direction, count, lower, upper))
-				end)
-			end
-		else
-			function map.ListItemsAsync(_self: any, count: number): any
-				return serverCall(
-					w,
-					server,
-					"MemoryStore",
-					"ListItemsAsync",
-					false,
-					function(_localAck: boolean) return rawMap:ListItemsAsync(count) end
-				)
-			end
-		end
-
-		return map
-	end
-
-	local function wrapQueue(queueName: string, invisibilityTimeout: number?): any
-		local invisibility = if invisibilityTimeout ~= nil then invisibilityTimeout else 30
-		local rawQueue = rawSvc:GetQueue(queueName, invisibility)
-		local q: any = {}
-
-		local function scheduleNextVisibilityWake()
-			local now = w:now()
-			local earliest: number? = nil
-			for _, entry in rawQueue.data do
-				if entry.expiry > now and entry.visible > now and entry.expiry > entry.visible then
-					if earliest == nil or entry.visible < earliest then earliest = entry.visible end
-				end
-			end
-			if earliest ~= nil then
-				w.scheduler:after(math.max(0, earliest - now), nil, function() backing.notifyQueue(queueName) end)
-			end
-		end
-
-		function q.AddAsync(_self: any, value: any, expiry: number, priority: number?)
-			local snapVal = copy(value)
-			serverCall(w, server, "MemoryStore", "AddAsync", true, function(_localAck: boolean)
-				rawQueue:AddAsync(snapVal, expiry, priority)
-				backing.notifyQueue(queueName)
-			end)
-		end
-
-		function q.RemoveAsync(_self: any, id: string)
-			serverCall(
-				w,
-				server,
-				"MemoryStore",
-				"RemoveAsync",
-				true,
-				function(_localAck: boolean) rawQueue:RemoveAsync(id) end
-			)
-		end
-
-		-- Event-driven long-polling `ReadAsync` (zero 60Hz spin) with mutating lease acquisition so `after`/`late`
-		-- faults leave items leased until `invisibilityTimeout` expires and redelivers them.
-		function q.ReadAsync(
-			_self: any,
-			count: number,
-			allOrNothing: boolean?,
-			waitTimeout: number?
-		): ({ any }, string?)
-			checkAlive(server, "ReadAsync")
-			local maxWait = if waitTimeout == nil or waitTimeout < 0 then 300 else waitTimeout
-			local deadline = w:now() + maxWait
-
-			while true do
-				checkAlive(server, "ReadAsync")
-				rawQueue:prune()
-				local visibleCount = 0
-				for _, entry in rawQueue.data do
-					if entry.expiry > w:now() and entry.visible <= w:now() then
-						visibleCount += 1
-					end
-				end
-				local ready = visibleCount > 0 and (not allOrNothing or visibleCount >= count)
-				if ready or w:now() >= deadline then
-					return serverCall(w, server, "MemoryStore", "ReadAsync", true, function(_localAck: boolean)
-						local items, receiptId = rawQueue:ReadAsync(count, allOrNothing == true, 0)
-						if receiptId ~= nil then scheduleNextVisibilityWake() end
-						return copy(items), receiptId
-					end)
-				end
-
-				-- Park until an item is added, an invisibility lease expires, the deadline elapses, or the server stops.
-				scheduleNextVisibilityWake()
-				local caller = coroutine.running()
-				local list = backing.queueWaiters[queueName]
-				if list == nil then
-					list = {}
-					backing.queueWaiters[queueName] = list
-				end
-				local waiter: QueueWaiter = {
-					id = backing.nextWaiterId,
-					active = true,
-					wake = function() end,
-				}
-				backing.nextWaiterId += 1
-
-				local timeoutTimer: thread? = nil
-				local function removeWaiter()
-					if not waiter.active then return end
-					waiter.active = false
-					if timeoutTimer ~= nil then w.scheduler:cancel(timeoutTimer) end
-					for i = #list, 1, -1 do
-						if list[i] == waiter then
-							table.remove(list, i)
-							break
-						end
-					end
-				end
-
-				waiter.wake = function()
-					if not waiter.active then return end
-					removeWaiter()
-					if caller ~= nil and coroutine.status(caller) == "suspended" then
-						w.scheduler:resume(caller, true)
-					end
-				end
-
-				local cancelEntry = {
-					id = server._nextInflightId,
-					active = true,
-					mutates = false,
-					onCancel = function()
-						if not waiter.active then return end
-						removeWaiter()
-						if caller ~= nil and coroutine.status(caller) == "suspended" then
-							w.scheduler:resume(caller, false, `ReadAsync: server '{server.name}' has stopped`)
-						end
-					end,
-				}
-				server._nextInflightId += 1
-				table.insert(server.inflightList, cancelEntry)
-
-				table.insert(list, waiter)
-				timeoutTimer = w.scheduler:after(math.max(0, deadline - w:now()), nil, function() waiter.wake() end)
-
-				local ok, err = coroutine.yield()
-				cancelEntry.active = false
-				for i = #server.inflightList, 1, -1 do
-					if server.inflightList[i] == cancelEntry then
-						table.remove(server.inflightList, i)
-						break
-					end
-				end
-				removeWaiter()
-				if not ok then error(err, 0) end
-			end
-		end
-
-		function q.GetSizeAsync(_self: any): number
-			return serverCall(w, server, "MemoryStore", "GetSizeAsync", false, function(_localAck: boolean)
-				rawQueue:prune()
-				return #rawQueue.data
-			end)
-		end
-
-		return q
-	end
-
-	local svc: any = {}
-
-	function svc.GetSortedMap(_self: any, name: string): any
-		return wrapMap(`sorted:{name}`, rawSvc:GetSortedMap(name), true)
-	end
-
-	function svc.GetHashMap(_self: any, name: string): any return wrapMap(`hash:{name}`, rawSvc:GetHashMap(name), false) end
-
-	function svc.GetQueue(_self: any, name: string, invisibilityTimeout: number?): any
-		return wrapQueue(name, invisibilityTimeout)
-	end
-
-	server.MemoryStoreService = svc
-	server.host.MemoryStoreService = svc
+local function pickStale(w: any, ring: { any }?, tag: string): any?
+	if ring == nil or #ring <= 1 then return nil end
+	local hist = table.move(ring, 1, #ring - 1, 1, table.create(#ring - 1))
+	return if w.mode == "random" then w.scheduler:pick(hist, tag) else hist[#hist]
 end
 
--- MessagingService ---------------------------------------------------------------------------------------------------
-
-function Fabric.attachMessaging(w: any, server: any)
-	local bus = w.backing.messaging
-	local svc: any = {}
-
-	function svc.SubscribeAsync(_self: any, topic: string, callback: (any) -> ()): any
-		return serverCall(w, server, "MessagingService", "SubscribeAsync", false, function(_localAck: boolean)
-			local sub: any = {
-				id = bus.nextSubId,
-				server = server,
-				topic = topic,
-				callback = callback,
-				disconnected = false,
-			}
-			bus.nextSubId += 1
-			table.insert(bus.subscriptions, sub)
-			return {
-				Connected = true,
-				Disconnect = function(conn: any)
-					conn.Connected = false
-					sub.disconnected = true
-				end,
-			}
+local function wrapMap(w: any, srv: any, history: any, mapId: string, rawMap: any, sorted: boolean): any
+	local function recHist(key: string, val: any, sk: any)
+		local b = history[mapId] or { keys = {}, _all = {} }
+		history[mapId] = b
+		b.keys[key] = b.keys[key] or {}
+		pushRing(b.keys[key], { value = copy(val), sortKey = sk })
+		pushRing(b._all, cloneEntries(rawMap:entries()))
+	end
+	local function maybeEvict()
+		if chanceFault(w, w.faults.evict, "MemoryStore.evict") then rawMap:evict() end
+	end
+	local map: any = { GetSizeAsync = fwd(w, srv, "MemoryStore", rawMap, "GetSizeAsync", false) }
+	function map.GetAsync(_s: any, key: string): ...any
+		return serverCall(w, srv, "MemoryStore", "GetAsync", false, function()
+			maybeEvict()
+			if w:shouldFault(srv, "MemoryStore", "GetAsync", "MemoryStore.GetAsync", "stale") then
+				local b = history[mapId]
+				local h = pickStale(w, if b then b.keys[key] else nil, "MemoryStore.staleEntry")
+				if h ~= nil then return copy(h.value), if sorted then copy(h.sortKey) else nil end
+			end
+			if sorted then
+				local val, sk = rawMap:GetAsync(key)
+				return copy(val), copy(sk)
+			end
+			return copy(rawMap:GetAsync(key))
 		end)
 	end
+	function map.SetAsync(_s: any, key: string, val: any, exp: number, sk: any?): boolean
+		local sv, ssk = copy(val), if sorted then copy(sk) else nil
+		return serverCall(w, srv, "MemoryStore", "SetAsync", true, function()
+			local ok = rawMap:SetAsync(key, sv, exp, ssk)
+			recHist(key, sv, ssk)
+			return ok
+		end)
+	end
+	function map.RemoveAsync(_s: any, key: string)
+		serverCall(w, srv, "MemoryStore", "RemoveAsync", true, function()
+			rawMap:RemoveAsync(key)
+			recHist(key, nil, nil)
+		end)
+	end
+	function map.UpdateAsync(_s: any, key: string, fn: (any, any?) -> (any, any?), exp: number): ...any
+		return serverCall(w, srv, "MemoryStore", "UpdateAsync", true, function()
+			local val, sk = rawMap:UpdateAsync(key, wrapRetransform(w, "MemoryStore.retransform", fn, sorted), exp)
+			if val ~= nil then recHist(key, val, sk) end
+			if sorted then return copy(val), copy(sk) end
+			return copy(val)
+		end)
+	end
+	if sorted then
+		function map.GetRangeAsync(_s: any, dir: any, count: number, lo: any?, hi: any?): { any }
+			return serverCall(w, srv, "MemoryStore", "GetRangeAsync", false, function()
+				maybeEvict()
+				if w:shouldFault(srv, "MemoryStore", "GetRangeAsync", "MemoryStore.GetRangeAsync", "stale") then
+					local b = history[mapId]
+					local snap = pickStale(w, if b then b._all else nil, "MemoryStore.staleRange")
+					if snap ~= nil then
+						local desc, out =
+							dir == "Descending" or string.find(tostring(dir), "Descending", 1, true) ~= nil, {}
+						for i = 1, math.min(#snap, count) do
+							local e = snap[if desc then #snap - i + 1 else i]
+							out[i] = { key = e.key, value = copy(e.value), sortKey = copy(e.sortKey) }
+						end
+						return out
+					end
+				end
+				return cloneEntries(rawMap:GetRangeAsync(dir, count, lo, hi))
+			end)
+		end
+	else
+		map.ListItemsAsync = fwd(w, srv, "MemoryStore", rawMap, "ListItemsAsync", false)
+	end
+	return map
+end
 
-	function svc.PublishAsync(_self: any, topic: string, message: any)
-		local snap = copy(message)
-		serverCall(w, server, "MessagingService", "PublishAsync", true, function(_localAck: boolean)
-			if (w.faults.drop or 0) > 0 and w.scheduler:chance(w.faults.drop, "MessagingService.drop") then
-				w:trace(`messagingDrop {topic} from {server.name}`)
-				return
+local function wrapQueue(w: any, srv: any, backing: any, qName: string, invTimeout: number?): any
+	local rawQ = backing.memorystore:GetQueue(qName, if invTimeout ~= nil then invTimeout else 30)
+	local function cancelWake()
+		local existing = backing.queueWakeTimers[qName]
+		if existing ~= nil then
+			backing.queueWakeTimers[qName] = nil
+			if existing ~= coroutine.running() then w.scheduler:cancel(existing) end
+		end
+	end
+	local function schedWake()
+		cancelWake()
+		local waiters: { QueueWaiter }? = backing.queueWaiters[qName]
+		if waiters == nil or #waiters == 0 then return end
+		local now, earliest = w:now(), nil :: number?
+		for _, e in rawQ.data do
+			if
+				e.expiry > now
+				and e.visible > now
+				and e.expiry > e.visible
+				and (earliest == nil or e.visible < earliest)
+			then
+				earliest = e.visible
 			end
-			local copies = if (w.faults.duplicate or 0) > 0
-					and w.scheduler:chance(w.faults.duplicate, "MessagingService.duplicate")
-				then 2
-				else 1
-			for copyIdx = 1, copies do
-				local msg = {
-					id = bus.nextMsgId,
-					topic = topic,
-					data = copy(snap),
-					sent = server:now(),
-					origin = server,
-					delivered = false,
+		end
+		if earliest ~= nil then
+			local handle: thread
+			handle = w.scheduler:after(math.max(0, earliest - now), nil, function()
+				if backing.queueWakeTimers[qName] == handle then backing.queueWakeTimers[qName] = nil end
+				backing.notifyQueue(qName)
+			end)
+			backing.queueWakeTimers[qName] = handle
+		end
+	end
+	return {
+		RemoveAsync = function(_s: any, id: string)
+			serverCall(w, srv, "MemoryStore", "RemoveAsync", true, function()
+				rawQ:RemoveAsync(id)
+				schedWake()
+			end)
+		end,
+		GetSizeAsync = function(): number
+			return serverCall(w, srv, "MemoryStore", "GetSizeAsync", false, function()
+				rawQ:prune()
+				return #rawQ.data
+			end)
+		end,
+		AddAsync = function(_s: any, val: any, exp: number, prio: number?)
+			local sv = copy(val)
+			serverCall(w, srv, "MemoryStore", "AddAsync", true, function()
+				rawQ:AddAsync(sv, exp, prio)
+				backing.notifyQueue(qName)
+			end)
+		end,
+		ReadAsync = function(_s: any, count: number, allOrNothing: boolean?, waitTimeout: number?): ({ any }, string?)
+			checkAlive(srv, "ReadAsync")
+			local deadline = w:now() + (if waitTimeout == nil or waitTimeout < 0 then 300 else waitTimeout)
+			while true do
+				checkAlive(srv, "ReadAsync")
+				rawQ:prune()
+				local now, vis = w:now(), 0
+				for _, e in rawQ.data do
+					if e.expiry > now and e.visible <= now then
+						vis += 1
+					end
+				end
+				if (vis > 0 and (not allOrNothing or vis >= count)) or now >= deadline then
+					return serverCall(w, srv, "MemoryStore", "ReadAsync", true, function()
+						local items, rId = rawQ:ReadAsync(count, allOrNothing == true, 0)
+						if rId ~= nil then schedWake() end
+						return copy(items), rId
+					end)
+				end
+				local caller, list = coroutine.running(), backing.queueWaiters[qName] or {}
+				backing.queueWaiters[qName] = list
+				local wt: QueueWaiter = { id = backing.nextWaiterId, active = true, wake = function() end }
+				backing.nextWaiterId += 1
+				local timer: thread? = nil
+				local function drop()
+					if not wt.active then return end
+					wt.active = false
+					if timer ~= nil then
+						local t = timer
+						timer = nil
+						if t ~= coroutine.running() then w.scheduler:cancel(t) end
+					end
+					removeItem(list, wt)
+					if #list == 0 then cancelWake() end
+				end
+				local function finish(ok: boolean, err: string?)
+					if wt.active then
+						drop()
+						wakeCo(w, caller, ok, err)
+					end
+				end
+				wt.wake = function() finish(true) end
+				local ce = {
+					id = srv._nextInflightId,
+					active = true,
+					mutates = false,
+					onCancel = function() finish(false, `ReadAsync: server '{srv.name}' has stopped`) end,
 				}
-				bus.nextMsgId += 1
-				table.insert(bus.queue, msg)
-				local transit = w:latency("delivery") + (copyIdx - 1) * 0.005
-				w.scheduler:after(math.max(0, transit), nil, function() bus.deliver(msg) end)
+				srv._nextInflightId += 1
+				table.insert(srv.inflightList, ce)
+				table.insert(list, wt)
+				schedWake()
+				timer = w.scheduler:after(math.max(0, deadline - w:now()), nil, wt.wake)
+				local ok, err = coroutine.yield()
+				ce.active = false
+				removeItem(srv.inflightList, ce)
+				drop()
+				if not ok then error(err, 0) end
 			end
-		end)
-	end
+		end,
+	}
+end
 
-	function svc._pump() bus.drain() end
+function Fabric.attachMemoryStore(w: any, srv: any)
+	local b = w.backing
+	setSvc(srv, "MemoryStoreService", {
+		GetSortedMap = function(_s: any, name: string)
+			return wrapMap(w, srv, b.history, `sorted:{name}`, b.memorystore:GetSortedMap(name), true)
+		end,
+		GetHashMap = function(_s: any, name: string)
+			return wrapMap(w, srv, b.history, `hash:{name}`, b.memorystore:GetHashMap(name), false)
+		end,
+		GetQueue = function(_s: any, name: string, inv: number?) return wrapQueue(w, srv, b, name, inv) end,
+	})
+end
 
-	server.MessagingService = svc
-	server.host.MessagingService = svc
+function Fabric.attachMessaging(w: any, srv: any)
+	local bus = w.backing.messaging
+	setSvc(srv, "MessagingService", {
+		_pump = function() bus.drain() end,
+		SubscribeAsync = function(_s: any, topic: string, cb: (any) -> ()): any
+			return serverCall(w, srv, "MessagingService", "SubscribeAsync", false, function()
+				local sub: Subscription =
+					{ id = bus.nextSubId, server = srv, topic = topic, callback = cb, disconnected = false }
+				bus.nextSubId += 1
+				table.insert(bus.subscriptions, sub)
+				return {
+					Connected = true,
+					Disconnect = function(c: any)
+						c.Connected, sub.disconnected = false, true
+					end,
+				}
+			end)
+		end,
+		PublishAsync = function(_s: any, topic: string, message: any)
+			local snap = copy(message)
+			serverCall(w, srv, "MessagingService", "PublishAsync", true, function()
+				if chanceFault(w, w.faults.drop, "MessagingService.drop") then
+					return w:trace(`messagingDrop {topic} from {srv.name}`)
+				end
+				local copies = if chanceFault(w, w.faults.duplicate, "MessagingService.duplicate") then 2 else 1
+				for idx = 1, copies do
+					local msg = {
+						id = bus.nextMsgId,
+						topic = topic,
+						data = copy(snap),
+						sent = srv:now(),
+						origin = srv,
+						delivered = false,
+					}
+					bus.nextMsgId += 1
+					table.insert(bus.queue, msg)
+					w.scheduler:after(
+						math.max(0, w:latency("delivery") + (idx - 1) * 0.005),
+						nil,
+						function() bus.deliver(msg) end
+					)
+				end
+			end)
+		end,
+	})
 end
 
 -- Cross-Peer Instance Translation & VOPR Remote Packet Pipeline ------------------------------------------------------
 
-local function translateClientToServer(client: any?, server: any): (any) -> any
-	return function(inst: any): any
-		local cliEnv: any = if client ~= nil then rawget(client, "_env") else nil
-		local srvEnv: any = rawget(server, "_env")
-		if cliEnv ~= nil and cliEnv._sourceOf ~= nil then
-			local src: any = cliEnv._sourceOf[inst]
-			if src ~= nil and not rawget(src, "_destroyed") then return src end
-			return nil
-		end
-		if cliEnv == nil and srvEnv == nil then return inst end
-		return nil
-	end
-end
-
-local function resolveReplicatedOnClient(srvInst: any, srvEnv: any, cliEnv: any): any
-	local existing = cliEnv._mirrorOf[srvInst]
-	if existing ~= nil and not rawget(existing, "_destroyed") then return existing end
-	-- Walk ancestor chain up to a replicated service (`ReplicatedStorage`, `Workspace`, `Players`) for lazy mirrors.
-	local chain: { any } = {}
-	local cur: any = srvInst
+local function replicatedChain(inst: any, srvEnv: any): (string?, { any }?)
+	if inst == nil or rawget(inst, "_destroyed") then return nil, nil end
+	local chain: { any }, cur: any = {}, inst
 	while cur ~= nil do
-		if cur == srvEnv.ReplicatedStorage then
-			local node: any = cliEnv.ReplicatedStorage
-			for i = #chain, 1, -1 do
-				node = node:FindFirstChild(chain[i].Name)
-				if node == nil then return nil end
-			end
-			return node
-		elseif cur == srvEnv.Workspace then
-			local node: any = cliEnv.Workspace
-			for i = #chain, 1, -1 do
-				node = node:FindFirstChild(chain[i].Name)
-				if node == nil then return nil end
-			end
-			return node
-		elseif cur == srvEnv.Players then
-			local node: any = cliEnv.Players
-			for i = #chain, 1, -1 do
-				node = node:FindFirstChild(chain[i].Name)
-				if node == nil then return nil end
-			end
-			return node
+		for _, rName in REPLICATED_ROOTS do
+			if cur == srvEnv[rName] then return rName, chain end
 		end
 		table.insert(chain, cur)
 		cur = rawget(cur, "_parent")
 	end
-	return nil
+	return nil, nil
 end
 
-local function translateServerToClient(server: any, client: any?): (any) -> any
-	return function(inst: any): any
-		local srvEnv: any = rawget(server, "_env")
-		local cliEnv: any = if client ~= nil then rawget(client, "_env") else nil
-		if srvEnv ~= nil and cliEnv ~= nil and cliEnv._mirrorOf ~= nil then
-			return resolveReplicatedOnClient(inst, srvEnv, cliEnv)
+local function makeInstanceMapper(srv: any, cli: any?, s2c: boolean): (any) -> any
+	local srvEnv: any, cliEnv: any = rawget(srv, "_env"), if cli ~= nil then rawget(cli, "_env") else nil
+	if not s2c then
+		return function(inst: any): any
+			if cliEnv ~= nil and cliEnv._sourceOf ~= nil then
+				local src: any = cliEnv._sourceOf[inst]
+				return if src ~= nil and (srvEnv == nil or (replicatedChain(src, srvEnv)) ~= nil) then src else nil
+			end
+			return if cliEnv == nil and srvEnv == nil then inst else nil
 		end
-		if srvEnv == nil and cliEnv == nil then return inst end
-		return nil
+	end
+	return function(inst: any): any
+		if srvEnv ~= nil and cliEnv ~= nil and cliEnv._mirrorOf ~= nil then
+			local rootName, chain = replicatedChain(inst, srvEnv)
+			if rootName == nil or chain == nil then return nil end
+			local existing = cliEnv._mirrorOf[inst]
+			if existing ~= nil and not rawget(existing, "_destroyed") then return existing end
+			local node: any = cliEnv[rootName]
+			for i = #chain, 1, -1 do
+				node = node:FindFirstChild(chain[i].Name)
+				if node == nil then return nil end
+			end
+			return node
+		end
+		return if srvEnv == nil and cliEnv == nil then inst else nil
 	end
 end
 
 local function serializeTuple(w: any, mapper: (any) -> any, ...: any): { [number]: any, n: number }
-	local count = select("#", ...)
-	local out: { [number]: any, n: number } = { n = count }
-	local strict = w ~= nil and w.strictRemotes == true
-	for i = 1, count do
-		local v = select(i, ...)
-		out[i] = serialize.remote(v, {
-			allowInstances = true,
-			mapInstance = mapper,
-			strict = strict,
-		})
+	local n = select("#", ...)
+	local out: { [number]: any, n: number } = { n = n }
+	if n == 0 then return out end
+	local opts = { allowInstances = true, mapInstance = mapper, strict = w ~= nil and w.strictRemotes == true }
+	for i = 1, n do
+		out[i] = serialize.remote(select(i, ...), opts :: any)
 	end
 	return out
 end
 
-local function computeRemoteTransit(w: any): (number, boolean)
-	local s = w.scheduler
-	local range = w.faults.remoteLatencyRange
-	local fixedRemote = if w.fixed ~= nil then (w.fixed.Remote or w.fixed.remote or w.fixed.remotes) else nil
-	local delay = 0
-	if type(fixedRemote) == "number" then
-		delay = fixedRemote
-	elseif type(range) == "table" and #range >= 2 then
-		local lo = tonumber(range[1]) or 0
-		local hi = tonumber(range[2]) or lo
-		if hi < lo then hi = lo end
-		if hi > 0 then
-			if hi == lo then
-				delay = lo
-			else
-				local idx = s:choose(11, "remote.latency") - 1
-				delay = lo + (hi - lo) * (idx / 10)
-			end
-		end
-	else
-		delay = w:latency("remotes")
-	end
-	local reorderRate = w.faults.remoteReorderRate or 0
-	local reordered = reorderRate > 0 and s:chance(reorderRate, "remote.reorder")
-	return delay, reordered
+local function remoteTransit(w: any): (number, boolean)
+	local s, range = w.scheduler, w.faults.remoteLatencyRange
+	local fixed = if w.fixed ~= nil then (w.fixed.Remote or w.fixed.remote or w.fixed.remotes) else nil
+	local delay = if type(fixed) == "number"
+		then fixed
+		elseif type(range) == "table" and #range >= 2 then (function()
+			local lo = tonumber(range[1]) or 0
+			local hi = math.max(lo, tonumber(range[2]) or lo)
+			return if hi <= 0
+				then 0
+				elseif hi == lo then lo
+				else lo + (hi - lo) * ((s:choose(11, "remote.latency") - 1) / 10)
+		end)()
+		else w:latency("remotes")
+	return delay, chanceFault(w, w.faults.remoteReorderRate, "remote.reorder")
 end
 
-local function shouldDropPacket(w: any, unreliable: boolean): boolean
-	local s = w.scheduler
-	local dropRate = w.faults.remoteDropRate or 0
-	if dropRate > 0 and s:chance(dropRate, "remote.drop") then return true end
-	if unreliable then
-		local uDrop = w.faults.drop or 0
-		if uDrop > 0 and s:chance(uDrop, "remotes.unreliableDrop") then return true end
-	end
-	return false
+local function dropPkt(w: any, un: boolean): boolean
+	return chanceFault(w, w.faults.remoteDropRate, "remote.drop")
+		or (un and chanceFault(w, w.faults.drop, "remotes.unreliableDrop"))
 end
 
-local function recordRemoteError(w: any, peerName: string, remoteName: string, err: any)
+local function recRemErr(w: any, peer: string, remote: string, err: any)
 	local text = format.errorText(err)
-	table.insert(w.remoteErrors, {
-		peer = peerName,
-		remote = remoteName,
-		err = text,
-		time = w:now(),
-	})
-	w:trace(`remoteError {remoteName} ({peerName}): {text}`)
+	table.insert(w.remoteErrors, { peer = peer, remote = remote, err = text, time = w:now() })
+	w:trace(`remoteError {remote} ({peer}): {text}`)
 end
 
-function Fabric.attachRemotes(w: any, server: any): any
-	if server._net ~= nil then return server._net end
-
-	local serverEvents: { [string]: any } = {}
-	local serverRpcs: { [string]: any } = {}
-	local pendingCallers: { PendingCaller } = {}
-	local nextCallerId = 1
-	local lastSendReadyAt = 0
-
-	local function makeSignal(owner: any, remoteName: string?): any
-		local errFn: ((err: any) -> ())? = if remoteName ~= nil and owner ~= nil
-			then function(err: any) recordRemoteError(w, owner.name or "?", remoteName, err) end
-			else nil
-		return makeWorldSignal(w, owner, false, errFn)
-	end
-
-	local function findClientForPlayer(player: any): any?
-		if player == nil then return nil end
-		for _, cli in server.clients do
-			if cli == player or cli.player == player or cli.userId == player then return cli end
-			if type(player) == "table" and player.UserId ~= nil and cli.userId == player.UserId then return cli end
-		end
-		return nil
-	end
-
-	local function resolveServerPlayer(client: any): any
-		local srvEnv: any = rawget(server, "_env")
-		if srvEnv ~= nil and srvEnv.Players ~= nil then
-			for _, child in srvEnv.Players:GetChildren() do
-				if child.ClassName == "Player" and child.UserId == client.userId then return child end
-			end
-		end
-		return client.player
-	end
-
-	local function schedulePacket(
-		remoteName: string,
-		unreliable: boolean,
-		dir: string,
-		route: string,
-		packedFactory: () -> { [number]: any, n: number },
-		deliverFn: (packed: { [number]: any, n: number }) -> ()
-	)
-		local firstPacked = packedFactory()
-		if unreliable and serialize.estimateRemoteBytes(firstPacked) > UNRELIABLE_MAX_BYTES then
-			w:trace(`remoteOversizeDrop {remoteName}`)
-			return
-		end
-		if shouldDropPacket(w, unreliable) then
-			w:trace(`remoteDrop {remoteName}`)
-			return
-		end
-
-		local dupRate = w.faults.remoteDuplicateRate or 0
-		local copies = if dupRate > 0 and w.scheduler:chance(dupRate, "remote.duplicate") then 2 else 1
-		local delay, reordered = computeRemoteTransit(w)
-		local now = w:now()
-
-		if delay <= 0 and not reordered then
-			deliverFn(firstPacked)
-			if copies > 1 then deliverFn(packedFactory()) end
-			return
-		end
-
-		local targetAt = now + delay
-		if reordered then
-			targetAt = math.max(targetAt, lastSendReadyAt) + 0.03
-		else
-			if targetAt < lastSendReadyAt and not unreliable then targetAt = lastSendReadyAt end
-			lastSendReadyAt = targetAt
-		end
-
-		for copyIdx = 1, copies do
-			local payload = if copyIdx == 1 then firstPacked else packedFactory()
-			local fireAt = targetAt + (copyIdx - 1) * 0.005
-			w.pendingRemotes = (w.pendingRemotes or 0) + 1
-			local pktId = (w._nextRemotePacketId or 0) + 1
-			w._nextRemotePacketId = pktId
-			if w._inflightRemotes == nil then w._inflightRemotes = {} end
-			w._inflightRemotes[pktId] = {
-				kind = "event",
-				dir = dir,
-				remote = remoteName,
-				route = route,
-				unreliable = unreliable,
-				payload = payload,
-			}
-			w.scheduler:after(math.max(0, fireAt - now), nil, function()
-				w.pendingRemotes = math.max(0, (w.pendingRemotes or 0) - 1)
-				if w._inflightRemotes ~= nil then w._inflightRemotes[pktId] = nil end
-				deliverFn(payload)
-			end)
+local function resolveSrvPlayer(srv: any, cli: any): any
+	local srvEnv: any = rawget(srv, "_env")
+	if srvEnv ~= nil and srvEnv.Players ~= nil then
+		for _, ch in srvEnv.Players:GetChildren() do
+			if ch.ClassName == "Player" and ch.UserId == cli.userId then return ch end
 		end
 	end
+	return cli.player
+end
 
-	local function getOrCreateEvent(name: string, unreliable: boolean): any
-		local evKey = (if unreliable then "U:" else "R:") .. name
-		local ev: any = serverEvents[evKey]
-		if ev ~= nil then return ev end
-		ev = {
-			name = name,
-			unreliable = unreliable,
-			OnServerEvent = makeSignal(server, name),
-			clientSignals = {} :: { [number]: any },
-		}
+local function enqueuePkt(w: any, info: any): number
+	local pktId = (w._nextRemotePacketId or 0) + 1
+	w.pendingRemotes, w._nextRemotePacketId, w._inflightRemotes =
+		(w.pendingRemotes or 0) + 1, pktId, w._inflightRemotes or {}
+	w._inflightRemotes[pktId] = info
+	return pktId
+end
+local function clearPkt(w: any, pktId: number)
+	w.pendingRemotes = math.max(0, (w.pendingRemotes or 0) - 1)
+	if w._inflightRemotes ~= nil then w._inflightRemotes[pktId] = nil end
+end
 
-		function ev.clientSignal(client: any): any
-			local sig = ev.clientSignals[client.id]
-			if sig == nil then
-				sig = makeSignal(client, name)
-				ev.clientSignals[client.id] = sig
-			end
-			return sig
+local function invokeRpc(
+	w: any,
+	srv: any,
+	pending: { PendingCaller },
+	rpc: any,
+	fromSrv: boolean,
+	cli: any,
+	...: any
+): ...any
+	local name = rpc.name
+	local function alive(): (boolean, boolean)
+		local cOk = cli.connected == true and cli.server == srv
+		return if fromSrv then srv.alive == true else cOk, if fromSrv then cOk else (srv.alive == true and cOk)
+	end
+	local sOk, rOk = alive()
+	if not sOk then error(`RemoteFunction '{name}': sender disconnected`, 0) end
+	local reqPacked = serializeTuple(w, makeInstanceMapper(srv, cli, fromSrv), ...)
+	if dropPkt(w, false) or not rOk then error(`RemoteFunction '{name}': connection lost`, 0) end
+	local resMapper, caller, done, replyOk, replyData: any =
+		makeInstanceMapper(srv, cli, not fromSrv), coroutine.running(), false, false, nil
+	local parkedWt: thread?, parkedList: { thread }? = nil, nil
+	local pktId = enqueuePkt(w, { kind = "rpc_req", remote = name, payload = reqPacked })
+	local rec: PendingCaller = { id = pktId, active = true, thread = caller, abortIfDead = function() end }
+	local function rmCaller()
+		if not rec.active then return end
+		rec.active = false
+		clearPkt(w, pktId)
+		removeItem(pending, rec)
+	end
+	local function failCaller(msg: string)
+		if not rec.active then return end
+		done, replyOk, replyData = true, false, msg
+		local wt, wl = parkedWt, parkedList
+		parkedWt, parkedList = nil, nil
+		rmCaller()
+		if wt ~= nil then
+			if wl ~= nil then removeItem(wl, wt) end
+			wakeCo(w, wt)
 		end
-
-		function ev.FireClient(_self: any, player: any, ...: any)
-			if not server.alive then return end
-			local target = findClientForPlayer(player)
-			if target == nil or not target.connected or target.server ~= server then return end
-			local rawArgs = packValues(...)
-			-- Validate eagerly on sender side (matching Roblox RemoteEvent argument checks).
-			local validated = serializeTuple(w, translateServerToClient(server, target), unpackValues(rawArgs))
-			local firstUsed = false
-			schedulePacket(name, ev.unreliable, "s->c", `{server.name}->{target.name}`, function()
-				if not firstUsed then
-					firstUsed = true
-					return validated
+		wakeCo(w, caller)
+	end
+	rec.abortIfDead = function()
+		local a, b = alive()
+		if rec.active and not (a and b) then failCaller(`RemoteFunction '{name}': peer disconnected`) end
+	end
+	table.insert(pending, rec)
+	w.scheduler:after(math.max(0, (remoteTransit(w))), nil, function()
+		local a, b = alive()
+		if not rec.active or not a or not b then return failCaller(`RemoteFunction '{name}': peer disconnected`) end
+		if w._inflightRemotes ~= nil then
+			w._inflightRemotes[pktId] = { kind = "rpc_exec", remote = name, payload = reqPacked }
+		end
+		(if fromSrv then cli else srv):spawn(function()
+			local function getFn() return if fromSrv then rpc.clientHandlers[cli.id] else rpc.OnServerInvoke end
+			local fn = getFn()
+			while fn == nil do
+				local sa, ra = alive()
+				if not rec.active or not sa or not ra then
+					return failCaller(`RemoteFunction '{name}': peer disconnected`)
 				end
-				return serializeTuple(w, translateServerToClient(server, target), unpackValues(rawArgs))
-			end, function(packed)
-				if not server.alive or not target.connected or target.server ~= server then return end
-				target:spawn(function()
-					local ok, err = pcall(function() ev.clientSignal(target):Fire(unpackValues(packed)) end)
-					if not ok then recordRemoteError(w, target.name, name, err) end
+				local wt = coroutine.running()
+				if fromSrv then rpc.clientWaiters[cli.id] = rpc.clientWaiters[cli.id] or {} end
+				local wl: { thread } = if fromSrv then rpc.clientWaiters[cli.id] else rpc.serverWaiters
+				parkedWt, parkedList = wt, wl
+				table.insert(wl, wt)
+				coroutine.yield()
+				parkedWt, parkedList, fn = nil, nil, getFn()
+			end
+			local okC, res: any = pcall(function()
+				if not fromSrv then return table.pack(fn(resolveSrvPlayer(srv, cli), unpackV(reqPacked))) end
+				return table.pack(fn(unpackV(reqPacked)))
+			end)
+			if okC then
+				okC, res = pcall(serializeTuple, w, resMapper, unpackV(res))
+			end
+			if w._inflightRemotes ~= nil and rec.active then
+				w._inflightRemotes[pktId] =
+					{ kind = "rpc_res", remote = name, ok = okC, payload = if okC then res else format.errorText(res) }
+			end
+			w.scheduler:after(math.max(0, (remoteTransit(w))), nil, function()
+				if not rec.active then return end
+				local sa, ra = alive()
+				if not sa or not ra or dropPkt(w, false) then
+					failCaller(`RemoteFunction '{name}': connection lost before reply`)
+				elseif not okC then
+					failCaller(format.errorText(res))
+				else
+					done, replyOk, replyData = true, true, res
+					rmCaller()
+					wakeCo(w, caller)
+				end
+			end)
+		end)
+	end)
+	while not done do
+		coroutine.yield()
+	end
+	rmCaller()
+	if not replyOk then error(replyData, 0) end
+	return unpackV(replyData)
+end
+
+function Fabric.attachRemotes(w: any, srv: any): any
+	if srv._net ~= nil then return srv._net end
+	local events: { [string]: any }, rpcs: { [string]: any }, pending: { PendingCaller }, fifos: { [string]: FifoQueue } =
+		{}, {}, {}, {}
+	local function mkSig(owner: any, rName: string): any
+		return Fabric.makeSignal(w, owner, false, function(err: any) recRemErr(w, owner.name or "?", rName, err) end)
+	end
+	local function sendEvent(ev: any, target: any, s2c: boolean, rawArgs: { [number]: any, n: number })
+		if not srv.alive or target == nil or not target.connected or target.server ~= srv then return end
+		local mapper = makeInstanceMapper(srv, target, s2c)
+		local first = serializeTuple(w, mapper, unpackV(rawArgs))
+		if ev.unreliable and serialize.estimateRemoteBytes(first) > UNRELIABLE_MAX_BYTES then
+			return w:trace(`remoteOversizeDrop {ev.name}`)
+		end
+		if dropPkt(w, ev.unreliable) then return w:trace(`remoteDrop {ev.name}`) end
+		local route = if s2c then `{srv.name}->{target.name}` else `{target.name}->{srv.name}`
+		local function deliver(packed: { [number]: any, n: number })
+			if not srv.alive or not target.connected or target.server ~= srv then return end
+			local peer, pArg = if s2c then target else srv, if s2c then nil else resolveSrvPlayer(srv, target)
+			peer:spawn(function()
+				local ok, err = pcall(function()
+					if s2c then
+						ev.clientSignal(target):Fire(unpackV(packed))
+					else
+						ev.OnServerEvent:Fire(pArg, unpackV(packed))
+					end
 				end)
+				if not ok then recRemErr(w, peer.name, ev.name, err) end
 			end)
 		end
-
-		function ev.FireAllClients(self: any, ...: any)
-			if not server.alive then return end
-			local snapshot: { any } = table.clone(server.clients)
-			for _, cli in snapshot do
-				if cli.connected and cli.server == server then self:FireClient(cli.player, ...) end
+		local copies = if chanceFault(w, w.faults.remoteDuplicateRate, "remote.duplicate") then 2 else 1
+		local delay, reordered = remoteTransit(w)
+		local now, q: FifoQueue = w:now(), fifos[route] or { lastAt = 0, items = {} }
+		fifos[route] = q
+		if delay <= 0 and not reordered and (ev.unreliable or #q.items == 0) then
+			deliver(first)
+			if copies > 1 then deliver(serializeTuple(w, mapper, unpackV(rawArgs))) end
+			return
+		end
+		local targetAt = if reordered
+			then math.max(now + delay, q.lastAt) + 0.03
+			elseif not ev.unreliable then math.max(now + delay, q.lastAt)
+			else now + delay
+		if not reordered and not ev.unreliable then q.lastAt = targetAt end
+		for i = 1, copies do
+			local payload, fireAt =
+				if i == 1 then first else serializeTuple(w, mapper, unpackV(rawArgs)), targetAt + (i - 1) * 0.005
+			local pktId = enqueuePkt(w, {
+				kind = "event",
+				dir = if s2c then "s->c" else "c->s",
+				remote = ev.name,
+				route = route,
+				unreliable = ev.unreliable,
+				payload = payload,
+			})
+			if not ev.unreliable and not reordered then
+				table.insert(q.items, { fireAt = fireAt, pktId = pktId, payload = payload, deliver = deliver })
+				w.scheduler:after(math.max(0, fireAt - now), nil, function()
+					local curNow = w:now()
+					while #q.items > 0 and q.items[1].fireAt <= curNow + 1e-12 do
+						local it = table.remove(q.items, 1) :: FifoItem
+						clearPkt(w, it.pktId)
+						it.deliver(it.payload)
+					end
+				end)
+			else
+				w.scheduler:after(math.max(0, fireAt - now), nil, function()
+					clearPkt(w, pktId)
+					deliver(payload)
+				end)
 			end
 		end
-
-		serverEvents[evKey] = ev
+	end
+	local function getEvent(name: string, un: boolean): any
+		local k = (if un then "U:" else "R:") .. name
+		if events[k] ~= nil then return events[k] end
+		local ev: any =
+			{ name = name, unreliable = un, OnServerEvent = mkSig(srv, name), clientSignals = {} :: { [number]: any } }
+		ev.clientSignal = function(c: any)
+			ev.clientSignals[c.id] = ev.clientSignals[c.id] or mkSig(c, name)
+			return ev.clientSignals[c.id]
+		end
+		ev.FireClient = function(_s: any, pl: any, ...: any)
+			sendEvent(ev, findClient(srv, pl, true), true, table.pack(...))
+		end
+		ev.FireAllClients = function(self: any, ...: any)
+			if srv.alive then
+				for _, c in table.clone(srv.clients) :: { any } do
+					if c.connected and c.server == srv then self:FireClient(c.player, ...) end
+				end
+			end
+		end
+		events[k] = ev
 		return ev
 	end
-
-	local function getOrCreateRpc(name: string): any
-		local rpc = serverRpcs[name]
-		if rpc ~= nil then return rpc end
-		rpc = {
-			name = name,
-			OnServerInvoke = nil :: ((any, ...any) -> ...any)?,
-			clientHandlers = {} :: { [number]: (...any) -> ...any },
-			serverWaiters = {} :: { thread },
-			clientWaiters = {} :: { [number]: { thread } },
-		}
-		serverRpcs[name] = rpc
-		return rpc
-	end
-
-	local function wakeWaiters(list: { thread }?)
-		if list == nil then return end
+	local function wakeAll(list: { thread }?)
+		if list == nil or #list == 0 then return end
 		local snap = table.clone(list)
 		table.clear(list)
 		for _, wt in snap do
-			if coroutine.status(wt) == "suspended" then w.scheduler:resume(wt) end
+			wakeCo(w, wt)
 		end
 	end
-
-	local function invokeAcrossPeers(
-		name: string,
-		senderAlive: () -> boolean,
-		receiverAlive: () -> boolean,
-		receiverSpawn: (() -> ()) -> (),
-		reqMapper: (any) -> any,
-		resMapper: (any) -> any,
-		getHandler: () -> ((...any) -> ...any)?,
-		addHandlerWaiter: ((co: thread) -> ())?,
-		prependArg: (() -> any)?,
-		...: any
-	): ...any
-		if not senderAlive() then error(`RemoteFunction '{name}': sender disconnected`, 0) end
-		local reqPacked = serializeTuple(w, reqMapper, ...)
-		if shouldDropPacket(w, false) or not receiverAlive() then
-			error(`RemoteFunction '{name}': connection lost`, 0)
-		end
-
-		local callerThread = coroutine.running()
-		local pktId = (w._nextRemotePacketId or 0) + 1
-		w._nextRemotePacketId = pktId
-		if w._inflightRemotes == nil then w._inflightRemotes = {} end
-		w._inflightRemotes[pktId] = {
-			kind = "rpc_req",
-			remote = name,
-			payload = reqPacked,
-		}
-		local function clearPacket()
-			if w._inflightRemotes ~= nil then w._inflightRemotes[pktId] = nil end
-		end
-		local done = false
-		local replyOk = false
-		local replyData: any = nil
-		local pendingCounted = true
-		local parkedHandlerThread: thread? = nil
-
-		local callerRecord: PendingCaller = {
-			id = nextCallerId,
-			active = true,
-			thread = callerThread,
-			clearPacket = clearPacket,
-		}
-		local function removeCaller()
-			if not callerRecord.active then return end
-			callerRecord.active = false
-			clearPacket()
-			if pendingCounted then
-				pendingCounted = false
-				w.pendingRemotes = math.max(0, (w.pendingRemotes or 0) - 1)
-			end
-			for i = #pendingCallers, 1, -1 do
-				if pendingCallers[i] == callerRecord then
-					table.remove(pendingCallers, i)
-					break
-				end
-			end
-		end
-
-		callerRecord.abortIfDead = function()
-			if not callerRecord.active or (senderAlive() and receiverAlive()) then return end
-			done = true
-			replyOk = false
-			replyData = `RemoteFunction '{name}': peer disconnected`
-			local wt = parkedHandlerThread
-			parkedHandlerThread = nil
-			removeCaller()
-			if wt ~= nil and coroutine.status(wt) == "suspended" then w.scheduler:resume(wt) end
-			if coroutine.status(callerThread) == "suspended" then w.scheduler:resume(callerThread) end
-		end
-		nextCallerId += 1
-		table.insert(pendingCallers, callerRecord)
-
-		local reqDelay = (computeRemoteTransit(w))
-
-		w.pendingRemotes = (w.pendingRemotes or 0) + 1
-		w.scheduler:after(math.max(0, reqDelay), nil, function()
-			if not callerRecord.active or not senderAlive() or not receiverAlive() then
-				if callerRecord.active then
-					done = true
-					replyOk = false
-					replyData = `RemoteFunction '{name}': peer disconnected`
-					removeCaller()
-					if coroutine.status(callerThread) == "suspended" then w.scheduler:resume(callerThread) end
-				end
-				return
-			end
-
-			if w._inflightRemotes ~= nil then
-				w._inflightRemotes[pktId] = {
-					kind = "rpc_exec",
-					remote = name,
-					payload = reqPacked,
-				}
-			end
-
-			receiverSpawn(function()
-				local fn = getHandler()
-				while fn == nil do
-					if not callerRecord.active or not senderAlive() or not receiverAlive() then
-						if callerRecord.active then
-							done = true
-							replyOk = false
-							replyData = `RemoteFunction '{name}': peer disconnected`
-							removeCaller()
-							if coroutine.status(callerThread) == "suspended" then w.scheduler:resume(callerThread) end
-						end
-						return
-					end
-					local waitFn = addHandlerWaiter
-					if waitFn ~= nil then
-						local curThread = coroutine.running()
-						parkedHandlerThread = curThread
-						waitFn(curThread)
-						coroutine.yield()
-						parkedHandlerThread = nil
-						fn = getHandler()
-					else
-						break
-					end
-				end
-				local okCall, resOrErr: any
-				if fn == nil then
-					okCall, resOrErr = true, { n = 0 }
-				else
-					local fnCall = fn :: (...any) -> ...any
-					okCall, resOrErr = pcall(function()
-						if prependArg ~= nil then return packValues(fnCall(prependArg(), unpackValues(reqPacked))) end
-						return packValues(fnCall(unpackValues(reqPacked)))
-					end)
-				end
-
-				if w._inflightRemotes ~= nil and callerRecord.active then
-					w._inflightRemotes[pktId] = {
-						kind = "rpc_res",
-						remote = name,
-						ok = okCall,
-						payload = if okCall then resOrErr else format.errorText(resOrErr),
-					}
-				end
-
-				local resDelay = (computeRemoteTransit(w))
-				w.scheduler:after(math.max(0, resDelay), nil, function()
-					if not callerRecord.active then return end
-					done = true
-					if not senderAlive() or not receiverAlive() or shouldDropPacket(w, false) then
-						replyOk = false
-						replyData = `RemoteFunction '{name}': connection lost before reply`
-					elseif not okCall then
-						replyOk = false
-						replyData = format.errorText(resOrErr)
-					else
-						local okSer, serializedOrErr = pcall(
-							function() return serializeTuple(w, resMapper, unpackValues(resOrErr)) end
-						)
-						if okSer then
-							replyOk = true
-							replyData = serializedOrErr
-						else
-							replyOk = false
-							replyData = format.errorText(serializedOrErr)
-						end
-					end
-					removeCaller()
-					if coroutine.status(callerThread) == "suspended" then w.scheduler:resume(callerThread) end
-				end)
-			end)
-		end)
-
-		while not done do
-			coroutine.yield()
-		end
-		removeCaller()
-		if not replyOk then error(replyData, 0) end
-		return unpackValues(replyData)
-	end
-
-	local net: any = {
-		clients = server.clients,
-	}
-
+	local net: any = { clients = srv.clients }
 	function net.abortDisconnected()
-		local snapshot = table.clone(pendingCallers)
-		for _, rec in snapshot do
-			if rec.active and rec.abortIfDead ~= nil then
-				rec.abortIfDead()
-			elseif rec.active then
-				rec.active = false
-				if rec.clearPacket ~= nil then rec.clearPacket() end
-				if coroutine.status(rec.thread) == "suspended" then w.scheduler:resume(rec.thread) end
-			end
+		for _, rec in table.clone(pending) do
+			if rec.active then rec.abortIfDead() end
 		end
 	end
-
-	function net.channel(_self: any, name: string, unreliable: boolean?, client: any?): any
-		local ev = getOrCreateEvent(name, unreliable == true)
-		if client == nil then return ev end
+	function net.channel(_s: any, name: string, un: boolean?, cli: any?): any
+		local ev = getEvent(name, un == true)
+		if cli == nil then return ev end
 		return {
-			OnClientEvent = ev.clientSignal(client),
-			FireServer = function(_ch: any, ...: any)
-				if not client.connected or client.server ~= server or not server.alive then return end
-				local rawArgs = packValues(...)
-				local validated = serializeTuple(w, translateClientToServer(client, server), unpackValues(rawArgs))
-				local firstUsed = false
-				schedulePacket(name, ev.unreliable, "c->s", `{client.name}->{server.name}`, function()
-					if not firstUsed then
-						firstUsed = true
-						return validated
-					end
-					return serializeTuple(w, translateClientToServer(client, server), unpackValues(rawArgs))
-				end, function(packed)
-					if not server.alive or not client.connected or client.server ~= server then return end
-					local playerArg = resolveServerPlayer(client)
-					server:spawn(function()
-						local ok, err = pcall(function() ev.OnServerEvent:Fire(playerArg, unpackValues(packed)) end)
-						if not ok then recordRemoteError(w, server.name, name, err) end
-					end)
-				end)
-			end,
+			OnClientEvent = ev.clientSignal(cli),
+			FireServer = function(_c: any, ...: any) sendEvent(ev, cli, false, table.pack(...)) end,
 		}
 	end
-
-	function net.rpc(_self: any, name: string, client: any?): any
-		local rpc = getOrCreateRpc(name)
-		if client == nil then
-			return setmetatable({
-				InvokeClient = function(_r: any, player: any, ...: any): ...any
-					local target = findClientForPlayer(player)
-					if target == nil then error(`InvokeClient('{name}'): target player is not connected`, 0) end
-					return invokeAcrossPeers(
-						name,
-						function() return server.alive end,
-						function() return target.connected and target.server == server end,
-						function(fn) target:spawn(fn) end,
-						translateServerToClient(server, target),
-						translateClientToServer(target, server),
-						function() return rpc.clientHandlers[target.id] end,
-						function(wt: thread)
-							local list = rpc.clientWaiters[target.id]
-							if list == nil then
-								list = {}
-								rpc.clientWaiters[target.id] = list
-							end
-							table.insert(list, wt)
-						end,
-						nil,
-						...
-					)
-				end,
-			}, {
-				__index = function(_t: any, k: string): any
-					if k == "OnServerInvoke" then return rpc.OnServerInvoke end
-					return nil
-				end,
-				__newindex = function(_t: any, k: string, v: any)
-					if k == "OnServerInvoke" then
-						rpc.OnServerInvoke = v
-						if v ~= nil then wakeWaiters(rpc.serverWaiters) end
-					end
-				end,
-			})
-		end
-
+	function net.rpc(_s: any, name: string, cli: any?): any
+		local rpc = rpcs[name]
+			or { name = name, OnServerInvoke = nil, clientHandlers = {}, serverWaiters = {}, clientWaiters = {} }
+		rpcs[name] = rpc
+		local invKey, propKey =
+			if cli == nil then "InvokeClient" else "InvokeServer",
+			if cli == nil then "OnServerInvoke" else "OnClientInvoke"
 		return setmetatable({
-			InvokeServer = function(_r: any, ...: any): ...any
-				return invokeAcrossPeers(
-					name,
-					function(): boolean return client.connected == true and client.server == server end,
-					function(): boolean
-						return server.alive == true and client.connected == true and client.server == server
-					end,
-					function(fn) server:spawn(fn) end,
-					translateClientToServer(client, server),
-					translateServerToClient(server, client),
-					function() return rpc.OnServerInvoke end,
-					function(wt: thread) table.insert(rpc.serverWaiters, wt) end,
-					function() return resolveServerPlayer(client) end,
-					...
-				)
-			end,
+			[invKey] = if cli == nil
+				then function(_r: any, pl: any, ...: any): ...any
+					local target = findClient(srv, pl)
+					if target == nil then error(`InvokeClient('{name}'): target player is not connected`, 0) end
+					return invokeRpc(w, srv, pending, rpc, true, target, ...)
+				end
+				else function(_r: any, ...: any): ...any return invokeRpc(w, srv, pending, rpc, false, cli, ...) end,
 		}, {
 			__index = function(_t: any, k: string): any
-				if k == "OnClientInvoke" then return rpc.clientHandlers[client.id] end
-				return nil
+				if k ~= propKey then return nil end
+				return if cli == nil then rpc.OnServerInvoke else rpc.clientHandlers[cli.id]
 			end,
 			__newindex = function(_t: any, k: string, v: any)
-				if k == "OnClientInvoke" then
-					rpc.clientHandlers[client.id] = v
-					if v ~= nil then wakeWaiters(rpc.clientWaiters[client.id]) end
+				if k ~= propKey then return end
+				if cli == nil then
+					rpc.OnServerInvoke = v
+					if v ~= nil then wakeAll(rpc.serverWaiters) end
+				else
+					rpc.clientHandlers[cli.id] = v
+					if v ~= nil then wakeAll(rpc.clientWaiters[cli.id]) end
 				end
 			end,
 		})
 	end
-
-	function net.event(self: any, name: string): any return self:channel(name, false, nil) end
-
-	function net.unreliable(self: any, name: string): any return self:channel(name, true, nil) end
-
-	function net.func(self: any, name: string): any return self:rpc(name, nil) end
-
-	function net.forClient(self: any, client: any): any
-		return {
-			channel = function(_c: any, cname: string, unreliable: boolean?)
-				return self:channel(cname, unreliable, client)
-			end,
-			rpc = function(_c: any, cname: string) return self:rpc(cname, client) end,
-			event = function(_c: any, cname: string) return self:channel(cname, false, client) end,
-			unreliable = function(_c: any, cname: string) return self:channel(cname, true, client) end,
-			func = function(_c: any, cname: string) return self:rpc(cname, client) end,
-		}
+	local function bindShortcuts(t: any, cli: any?)
+		t.event = function(_s: any, n: string) return net:channel(n, false, cli) end
+		t.unreliable = function(_s: any, n: string) return net:channel(n, true, cli) end
+		t.func = function(_s: any, n: string) return net:rpc(n, cli) end
+		return t
 	end
-
-	server._net = net
-	server.remotes = net
-	server.host.remotes = net
+	bindShortcuts(net, nil)
+	function net.forClient(_s: any, cli: any): any
+		return bindShortcuts({
+			channel = function(_c: any, n: string, un: boolean?) return net:channel(n, un, cli) end,
+			rpc = function(_c: any, n: string) return net:rpc(n, cli) end,
+		}, cli)
+	end
+	srv._net, srv.remotes, srv.host.remotes = net, net, net
 	return net
 end
 
--- Players Service Double ---------------------------------------------------------------------------------------------
+-- Players, TeleportService & MarketplaceService ----------------------------------------------------------------------
 
-function Fabric.attachPlayers(w: any, server: any)
-	local added = makeWorldSignal(w, server, false)
-	local removing = makeWorldSignal(w, server, false)
-
-	local playersSvc: any = {
-		PlayerAdded = added,
-		PlayerRemoving = removing,
+function Fabric.attachPlayers(w: any, srv: any)
+	local svc: any = {
+		PlayerAdded = Fabric.makeSignal(w, srv, false),
+		PlayerRemoving = Fabric.makeSignal(w, srv, false),
+		GetPlayers = function(): { any }
+			local list = {}
+			for _, cli in srv.clients do
+				if cli.connected and cli.server == srv then table.insert(list, cli.player) end
+			end
+			return list
+		end,
+		GetPlayerByUserId = function(_s: any, uid: number): any?
+			local cli = findClient(srv, uid, true)
+			return if cli ~= nil then cli.player else nil
+		end,
 	}
-
-	function playersSvc.GetPlayers(_self: any): { any }
-		local list = {}
-		for _, cli in server.clients do
-			if cli.connected and cli.server == server then table.insert(list, cli.player) end
-		end
-		return list
-	end
-
-	function playersSvc.GetPlayerByUserId(_self: any, userId: number): any?
-		for _, cli in server.clients do
-			if cli.connected and cli.server == server and cli.userId == userId then return cli.player end
-		end
-		return nil
-	end
-
-	server.Players = playersSvc
-	server.players = playersSvc
-	server.host.Players = playersSvc
+	srv.Players, srv.players, srv.host.Players = svc, svc, svc
 	return w
 end
 
--- VOPR Hazard 1: TeleportService Session-Lock Handoff Race (`teleportRaceRate`) -------------------------------------
-
-local function extractTeleportData(teleportOptions: any?): any
-	if teleportOptions == nil then return nil end
-	if type(teleportOptions) == "table" then
-		local okMethod, getFn = pcall(function() return teleportOptions.GetTeleportData end)
-		if okMethod and type(getFn) == "function" then
-			local okCall, td = pcall(getFn, teleportOptions)
-			if okCall then return serialize.remote(td, { allowInstances = false }) end
-		end
-		local props = rawget(teleportOptions, "_props")
-		if type(props) == "table" and props._teleportData ~= nil then
-			return serialize.remote(props._teleportData, { allowInstances = false })
-		end
-		if teleportOptions.TeleportData ~= nil then
-			return serialize.remote(teleportOptions.TeleportData, { allowInstances = false })
-		end
-	end
-	return nil
-end
-
-local function extractAccessCode(teleportOptions: any?): string?
-	if type(teleportOptions) ~= "table" then return nil end
-	local props = rawget(teleportOptions, "_props")
-	if
-		type(props) == "table"
-		and type(props.ReservedServerAccessCode) == "string"
-		and #props.ReservedServerAccessCode > 0
-	then
-		return props.ReservedServerAccessCode
-	end
-	if type(teleportOptions.ReservedServerAccessCode) == "string" and #teleportOptions.ReservedServerAccessCode > 0 then
-		return teleportOptions.ReservedServerAccessCode
-	end
-	return nil
-end
-
-function Fabric.attachTeleport(w: any, server: any)
-	local teleportFailed = makeWorldSignal(w, server, false)
-	local svc: any = {
-		TeleportInitFailed = teleportFailed,
-	}
-
-	function svc.ReserveServer(_self: any, placeId: number): (string, string)
-		return serverCall(w, server, "TeleportService", "ReserveServer", true, function(_localAck: boolean)
-			w._nextReserveSeq = (w._nextReserveSeq or 0) + 1
-			local code = `access_{placeId}_{w._nextReserveSeq}`
-			local privateId = `private_{placeId}_{w._nextReserveSeq}`
-			w._reservedPlaces[code] = { placeId = placeId, privateServerId = privateId, server = nil }
-			return code, privateId
-		end)
-	end
-
-	function svc.TeleportAsync(_self: any, placeId: number, players: { any }, teleportOptions: any?): any
-		local teleportData = extractTeleportData(teleportOptions)
-		local accessCode = extractAccessCode(teleportOptions)
-		local targetPlayers = table.clone(players)
-		local raceRate = w.faults.teleportRaceRate or 0
-
-		return serverCall(w, server, "TeleportService", "TeleportAsync", true, function(_localAck: boolean)
-			-- Resolve or spawn destination server.
-			local dest: any = nil
-			local privateServerId = ""
-			if accessCode ~= nil then
-				local resInfo = w._reservedPlaces[accessCode]
-				if resInfo ~= nil then
-					privateServerId = resInfo.privateServerId
-					if resInfo.server ~= nil and resInfo.server.alive then
-						dest = resInfo.server
-					else
-						dest = w:server({ placeId = placeId, privateServerId = privateServerId })
-						resInfo.server = dest
-					end
+function Fabric.attachTeleport(w: any, srv: any)
+	setSvc(srv, "TeleportService", {
+		TeleportInitFailed = Fabric.makeSignal(w, srv, false),
+		ReserveServer = function(_s: any, placeId: number): (string, string)
+			return serverCall(w, srv, "TeleportService", "ReserveServer", true, function()
+				w._nextReserveSeq = (w._nextReserveSeq or 0) + 1
+				local code, privId = `access_{placeId}_{w._nextReserveSeq}`, `private_{placeId}_{w._nextReserveSeq}`
+				w._reservedPlaces[code] = { placeId = placeId, privateServerId = privId, server = nil }
+				return code, privId
+			end)
+		end,
+		TeleportAsync = function(_s: any, placeId: number, players: { any }, opts: any?): any
+			local td: any, code: string? = nil, nil
+			if type(opts) == "table" then
+				local okM, getFn = pcall(function() return opts.GetTeleportData end)
+				local props: any = rawget(opts, "_props")
+				local rawTd: any = nil
+				if okM and type(getFn) == "function" then
+					local okC, val = pcall(getFn, opts)
+					if okC then rawTd = val end
+				else
+					rawTd = (if type(props) == "table" then props._teleportData else nil) or opts.TeleportData
 				end
+				if rawTd ~= nil then td = serialize.remote(rawTd, { allowInstances = false }) end
+				local rc = (if type(props) == "table" then props.ReservedServerAccessCode else nil)
+					or opts.ReservedServerAccessCode
+				if type(rc) == "string" and #rc > 0 then code = rc end
 			end
-			if dest == nil then
-				for _, cand in w.servers do
-					if cand ~= server and cand.alive and (cand.placeId == placeId or placeId == 0) then
-						dest = cand
-						break
-					end
+			local targets, raceRate = table.clone(players), w.faults.teleportRaceRate or 0
+			return serverCall(w, srv, "TeleportService", "TeleportAsync", true, function()
+				local dest: any, privId, info = nil, "", if code ~= nil then w._reservedPlaces[code] else nil
+				if info ~= nil then
+					privId = info.privateServerId
+					dest = if info.server ~= nil and info.server.alive
+						then info.server
+						else w:server({ placeId = placeId, privateServerId = privId })
+					info.server = dest
 				end
-			end
-			if dest == nil then dest = w:server({ placeId = placeId }) end
-
-			for _, playerObj in targetPlayers do
-				local uid = if type(playerObj) == "table" then playerObj.UserId else playerObj
-				local cli: any = nil
-				for _, c in server.clients do
-					if c.userId == uid and c.connected then
-						cli = c
-						break
-					end
-				end
-				if cli ~= nil then
-					local race = raceRate > 0 and w.scheduler:chance(raceRate, "teleport.race")
-					if race then
-						-- Session-lock handoff hazard: destination `PlayerAdded` fires BEFORE source `PlayerRemoving` completes!
-						local mode = w.scheduler:pick({ "before_removing", "during_removing" }, "teleport.raceMode")
-						w:trace(`teleportRace ({mode}) userId={cli.userId} {server.name} -> {dest.name}`)
-						w:handoffClient(cli, server, dest, teleportData, mode)
-					else
-						w:handoffClient(cli, server, dest, teleportData, "ordered")
-					end
-				end
-			end
-
-			return {
-				PrivateServerId = privateServerId,
-				ReservedServerAccessCode = accessCode or "",
-			}
-		end)
-	end
-
-	server.TeleportService = svc
-	server.host.TeleportService = svc
-end
-
--- VOPR Hazard 3: MarketplaceService.ProcessReceipt Duplicate Delivery (`receiptDuplicateRate`) -----------------------
-
-local function isPurchaseGranted(decision: any): boolean
-	if decision == Datatypes.Enum.ProductPurchaseDecision.PurchaseGranted then return true end
-	if type(decision) == "string" and decision == "PurchaseGranted" then return true end
-	if util.typeof(decision) == "EnumItem" and (decision :: any).Name == "PurchaseGranted" then return true end
-	return false
-end
-
-function Fabric.deliverReceipt(w: any, record: any, server: any)
-	if record.granted or record.inFlight or not server.alive then return end
-
-	local function getCallback(): ((any) -> any)?
-		local srvEnv: any = rawget(server, "_env")
-		if srvEnv ~= nil and srvEnv.game ~= nil then
-			local okMkt, mkt: any = pcall(function() return srvEnv.game:GetService("MarketplaceService") end)
-			if okMkt and type(mkt) == "table" then
-				local props: any = rawget(mkt, "_props")
-				if type(props) == "table" and type(props.ProcessReceipt) == "function" then
-					return props.ProcessReceipt
-				end
-			end
-		end
-		if type(server.MarketplaceService.ProcessReceipt) == "function" then
-			return server.MarketplaceService.ProcessReceipt
-		end
-		return nil
-	end
-
-	-- Confirm player is connected to `server` before invoking `ProcessReceipt`.
-	local connected = false
-	for _, cli in server.clients do
-		if cli.connected and cli.server == server and cli.userId == record.playerId then
-			connected = true
-			break
-		end
-	end
-	if not connected then return end
-
-	local cb = getCallback()
-	if cb == nil then return end
-
-	record.inFlight = true
-	record.attempts += 1
-	local dupRate = w.faults.receiptDuplicateRate or 0
-
-	local receiptInfo = {
-		PurchaseId = record.purchaseId,
-		PlayerId = record.playerId,
-		ProductId = record.productId,
-		PlaceIdWherePurchased = record.placeId,
-		CurrencySpent = record.currencySpent,
-		PurchaseType = Datatypes.Enum.InfoType.Product,
-	}
-
-	local settled = false
-	local deadlineTimer: thread? = nil
-
-	local function scheduleRedelivery(reason: string)
-		if settled then return end
-		settled = true
-		record.inFlight = false
-		if deadlineTimer ~= nil then w.scheduler:cancel(deadlineTimer) end
-		w:trace(`receiptRedeliver {record.purchaseId} (player={record.playerId}): {reason}`)
-		w.scheduler:after(0.1, nil, function()
-			if record.granted then return end
-			for _, srv in w.servers do
-				if srv.alive then
-					for _, cli in srv.clients do
-						if cli.connected and cli.server == srv and cli.userId == record.playerId then
-							Fabric.deliverReceipt(w, record, srv)
-							return
+				if dest == nil then
+					for _, c in w.servers do
+						if c ~= srv and c.alive and (c.placeId == placeId or placeId == 0) then
+							dest = c
+							break
 						end
 					end
 				end
+				dest = dest or w:server({ placeId = placeId })
+				for _, pl in targets do
+					local cli = findClient(srv, pl, true)
+					if cli ~= nil then
+						local mode: "ordered" | "before_removing" | "during_removing" = "ordered"
+						if chanceFault(w, raceRate, "teleport.race") then
+							mode = w.scheduler:pick({ "before_removing", "during_removing" }, "teleport.raceMode")
+							w:trace(`teleportRace ({mode}) userId={cli.userId} {srv.name} -> {dest.name}`)
+						end
+						w:handoffClient(cli, srv, dest, td, mode)
+					end
+				end
+				return { PrivateServerId = privId, ReservedServerAccessCode = code or "" }
+			end)
+		end,
+	})
+end
+
+function Fabric.deliverReceipt(w: any, rec: any, srv: any)
+	if rec.granted or rec.inFlight or not srv.alive or findClient(srv, rec.playerId, true) == nil then return end
+	local cb: ((any) -> any)?, srvEnv: any = nil, rawget(srv, "_env")
+	if srvEnv ~= nil and srvEnv.game ~= nil then
+		local okM, mkt: any = pcall(function() return srvEnv.game:GetService("MarketplaceService") end)
+		local props = if okM and type(mkt) == "table" then rawget(mkt, "_props") else nil
+		if type(props) == "table" and type(props.ProcessReceipt) == "function" then cb = props.ProcessReceipt end
+	end
+	if cb == nil and type(srv.MarketplaceService.ProcessReceipt) == "function" then
+		cb = srv.MarketplaceService.ProcessReceipt
+	end
+	if cb == nil then return end
+	rec.inFlight, rec.attempts = true, rec.attempts + 1
+	local info = {
+		PurchaseId = rec.purchaseId,
+		PlayerId = rec.playerId,
+		ProductId = rec.productId,
+		PlaceIdWherePurchased = rec.placeId,
+		CurrencySpent = rec.currencySpent,
+		PurchaseType = Datatypes.Enum.InfoType.Product,
+	}
+	local settled, timer = false, nil :: thread?
+	local function redeliver(reason: string)
+		if settled then return end
+		settled, rec.inFlight = true, false
+		if timer ~= nil then w.scheduler:cancel(timer) end
+		w:trace(`receiptRedeliver {rec.purchaseId} (player={rec.playerId}): {reason}`)
+		w.scheduler:after(0.1, nil, function()
+			if rec.granted then return end
+			for _, s in w.servers do
+				if s.alive and findClient(s, rec.playerId, true) ~= nil then return Fabric.deliverReceipt(w, rec, s) end
 			end
 		end)
 	end
-
-	deadlineTimer = w.scheduler:after(
-		RECEIPT_DEADLINE,
-		nil,
-		function() scheduleRedelivery("ProcessReceipt exceeded deadline") end
-	)
-
-	server:spawn(function()
-		local ok, decision = pcall(cb, util.copy(receiptInfo))
+	timer = w.scheduler:after(RECEIPT_DEADLINE, nil, function() redeliver("ProcessReceipt exceeded deadline") end)
+	srv:spawn(function()
+		local ok, dec = pcall(cb :: (any) -> any, util.copy(info))
 		if settled then return end
-		if deadlineTimer ~= nil then w.scheduler:cancel(deadlineTimer) end
-
-		if not server.alive then
-			scheduleRedelivery("server stopped during ProcessReceipt")
-			return
+		if timer ~= nil then w.scheduler:cancel(timer) end
+		local granted = dec == Datatypes.Enum.ProductPurchaseDecision.PurchaseGranted
+			or dec == "PurchaseGranted"
+			or (util.typeof(dec) == "EnumItem" and (dec :: any).Name == "PurchaseGranted")
+		if not srv.alive then
+			redeliver("server stopped during ProcessReceipt")
+		elseif not ok then
+			redeliver(`ProcessReceipt threw: {format.errorText(dec)}`)
+		elseif not granted then
+			redeliver("NotProcessedYet")
+		elseif not rec.duplicatedOnce and chanceFault(w, w.faults.receiptDuplicateRate, "receipt.duplicate") then
+			rec.duplicatedOnce = true
+			redeliver("simulated ACK loss after PurchaseGranted")
+		else
+			settled, rec.inFlight, rec.granted = true, false, true
+			w:trace(`receiptGranted {rec.purchaseId} (attempts={rec.attempts})`)
 		end
-		if not ok then
-			scheduleRedelivery(`ProcessReceipt threw: {format.errorText(decision)}`)
-			return
-		end
-		if not isPurchaseGranted(decision) then
-			scheduleRedelivery("NotProcessedYet")
-			return
-		end
-
-		if not record.duplicatedOnce and dupRate > 0 and w.scheduler:chance(dupRate, "receipt.duplicate") then
-			record.duplicatedOnce = true
-			scheduleRedelivery("simulated ACK loss after PurchaseGranted")
-			return
-		end
-
-		settled = true
-		record.inFlight = false
-		record.granted = true
-		w:trace(`receiptGranted {record.purchaseId} (attempts={record.attempts})`)
 	end)
 end
 
-function Fabric.flushPlayerReceipts(w: any, server: any, userId: number)
-	for _, record in w.receipts do
-		if not record.granted and not record.inFlight and record.playerId == userId then
-			Fabric.deliverReceipt(w, record, server)
-		end
+function Fabric.flushPlayerReceipts(w: any, srv: any, uid: number)
+	for _, r in w.receipts do
+		if not r.granted and not r.inFlight and r.playerId == uid then Fabric.deliverReceipt(w, r, srv) end
 	end
 end
 
-function Fabric.attachMarketplace(w: any, server: any)
-	local svc: any = {
+function Fabric.attachMarketplace(w: any, srv: any)
+	setSvc(srv, "MarketplaceService", {
 		ProcessReceipt = nil :: ((any) -> any)?,
-	}
-
-	function svc.PromptProductPurchase(_self: any, player: any, productId: number)
-		local uid = if type(player) == "table" then player.UserId else player
-		if type(uid) == "number" then w:purchaseProduct(uid, productId) end
-	end
-
-	server.MarketplaceService = svc
-	server.host.MarketplaceService = svc
+		PromptProductPurchase = function(_s: any, pl: any, pid: number)
+			local uid = if type(pl) == "table" then pl.UserId else pl
+			if type(uid) == "number" then w:purchaseProduct(uid, pid) end
+		end,
+	})
 end
 
--- Bind TeleportService & MarketplaceService onto `server:env()` when instantiated ------------------------------------
-
-function Fabric.bindServerEnv(_w: any, server: any, envInst: any)
-	-- Override `TeleportService:TeleportAsync` & `ReserveServer` inside `server:env()` so DataModel scripts route through VOPR.
-	local okTp, tp: any = pcall(function() return envInst.game:GetService("TeleportService") end)
-	if okTp and type(tp) == "table" then
-		local rawTpMethods: { [string]: any } = (rawget(tp, "_methods") :: any) or {}
-		local patchedTp: { [string]: any } = table.clone(rawTpMethods)
-		patchedTp.TeleportAsync = function(
-			_self: any,
-			placeId: number,
-			players: { any },
-			teleportOptions: any?
-		): any
-			return server.TeleportService:TeleportAsync(placeId, players, teleportOptions)
-		end
-		patchedTp.ReserveServer = function(_self: any, placeId: number): (string, string)
-			return server.TeleportService:ReserveServer(placeId)
-		end
-		rawset(tp, "_methods", patchedTp)
-	end
-
-	-- Route `MarketplaceService:PromptProductPurchase` inside `server:env()` to `w:purchaseProduct`.
-	local okMkt, mkt: any = pcall(function() return envInst.game:GetService("MarketplaceService") end)
-	if okMkt and type(mkt) == "table" then
-		local rawMktMethods: { [string]: any } = (rawget(mkt, "_methods") :: any) or {}
-		local patchedMkt: { [string]: any } = table.clone(rawMktMethods)
-		local origPrompt: ((any, any, number) -> ())? = rawMktMethods.PromptProductPurchase
-		patchedMkt.PromptProductPurchase = function(self: any, player: any, productId: number)
-			if origPrompt ~= nil then origPrompt(self, player, productId) end
-			server.MarketplaceService:PromptProductPurchase(player, productId)
-		end
-		rawset(mkt, "_methods", patchedMkt)
-	end
+local function patchSvc(envInst: any, svcName: string, patcher: ({ [string]: any }) -> ())
+	local ok, svc: any = pcall(function() return envInst.game:GetService(svcName) end)
+	if not ok or type(svc) ~= "table" then return end
+	local patched: { [string]: any } = table.clone((rawget(svc, "_methods") :: any) or {})
+	patcher(patched)
+	rawset(svc, "_methods", patched)
 end
 
-function Fabric.bindClientEnv(_w: any, client: any, envInst: any)
-	local okTp, tp: any = pcall(function() return envInst.game:GetService("TeleportService") end)
-	if okTp and type(tp) == "table" then
-		local rawTpMethods: { [string]: any } = (rawget(tp, "_methods") :: any) or {}
-		local patchedTp: { [string]: any } = table.clone(rawTpMethods)
-		patchedTp.GetLocalPlayerTeleportData = function(_self: any): any return util.copy(client.teleportData) end
-		rawset(tp, "_methods", patchedTp)
-	end
+function Fabric.bindServerEnv(_w: any, srv: any, envInst: any)
+	patchSvc(envInst, "TeleportService", function(m)
+		m.TeleportAsync = function(_s: any, p: number, pl: { any }, o: any?)
+			return srv.TeleportService:TeleportAsync(p, pl, o)
+		end
+		m.ReserveServer = function(_s: any, p: number) return srv.TeleportService:ReserveServer(p) end
+	end)
+	patchSvc(envInst, "MarketplaceService", function(m)
+		local orig: any = m.PromptProductPurchase
+		m.PromptProductPurchase = function(self: any, pl: any, pid: number)
+			if type(orig) == "function" then (orig :: (any, any, number) -> ())(self, pl, pid) end
+			srv.MarketplaceService:PromptProductPurchase(pl, pid)
+		end
+	end)
 end
 
-function Fabric.attachAll(w: any, server: any)
-	server.EncodingService = EncodingService.new()
-	server.host.EncodingService = server.EncodingService
-	Fabric.attachHttp(w, server)
-	Fabric.attachDataStore(w, server)
-	Fabric.attachMemoryStore(w, server)
-	Fabric.attachMessaging(w, server)
-	Fabric.attachRemotes(w, server)
-	Fabric.attachPlayers(w, server)
-	Fabric.attachTeleport(w, server)
-	Fabric.attachMarketplace(w, server)
+function Fabric.bindClientEnv(_w: any, cli: any, envInst: any)
+	patchSvc(envInst, "TeleportService", function(m)
+		m.GetLocalPlayerTeleportData = function() return util.copy(cli.teleportData) end
+	end)
+end
+
+function Fabric.attachAll(w: any, srv: any)
+	setSvc(srv, "EncodingService", EncodingService.new())
+	for _, attach in
+		{
+			Fabric.attachHttp,
+			Fabric.attachDataStore,
+			Fabric.attachMemoryStore,
+			Fabric.attachMessaging,
+			Fabric.attachRemotes,
+			Fabric.attachPlayers,
+			Fabric.attachTeleport,
+			Fabric.attachMarketplace,
+		}
+	do
+		(attach :: (any, any) -> any)(w, srv)
+	end
 end
 
 return Fabric

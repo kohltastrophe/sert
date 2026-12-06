@@ -1,6 +1,5 @@
 --!strict
--- Internal property tape, generator primitives, and shared option schemas shared across `prop`, `gen`, `model`, `laws`, and `sim`.
-
+-- Internal property tape, generator primitives, and shared option schemas across `prop`, `gen`, `model`, `laws`, and `sim`.
 local format = require("../core/format")
 local registry = require("../core/registry")
 local rng = require("../core/rng")
@@ -12,7 +11,6 @@ export type ShrinkBudget = registry.ShrinkBudget
 export type Target = registry.Target
 export type Span = { start: number, stop: number, list: number }
 export type Hint = { first: number, last: number, draws: { number } }
-
 export type GenContext = {
 	size: number,
 	seed: number,
@@ -42,11 +40,9 @@ export type GenContext = {
 	classify: (self: GenContext, cond: boolean, label: string) -> (),
 	cover: (self: GenContext, minPct: number, cond: boolean, label: string) -> (),
 }
-
 export type Gen = GenContext
 export type Generator<T> = (g: GenContext) -> T
 export type PropFn = (g: GenContext) -> ()
-
 export type PropOptions = typeof(table.freeze({} :: {
 	runs: number?,
 	size: number?,
@@ -63,213 +59,157 @@ export type PropOptions = typeof(table.freeze({} :: {
 	target: Target?,
 	capMutant: boolean?,
 }))
-
 export type NoteEntry = string | () -> string
 export type CoverEntry = { minPct: number, hit: boolean }
-export type GenState = {
-	forced: { number }?,
-	rng: number,
-	out: { number },
-	ranges: { number },
-	spans: { Span },
-	hints: { Hint },
-	lists: number,
-	notes: { NoteEntry },
-	exhaustive: boolean,
-	vacuous: (string | boolean)?,
-	assumedOut: string?,
-	exhausted: boolean?,
-	targets: { [string]: number }?,
-	classified: { [string]: boolean }?,
-	covers: { [string]: CoverEntry }?,
-	recordDraws: boolean,
-	drawDepth: number,
-	autoDraws: { string }?,
-}
-export type GenImpl = GenContext & { _s: GenState }
+export type GenState = any
+export type GenImpl = any
 
-local U32 = 2 ^ 32
-local U21, U53 = 2 ^ 21, 2 ^ 53
-local GOLDEN = 0x9E3779B9
-local DEFAULT_BASE = 0x5EED
-local FLOAT_STEPS = U32 - 1
-
-local ASSUME_REJECT = table.freeze({})
-local STOP_LIST: any = table.freeze({})
-local GENERATOR_MARKS: { [any]: boolean } = setmetatable({}, { __mode = "k" }) :: any
-
-local xorshift32 = rng.xorshift32
-local fnv1a32 = rng.fnv1a32
-local mutant = registry.mutant
-
-local PROP_OPTIONS = {
-	"capMutant",
-	"exhaustive",
-	"file",
-	"focus",
-	"regressions",
-	"runs",
-	"seed",
-	"shrinkBudget",
-	"size",
-	"skip",
-	"smoke",
-	"tags",
-	"target",
-	"timeout",
-}
+local U32, U21, U53, U16 = 2 ^ 32, 2 ^ 21, 2 ^ 53, 65536
+local U32_MAX, U53_MAX = U32 - 1, U53 - 1
+local U16_LIMIT = U32_MAX - (U32_MAX % U16)
+local GOLDEN, DEFAULT_BASE, SUBNORMAL_MIN = 0x9E3779B9, 0x5EED, 2 ^ -1074
+local ASSUME_REJECT, STOP_LIST: any = table.freeze({}), table.freeze({})
+local GEN_MARKS: { [any]: boolean } = setmetatable({}, { __mode = "k" }) :: any
+local xorshift32, fnv1a32 = rng.xorshift32, rng.fnv1a32
+local function failOut(m: string): never error(m, util.outside()) end
 
 local internal = {
 	U32 = U32,
 	U21 = U21,
 	U53 = U53,
+	U53_MAX = U53_MAX,
 	DEFAULT_BASE = DEFAULT_BASE,
 	CHARACTERS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 _-.;:'\"",
-	PROP_OPTIONS = PROP_OPTIONS,
+	PROP_OPTIONS = string.split(
+		"capMutant exhaustive file focus regressions runs seed shrinkBudget size skip smoke tags target timeout",
+		" "
+	),
 	STOP_LIST = STOP_LIST,
 	ASSUME_REJECT = ASSUME_REJECT,
-	mutant = mutant,
+	mutant = registry.mutant,
 	checkRange = rng.checkRange,
 }
 
-function internal.caseSeedOf(nameHash: number, base: number, run: number): number
-	return bit32.bxor(nameHash, base % U32, (run * GOLDEN) % U32)
+function internal.caseSeedOf(h: number, base: number, run: number): number
+	return bit32.bxor(h, base % U32, (run * GOLDEN) % U32)
 end
-
 function internal.caseSeed(name: string, base: number, run: number): number
 	return internal.caseSeedOf(fnv1a32(name), base, run)
 end
-
 function internal.markGenerator<T>(fn: Generator<T>): Generator<T>
-	GENERATOR_MARKS[fn] = true
+	GEN_MARKS[fn] = true
 	return fn
 end
+function internal.isGenerator(v: any): boolean return type(v) == "function" and GEN_MARKS[v] == true end
 
-function internal.isGenerator(value: any): boolean return type(value) == "function" and GENERATOR_MARKS[value] == true end
+function internal.checkIntRange(api: string, lo: any, hi: any)
+	rng.checkRange(api, lo, hi, true)
+	local l, h = lo :: number, hi :: number
+	local ok = if l >= 0 or h <= 0 then (h - l) <= U53_MAX else (-l - 1) <= U53_MAX and h <= U53_MAX
+	if not ok then failOut(`{api}: integer range [{l}, {h}] exceeds encodable u53 tape bound (2^53 - 1)`) end
+end
+
+local function checkBounds(api: string, min: number?, max: number?): (number, number?)
+	if min ~= nil and (type(min) ~= "number" or min ~= min or min < 0 or min ~= math.floor(min)) then
+		failOut(`{api}: expected integer min >= 0, got {tostring(min)}`)
+	end
+	if max ~= nil and (type(max) ~= "number" or max ~= max or max < 0 or max ~= math.floor(max)) then
+		failOut(`{api}: expected integer max >= 0, got {tostring(max)}`)
+	end
+	local low = min or 0
+	if max ~= nil and low > max then failOut(`{api}: min > max`) end
+	return low, max
+end
+internal.checkBounds = checkBounds
 
 local function nextU32(self: GenImpl): number
-	local state = self._s
-	state.rng = xorshift32(state.rng)
-	return state.rng
+	local s = self._s
+	s.rng = xorshift32(s.rng)
+	return s.rng
 end
-
-local function uniform(self: GenImpl, range: number): number
-	local u = nextU32(self)
-	if range < U32 - 1 then
-		return u % (range + 1)
-	elseif range < U32 then
-		return math.floor(u / U32 * (range + 1))
-	end
-	local wide = (u % U21) * U32 + nextU32(self) - 1
-	return if range < U53 then wide % (range + 1) else math.floor(wide / U53 * (range + 1))
-end
-
-local function drawUniform(self: GenImpl, range: number): number
-	local state = self._s
-	local pos = #state.out + 1
-	local forced = state.forced
-	local value = if forced ~= nil then math.clamp(forced[pos] or 0, 0, range) else uniform(self, range)
-	state.out[pos], state.ranges[pos] = value, range
-	return value
-end
-
---- Records a zero-range padding slot (`0..0`) so fixed-width tagged generators preserve tape alignment without inflating exhaustive enumeration.
-function internal.drawZero(g: GenContext): number
-	local state = (g :: GenImpl)._s
-	local pos = #state.out + 1
-	state.out[pos], state.ranges[pos] = 0, 0
-	return 0
-end
-
---- Draws a tag in `0..maxTag` where `0` is chosen with probability `1 - probNonZero` and `1..maxTag` uniformly with probability `probNonZero`.
-function internal.drawTag(g: GenContext, maxTag: number, probNonZero: number): number
-	local self = g :: GenImpl
-	local state = self._s
-	local pos = #state.out + 1
-	if maxTag <= 0 then
-		state.out[pos], state.ranges[pos] = 0, 0
-		return 0
-	end
-	local forced = state.forced
-	local value: number
-	if forced ~= nil then
-		value = math.clamp(forced[pos] or 0, 0, maxTag)
-	else
-		local roll = nextU32(self) / U32
-		value = if roll < probNonZero then 1 + uniform(self, maxTag - 1) else 0
-	end
-	state.out[pos], state.ranges[pos] = value, maxTag
-	return value
-end
-
-function internal.intDrawWidth(low: number, high: number): number return if low < 0 and high > 0 then 2 else 1 end
-
-function internal.floatDrawWidth(low: number, high: number): number
-	if low == high then return 0 end
-	return if low < 0 and high > 0 then 2 else 1
-end
-
-local function checkGen(api: string, gen: any)
-	if type(gen) ~= "function" then
-		error(`{api}: expected a generator (a function (g) -> value), got {util.typeof(gen)}`, util.outside())
-	end
-end
-
-local function recordedDraw<T>(self: GenImpl, label: string, body: () -> T): T
-	local state = self._s
-	local isTop = state.drawDepth == 0
-	state.drawDepth += 1
-	local ok, val = pcall(body :: () -> any)
-	state.drawDepth -= 1
-	if not ok then error(val, 0) end
-	if isTop then
-		local autoList: { string }
-		if state.autoDraws == nil then
-			autoList = {}
-			state.autoDraws = autoList
-		else
-			autoList = state.autoDraws
-		end
-		if #autoList < 32 then table.insert(autoList, `draw #{#autoList + 1} ({label}): {format.repr(val)}`) end
-	end
+local function pushDraw(s: GenState, val: number, range: number): number
+	local pos = #s.out + 1
+	s.out[pos], s.ranges[pos] = val, range
 	return val
 end
-
-local GenMethods = {}
-
-function GenMethods.draw<T>(self: GenImpl, gen: Generator<T>): T
-	checkGen("g:draw", gen)
-	if not self._s.recordDraws then return gen(self) end
-	return recordedDraw(self, "draw", function(): T return gen(self) end)
+local function uniformU16(self: GenImpl): number
+	while true do
+		local u = nextU32(self) - 1
+		if u < U16_LIMIT then return u % U16 end
+	end
+end
+local function uniform(self: GenImpl, range: number): number
+	if range <= 0 then return 0 end
+	if range < U32_MAX then
+		local span = range + 1
+		local lim = U32_MAX - (U32_MAX % span)
+		while true do
+			local u = nextU32(self) - 1
+			if u < lim then return u % span end
+		end
+	elseif range == U32_MAX then
+		return uniformU16(self) * U16 + uniformU16(self)
+	elseif range >= U53_MAX then
+		return uniform(self, U21 - 1) * U32 + uniform(self, U32_MAX)
+	end
+	local span = range + 1
+	local lim = U53 - (U53 % span)
+	while true do
+		local w = uniform(self, U21 - 1) * U32 + uniform(self, U32_MAX)
+		if w < lim then return w % span end
+	end
+end
+local function drawUniform(self: GenImpl, range: number): number
+	local s = self._s
+	return pushDraw(
+		s,
+		if s.forced ~= nil then math.clamp(s.forced[#s.out + 1] or 0, 0, range) else uniform(self, range),
+		range
+	)
 end
 
-function GenMethods.assume(self: GenImpl, cond: any, why: string?)
-	if cond then return end
-	local reason = if type(why) == "string" and #why > 0 then why else "assumption failed"
-	self._s.assumedOut = reason
-	error(ASSUME_REJECT, 0)
+function internal.drawZero(g: GenContext): number return pushDraw((g :: GenImpl)._s, 0, 0) end
+function internal.drawTag(g: GenContext, maxTag: number, prob: number): number
+	local self: GenImpl = g
+	local s = self._s
+	if maxTag <= 0 then return pushDraw(s, 0, 0) end
+	local v = if s.forced ~= nil
+		then math.clamp(s.forced[#s.out + 1] or 0, 0, maxTag)
+		elseif (nextU32(self) - 1) / U32_MAX < prob then 1 + uniform(self, maxTag - 1)
+		else 0
+	return pushDraw(s, v, maxTag)
+end
+function internal.intDrawWidth(lo: number, hi: number): number return if lo < 0 and hi > 0 then 2 else 1 end
+function internal.floatDrawWidth(lo: number, hi: number): number
+	return if lo == hi then 0 elseif lo < 0 and hi > 0 then 2 else 1
 end
 
+local function checkGen(api: string, g: any)
+	if type(g) ~= "function" then
+		failOut(`{api}: expected a generator (a function (g) -> value), got {util.typeof(g)}`)
+	end
+end
+local function prevFloat(x: number): number
+	if x == 0 then return -SUBNORMAL_MIN end
+	local m, e = math.frexp(math.abs(x))
+	return x - math.max(math.ldexp(1, if x > 0 and m == 0.5 then e - 54 else e - 53), SUBNORMAL_MIN)
+end
 local function rawBool(self: GenImpl, p: number?): boolean
-	local chance = p or 0.5
-	local state = self._s
-	local pos = #state.out + 1
-	local forced = state.forced
+	local chance, s = p or 0.5, self._s
 	if chance <= 0 or chance >= 1 then
-		if forced == nil then nextU32(self) end
-		state.out[pos], state.ranges[pos] = 0, 0
+		if s.forced == nil then nextU32(self) end
+		pushDraw(s, 0, 0)
 		return chance >= 1
 	end
-	local value = if forced ~= nil
-		then math.clamp(forced[pos] or 0, 0, 1)
-		elseif nextU32(self) / U32 < chance then 1
+	local v = if s.forced ~= nil
+		then math.clamp(s.forced[#s.out + 1] or 0, 0, 1)
+		elseif (nextU32(self) - 1) / U32_MAX < chance then 1
 		else 0
-	state.out[pos], state.ranges[pos] = value, 1
-	return value == 1
+	return pushDraw(s, v, 1) == 1
 end
 
 function internal.drawInt(g: GenContext, lo: number, hi: number): number
-	local self = g :: GenImpl
+	local self: GenImpl = g
 	if lo >= 0 then
 		return lo + drawUniform(self, hi - lo)
 	elseif hi <= 0 then
@@ -277,367 +217,278 @@ function internal.drawInt(g: GenContext, lo: number, hi: number): number
 	end
 	local span = hi - lo + 1
 	local pNeg = if span == math.huge then (-lo / hi) / (1 + (-lo / hi)) else -lo / span
-	if rawBool(self, pNeg) then return -(1 + drawUniform(self, -lo - 1)) end
-	return drawUniform(self, hi)
+	return if rawBool(self, pNeg) then -(1 + drawUniform(self, -lo - 1)) else drawUniform(self, hi)
 end
 
-function GenMethods.int(self: GenImpl, lo: number, hi: number): number
-	internal.checkRange("g:int", lo, hi, true)
-	if not self._s.recordDraws then return internal.drawInt(self, lo, hi) end
-	return recordedDraw(self, "int", function(): number return internal.drawInt(self, lo, hi) end)
-end
-
-function GenMethods.bool(self: GenImpl, p: number?): boolean
-	if not self._s.recordDraws then return rawBool(self, p) end
-	return recordedDraw(self, "bool", function(): boolean return rawBool(self, p) end)
-end
-
-function GenMethods.pick(self: GenImpl, items: { any }): any
-	if #items == 0 then error("g:pick: empty array", util.outside()) end
-	if not self._s.recordDraws then return items[1 + drawUniform(self, #items - 1)] end
-	return recordedDraw(self, "pick", function(): any return items[1 + drawUniform(self, #items - 1)] end)
+function internal.drawFloat(g: GenContext, low: number, high: number): number
+	local self: GenImpl = g
+	if low == high then return if low == 0 then 0 else low end
+	local orig = math.clamp(0, low, high)
+	local up, down, steps = high - orig, orig - low, if self._s.exhaustive then math.max(self.size, 1) else U32_MAX
+	local function negFrac(off: number): number
+		local v = -((off + 1) / (steps + 1)) * down
+		return if v >= 0 then math.max(low, -SUBNORMAL_MIN) else math.max(low, v)
+	end
+	local function posFrac(base: number, off: number): number
+		if off == 0 then return if base == 0 then 0 else base end
+		local v = base + (off / (steps + 1)) * up
+		return if v >= high then math.max(base, prevFloat(high)) else v
+	end
+	if up <= 0 then
+		local off = drawUniform(self, steps)
+		return if orig == 0 then negFrac(off) elseif off == 0 then orig else orig - (off / steps) * down
+	elseif down <= 0 then
+		return posFrac(orig, drawUniform(self, steps))
+	end
+	local below, off = rawBool(self, 1 / (1 + up / down)), drawUniform(self, steps)
+	return if below then negFrac(off) else posFrac(0, off)
 end
 
 local function rawWeighted(self: GenImpl, items: { { any } }): any
 	local count, total = 0, 0
-	for _, entry in items do
-		local weight = entry[1] :: number
-		if weight > 0 then
-			count += 1
-			total += weight
+	for _, e in items do
+		local w = e[1] :: number
+		if w > 0 then
+			count, total = count + 1, total + w
 		end
 	end
-	if count == 0 then error("g:weighted: no item with a positive weight", util.outside()) end
-	local state = self._s
-	local pos, range = #state.out + 1, count - 1
-	local forced = state.forced
-	if forced ~= nil then
-		local offset = math.clamp(forced[pos] or 0, 0, range)
-		state.out[pos], state.ranges[pos] = offset, range
-		local target, seen = offset + 1, 0
-		for _, entry in items do
-			if (entry[1] :: number) > 0 then
+	if count == 0 then failOut("g:weighted: no item with a positive weight") end
+	local s, range = self._s, count - 1
+	if s.forced ~= nil then
+		local off, seen = pushDraw(s, math.clamp(s.forced[#s.out + 1] or 0, 0, range), range), 0
+		for _, e in items do
+			if (e[1] :: number) > 0 then
 				seen += 1
-				if seen == target then return entry[2] end
+				if seen == off + 1 then return e[2] end
 			end
 		end
 		return nil
 	end
-	local roll, liveIndex = nextU32(self) / U32 * total, 0
-	local offset, chosen: any = range, nil
-	for _, entry in items do
-		local weight = entry[1] :: number
-		if weight > 0 then
-			chosen = entry[2]
-			roll -= weight
+	local roll, idx, off, chosen: any = (nextU32(self) - 1) / U32_MAX * total, 0, range, nil
+	for _, e in items do
+		local w = e[1] :: number
+		if w > 0 then
+			chosen, roll = e[2], roll - w
 			if roll < 0 then
-				offset = liveIndex
+				off = idx
 				break
 			end
-			liveIndex += 1
+			idx += 1
 		end
 	end
-	state.out[pos], state.ranges[pos] = offset, range
+	pushDraw(s, off, range)
 	return chosen
 end
 
-function GenMethods.weighted(self: GenImpl, items: { { any } }): any
-	if not self._s.recordDraws then return rawWeighted(self, items) end
-	return recordedDraw(self, "weighted", function(): any return rawWeighted(self, items) end)
-end
-
-local function rawList(self: GenImpl, gen: Generator<any>, min: number?, max: number?): { any }
-	local state = self._s
-	state.lists += 1
-	local list = state.lists
-	local low = min or 0
-	local high = max or self.size
-	if state.exhaustive then high = math.min(high, self.size) end
-	high = math.max(high, low)
-	local target: number? = nil
-	local items = {}
-	for index = 1, high do
-		local start = #state.out + 1
-		if index > low then
-			local forced = state.forced
-			local more
-			if forced ~= nil then
-				more = math.clamp(forced[start] or 0, 0, 1)
+local function rawList(self: GenImpl, gen: Generator<any>, min: number?, max: number?, api: string?): { any }
+	local low, maxVal = checkBounds(api or "g:list", min, max)
+	local s = self._s
+	s.lists += 1
+	local listId = s.lists
+	local high = math.max(if s.exhaustive then math.min(maxVal or self.size, self.size) else (maxVal or self.size), low)
+	local target: number?, items = nil, {}
+	for idx = 1, high do
+		local start = #s.out + 1
+		if idx > low then
+			local more: number
+			if s.forced ~= nil then
+				more = math.clamp(s.forced[start] or 0, 0, 1)
 			else
-				if target == nil then target = low + uniform(self, high - low) end
-				more = if index <= (target :: number) then 1 else 0
+				target = target or (low + uniform(self, high - low))
+				more = if idx <= (target :: number) then 1 else 0
 			end
-			state.out[start], state.ranges[start] = more, 1
-			if more == 0 then break end
+			if pushDraw(s, more, 1) == 0 then break end
 		end
 		local item = gen(self)
 		if item == STOP_LIST then break end
-		items[index] = item
-		if index > low then table.insert(state.spans, { start = start, stop = #state.out, list = list }) end
+		items[idx] = item
+		if idx > low then s.spans[#s.spans + 1] = { start = start, stop = #s.out, list = listId } end
 	end
 	return items
 end
 
-function GenMethods.list(self: GenImpl, gen: Generator<any>, min: number?, max: number?): { any }
-	checkGen("g:list", gen)
-	if not self._s.recordDraws then return rawList(self, gen, min, max) end
-	return recordedDraw(self, "list", function(): { any } return rawList(self, gen, min, max) end)
-end
-
-function GenMethods.note(self: GenImpl, fmt: string | (() -> string), ...: any)
-	local notes: { NoteEntry } = self._s.notes
-	if type(fmt) == "function" then
-		table.insert(notes, fmt)
-	else
-		local msg: string = if select("#", ...) > 0 then string.format(fmt, ...) else fmt
-		table.insert(notes, msg)
-	end
-end
-
---- Draws a float in `[low, high)` (or `[low, high]` when `high < 0`), anchored at `origin = clamp(0, low, high)` so shrinking moves monotonically toward `0` (or the nearer bound).
-function internal.drawFloat(g: GenContext, low: number, high: number): number
-	local self = g :: GenImpl
-	local origin = math.clamp(0, low, high)
-	local up, down = high - origin, origin - low
-	if up <= 0 and down <= 0 then return if low == 0 then 0 else low end
-	local steps = if self._s.exhaustive then math.max(self.size, 1) else FLOAT_STEPS
-	if up <= 0 then
-		local offset = drawUniform(self, steps)
-		if offset == 0 then return if origin == 0 then 0 else origin end
-		local denom = if origin == 0 then steps + 1 else steps
-		return origin - (offset / denom) * down
-	elseif down <= 0 then
-		local offset = drawUniform(self, steps)
-		if offset == 0 then return if origin == 0 then 0 else origin end
-		return origin + (offset / (steps + 1)) * up
-	end
-	local below = rawBool(self, 1 / (1 + up / down))
-	local offset = drawUniform(self, steps)
-	if below then return origin - ((offset + 1) / (steps + 1)) * down end
-	if offset == 0 then return 0 end
-	return origin + (offset / (steps + 1)) * up
-end
-
-function GenMethods.float(self: GenImpl, lo: number?, hi: number?): number
-	local low, high = if lo == nil then 0 else lo, if hi == nil then 1 else hi
-	internal.checkRange("g:float", low, high, false)
-	if not self._s.recordDraws then return internal.drawFloat(self, low, high) end
-	return recordedDraw(self, "float", function(): number return internal.drawFloat(self, low, high) end)
-end
-
-local DEFAULT_OPTIONAL_WEIGHTS: { { any } } = { { 1, false }, { 1, true } }
-
-function GenMethods.optional(self: GenImpl, gen: Generator<any>, absent: number?, present: number?): any
-	checkGen("g:optional", gen)
-	local weights: { { any } } = if absent == nil and present == nil
-		then DEFAULT_OPTIONAL_WEIGHTS
-		else { { absent or 1, false }, { present or 1, true } }
-	if not self._s.recordDraws then return if rawWeighted(self, weights) then gen(self) else nil end
-	return recordedDraw(
-		self,
-		"optional",
-		function(): any return if rawWeighted(self, weights) then gen(self) else nil end
-	)
-end
-
-local function rawTuple(self: GenImpl, first: any, rest: { Generator<any> }, restCount: number): { any }
-	if type(first) == "table" then
-		local gens = first :: { Generator<any> }
-		local values = table.create(#gens)
-		for index, each in gens do
-			checkGen("g:tuple", each)
-			values[index] = each(self)
-		end
-		return values
-	end
-	local count = restCount + 1
-	local values = table.create(count)
-	checkGen("g:tuple", first)
-	values[1] = (first :: Generator<any>)(self)
-	for index = 1, restCount do
-		local each = rest[index]
-		checkGen("g:tuple", each)
-		values[index + 1] = each(self)
-	end
-	return values
-end
-
-function GenMethods.tuple(self: GenImpl, first: any, ...: Generator<any>): { any }
-	if not self._s.recordDraws then
-		if type(first) == "table" then
-			local gens = first :: { Generator<any> }
-			local values = table.create(#gens)
-			for index, each in gens do
-				checkGen("g:tuple", each)
-				values[index] = each(self)
-			end
-			return values
-		end
-		local count = select("#", ...) + 1
-		local values = table.create(count)
-		checkGen("g:tuple", first)
-		values[1] = (first :: Generator<any>)(self)
-		for index = 1, count - 1 do
-			local each = select(index, ...)
-			checkGen("g:tuple", each)
-			values[index + 1] = each(self)
-		end
-		return values
-	end
-	local rest = { ... }
-	local restCount = select("#", ...)
-	return recordedDraw(self, "tuple", function(): { any } return rawTuple(self, first, rest, restCount) end)
-end
-
-local function rawRecord(self: GenImpl, shape: { [string]: any }): { [string]: any }
-	local keys = {}
-	for key in next, shape do
-		table.insert(keys, key)
-	end
-	table.sort(keys)
-	local value = {}
-	for _, key in keys do
-		local field: any = shape[key]
-		value[key] = if type(field) == "function" then (field :: Generator<any>)(self) else field
-	end
-	return value
-end
-
-function GenMethods.record(self: GenImpl, shape: { [string]: any }): { [string]: any }
-	if not self._s.recordDraws then return rawRecord(self, shape) end
-	return recordedDraw(self, "record", function(): { [string]: any } return rawRecord(self, shape) end)
+function internal.exhaust(g: any, msg: string, level: number?): never
+	if type(g) == "table" and type(g._s) == "table" then g._s.exhausted = true end
+	error(msg, if level == nil then 2 else level)
 end
 
 local function rawDict(
 	self: GenImpl,
-	keyGen: Generator<any>,
-	valueGen: Generator<any>,
+	kG: Generator<any>,
+	vG: Generator<any>,
 	min: number?,
 	max: number?
 ): { [any]: any }
-	local out = {}
-	for _, pair in rawList(self, function(g: GenContext) return { keyGen(g), valueGen(g) } end, min, max) do
-		out[pair[1]] = pair[2]
+	local least, maxVal = checkBounds("g:dict", min, max)
+	local out: { [any]: any }, count = {}, 0
+	for _, pair in rawList(self, function(g: GenContext) return { kG(g), vG(g) } end, least, maxVal, "g:dict") do
+		local k = pair[1]
+		if k ~= nil and k == k and out[k] == nil then
+			out[k], count = pair[2], count + 1
+		end
+	end
+	if count < least then
+		local s = self._s
+		for _ = 1, math.max(least * 20, 50) do
+			if s.forced ~= nil and #s.out >= #s.forced then break end
+			local k, v = kG(self), vG(self)
+			if k ~= nil and k == k and out[k] == nil then
+				out[k], count = v, count + 1
+				if count >= least then break end
+			end
+		end
+		if count < least then internal.exhaust(self, `g:dict: could not draw {least} unique keys`, 2) end
 	end
 	return out
 end
 
-function GenMethods.dict(
-	self: GenImpl,
-	keyGen: Generator<any>,
-	valueGen: Generator<any>,
-	min: number?,
-	max: number?
-): { [any]: any }
-	checkGen("g:dict", keyGen)
-	checkGen("g:dict", valueGen)
-	if not self._s.recordDraws then return rawDict(self, keyGen, valueGen, min, max) end
-	return recordedDraw(self, "dict", function(): { [any]: any } return rawDict(self, keyGen, valueGen, min, max) end)
-end
-
-local function rawString(self: GenImpl, charset: (string | Generator<string>)?, min: number?, max: number?): string
-	local each: Generator<string>
-	if type(charset) == "function" then
-		each = charset
-	else
-		local chars: string = if charset == nil then internal.CHARACTERS else charset
-		if #chars == 0 then error("g:string: an empty charset", util.outside()) end
-		local count = #chars
-		each = function(g: any): string
-			local index = 1 + drawUniform(g, count - 1)
-			return string.sub(chars, index, index)
+local DEFAULT_OPT_W: { { any } } = { { 1, false }, { 1, true } }
+local function wrapDraw(label: string, fn: (GenImpl, ...any) -> any): any
+	return function(self: GenImpl, ...: any): any
+		local s = self._s
+		if not s.recordDraws then return fn(self, ...) end
+		local isTop = s.drawDepth == 0
+		s.drawDepth += 1
+		local ok, val = pcall(fn, self, ...)
+		s.drawDepth -= 1
+		if not ok then error(val, 0) end
+		if isTop then
+			local list = s.autoDraws or {}
+			s.autoDraws = list
+			if #list < 32 then list[#list + 1] = `draw #{#list + 1} ({label}): {format.repr(val)}` end
 		end
+		return val
 	end
-	return table.concat(rawList(self, each, min, max))
 end
 
-function GenMethods.string(self: GenImpl, charset: (string | Generator<string>)?, min: number?, max: number?): string
-	if not self._s.recordDraws then return rawString(self, charset, min, max) end
-	return recordedDraw(self, "string", function(): string return rawString(self, charset, min, max) end)
-end
+local GenMethods: { [string]: any } = {
+	draw = wrapDraw("draw", function(s, g)
+		checkGen("g:draw", g)
+		return g(s)
+	end),
+	int = wrapDraw("int", function(s, lo, hi)
+		internal.checkIntRange("g:int", lo, hi)
+		return internal.drawInt(s, lo, hi)
+	end),
+	float = wrapDraw("float", function(s, lo, hi)
+		local l, h = if lo == nil then 0 else lo, if hi == nil then 1 else hi
+		internal.checkRange("g:float", l, h, false)
+		return internal.drawFloat(s, l, h)
+	end),
+	bool = wrapDraw("bool", rawBool),
+	pick = wrapDraw("pick", function(s, items)
+		if #items == 0 then failOut("g:pick: empty array") end
+		return items[1 + drawUniform(s, #items - 1)]
+	end),
+	weighted = wrapDraw("weighted", rawWeighted),
+	optional = wrapDraw("optional", function(s, g, a, p)
+		checkGen("g:optional", g)
+		return if rawWeighted(
+				s,
+				if a == nil and p == nil
+					then DEFAULT_OPT_W
+					else { { (a or 1) :: any, false }, { (p or 1) :: any, true } }
+			)
+			then g(s)
+			else nil
+	end),
+	list = wrapDraw("list", function(s, g, min, max)
+		checkGen("g:list", g)
+		return rawList(s, g, min, max, "g:list")
+	end),
+	tuple = wrapDraw("tuple", function(s, first, ...)
+		local gens: { any } = if type(first) == "table" then first else { first, ... }
+		local vals = table.create(#gens)
+		for i, each in gens do
+			checkGen("g:tuple", each)
+			vals[i] = (each :: any)(s)
+		end
+		return vals
+	end),
+	record = wrapDraw("record", function(s, shape)
+		local val = {}
+		for _, k in util.sortedKeys(shape) do
+			local f: any = shape[k]
+			val[k] = if type(f) == "function" then (f :: any)(s) else f
+		end
+		return val
+	end),
+	dict = wrapDraw("dict", function(s, kG, vG, min, max)
+		checkGen("g:dict", kG)
+		checkGen("g:dict", vG)
+		return rawDict(s, kG, vG, min, max)
+	end),
+	string = wrapDraw("string", function(s, charset, min, max)
+		local each: Generator<string>
+		if type(charset) == "function" then
+			each = charset
+		else
+			local chars: string = if charset == nil then internal.CHARACTERS else charset
+			if #chars == 0 then failOut("g:string: an empty charset") end
+			local n = #chars
+			each = function(g: any): string
+				local i = 1 + drawUniform(g, n - 1)
+				return string.sub(chars, i, i)
+			end
+		end
+		return table.concat(rawList(s, each, min, max, "g:string"))
+	end),
+	bytes = wrapDraw("bytes", function(s, min, max)
+		local least, maxVal = checkBounds("g:bytes", min, max)
+		local oct = rawList(s, function(g: any) return drawUniform(g, 255) end, least, maxVal, "g:bytes")
+		local b = buffer.create(#oct)
+		for i, byte in oct do
+			buffer.writeu8(b, i - 1, byte)
+		end
+		return b
+	end),
+}
 
-local function rawBytes(self: GenImpl, min: number?, max: number?): buffer
-	local least = min or 0
-	if max ~= nil and least > max then error("g:bytes: min > max", util.outside()) end
-	local octets = rawList(self, function(g: any) return drawUniform(g, 255) end, least, max)
-	local b = buffer.create(#octets)
-	for index, byte in octets do
-		buffer.writeu8(b, index - 1, byte)
-	end
-	return b
+function GenMethods.assume(self: GenImpl, cond: any, why: string?)
+	if cond then return end
+	self._s.assumedOut = if type(why) == "string" and #why > 0 then why else "assumption failed"
+	error(ASSUME_REJECT, 0)
 end
-
-function GenMethods.bytes(self: GenImpl, min: number?, max: number?): buffer
-	if not self._s.recordDraws then return rawBytes(self, min, max) end
-	return recordedDraw(self, "bytes", function(): buffer return rawBytes(self, min, max) end)
+function GenMethods.note(self: GenImpl, fmt: string | (() -> string), ...: any)
+	self._s.notes[#self._s.notes + 1] = if type(fmt) == "function"
+		then fmt
+		elseif select("#", ...) > 0 then string.format(fmt, ...)
+		else fmt
 end
-
 function GenMethods.target(self: GenImpl, score: number, label: string?)
 	if type(score) ~= "number" or score ~= score then return end
 	if label ~= nil and type(label) ~= "string" then
-		error(`g:target: expected string label or nil, got {util.typeof(label)}`, util.outside())
+		failOut(`g:target: expected string label or nil, got {util.typeof(label)}`)
 	end
-	local key = if label ~= nil then label else "_default"
-	local state = self._s
-	local targets = state.targets
-	local tMap: { [string]: number }
-	if targets == nil then
-		tMap = {}
-		state.targets = tMap
-	else
-		tMap = targets
-	end
-	local prev = tMap[key]
-	if prev == nil or score > prev then tMap[key] = score end
+	local k, m = label or "_default", self._s.targets or {}
+	self._s.targets = m
+	if m[k] == nil or score > m[k] then m[k] = score end
 end
-
 function GenMethods.classify(self: GenImpl, cond: boolean, label: string)
 	if type(label) ~= "string" or #label == 0 then
-		error(`g:classify: expected non-empty string label, got {util.typeof(label)}`, util.outside())
+		failOut(`g:classify: expected non-empty string label, got {util.typeof(label)}`)
 	end
-	local state = self._s
-	local classified = state.classified
-	local cMap: { [string]: boolean }
-	if classified == nil then
-		cMap = {}
-		state.classified = cMap
-	else
-		cMap = classified
-	end
-	local hit = if cond then true else false
-	cMap[label] = (cMap[label] == true) or hit
+	local m = self._s.classified or {}
+	self._s.classified, m[label] = m, (m[label] == true) or (if cond then true else false)
 end
-
 function GenMethods.cover(self: GenImpl, minPct: number, cond: boolean, label: string)
 	if type(minPct) ~= "number" or minPct ~= minPct or minPct < 0 or minPct > 100 then
-		error(`g:cover: expected minPct in [0, 100], got {format.repr(minPct)}`, util.outside())
+		failOut(`g:cover: expected minPct in [0, 100], got {format.repr(minPct)}`)
 	end
 	if type(label) ~= "string" or #label == 0 then
-		error(`g:cover: expected non-empty string label, got {util.typeof(label)}`, util.outside())
+		failOut(`g:cover: expected non-empty string label, got {util.typeof(label)}`)
 	end
-	local state = self._s
-	local covers = state.covers
-	local covMap: { [string]: CoverEntry }
-	if covers == nil then
-		covMap = {}
-		state.covers = covMap
+	local m, hit = self._s.covers or {}, if cond then true else false
+	self._s.covers = m
+	if m[label] == nil then
+		m[label] = { minPct = minPct, hit = hit }
 	else
-		covMap = covers
-	end
-	local hit = if cond then true else false
-	local existing = covMap[label]
-	if existing == nil then
-		covMap[label] = { minPct = minPct, hit = hit }
-	else
-		existing.minPct = math.max(existing.minPct, minPct)
-		existing.hit = existing.hit or hit
+		m[label].minPct, m[label].hit = math.max(m[label].minPct, minPct), m[label].hit or hit
 	end
 end
 
 local GenMeta = { __index = GenMethods }
-
-function internal.isGen(value: any): boolean return type(value) == "table" and getmetatable(value) == GenMeta end
-
+function internal.isGen(v: any): boolean return type(v) == "table" and getmetatable(v) == GenMeta end
 function internal.newGen(
 	seed: number,
 	size: number,
@@ -645,59 +496,48 @@ function internal.newGen(
 	exhaustive: boolean,
 	recordDraws: boolean?
 ): GenImpl
-	local state = rng.new(seed).state
+	local st = rng.new(seed).state
 	for _ = 1, 4 do
-		state = xorshift32(state)
+		st = xorshift32(st)
 	end
-	local genState: GenState = {
-		forced = forced,
-		rng = state,
-		out = {},
-		ranges = {},
-		spans = {},
-		lists = 0,
-		hints = {},
-		notes = {},
+	return setmetatable({
+		size = size,
+		seed = seed,
 		exhaustive = exhaustive,
-		vacuous = nil,
-		assumedOut = nil,
-		exhausted = false,
-		recordDraws = recordDraws == true,
-		drawDepth = 0,
-		autoDraws = nil,
-	}
-	return setmetatable({ size = size, seed = seed, exhaustive = exhaustive, _s = genState }, GenMeta) :: any
+		_s = {
+			forced = forced,
+			rng = st,
+			out = {},
+			ranges = {},
+			spans = {},
+			lists = 0,
+			hints = {},
+			notes = {},
+			exhaustive = exhaustive,
+			exhausted = false,
+			recordDraws = recordDraws == true,
+			drawDepth = 0,
+		},
+	}, GenMeta) :: any
 end
-
 function internal.gen(seed: number?, size: number?, tape: { number }?): GenContext
-	return internal.newGen(if seed ~= nil then seed else DEFAULT_BASE, size or 40, tape, false, false)
+	return internal.newGen(seed or DEFAULT_BASE, size or 40, tape, false, false)
 end
-
-function internal.exhaust(g: any, msg: string, level: number?): never
-	if type(g) == "table" and type((g :: any)._s) == "table" then (g :: GenImpl)._s.exhausted = true end
-	error(msg, if level == nil then 2 else level)
-end
-
 function internal.tape(g: GenContext): { number } return table.clone((g :: GenImpl)._s.out) end
-
 function internal.mark(g: GenContext): number return #(g :: GenImpl)._s.out + 1 end
-
 function internal.hint(g: GenContext, first: number, last: number, draws: { number })
-	table.insert((g :: GenImpl)._s.hints, { first = first, last = last, draws = table.clone(draws) })
+	(g :: GenImpl)._s.hints[#(g :: GenImpl)._s.hints + 1] = { first = first, last = last, draws = table.clone(draws) }
 end
-
 function internal.vacuous(g: GenContext, why: string?) (g :: GenImpl)._s.vacuous = if why ~= nil then why else true end
-
 function internal.autoDraws(g: GenContext): { string } return (g :: GenImpl)._s.autoDraws or {} end
-
 function internal.tapeText(tape: { number }): string
 	local parts = {}
-	for index, value in tape do
-		if index > 64 then
-			table.insert(parts, `… {#tape - 64} more`)
+	for i, v in tape do
+		if i > 64 then
+			parts[#parts + 1] = `… {#tape - 64} more`
 			break
 		end
-		table.insert(parts, tostring(value))
+		parts[#parts + 1] = tostring(v)
 	end
 	return "{ " .. table.concat(parts, ", ") .. " }"
 end

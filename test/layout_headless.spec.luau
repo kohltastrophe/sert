@@ -417,9 +417,11 @@ describe("sert.roblox.Layout: noOverlap, noTextOverflow, minTouchTarget, aligned
 			Layout.within(clippedChild :: any, outer :: any, { left = 10, top = 10, right = 10, bottom = 10 })
 			Layout.within(clippedChild :: any, sg :: any, 5)
 
-			-- Fully clipped out (`maxX <= minX`) returns `nil` from `clippedBounds` and falls back to `aabbOf` in `within`,
-			-- catching the runaway off-panel coordinates!
+			-- Fully clipped out (`maxX <= minX`) stays monotonic with partial clipping (0 visible pixels remain inside `outer`),
+			-- whereas an unclipped runaway child fails `Layout.within`!
 			clippedChild.Position = e.UDim2.fromOffset(250, 10)
+			Layout.within(clippedChild :: any, outer :: any, 4)
+			innerClip.ClipsDescendants = false
 			sert.throws(function() Layout.within(clippedChild :: any, outer :: any, 4) end, "Layout.within failed")
 			outer:Destroy()
 

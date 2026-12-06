@@ -1,9 +1,7 @@
 --!strict
--- First-class asymmetric matchers (`any`, `subset`, `within`, `matching`, `exact`) composable inside `sert.eq`, `sert.ne`, `sert.equals`, `sert.contains`, and `sert.calledWith`.
-
+-- First-class asymmetric matchers (`any`, `subset`, `within`, `matching`, `exact`).
 local format = require("./format")
 local util = require("./util")
-
 local repr = format.repr
 
 export type Matcher = {
@@ -13,366 +11,298 @@ export type Matcher = {
 	check: (actual: any, path: { any }) -> (boolean, { any }?, string?),
 }
 
-local MATCHER_MT = table.freeze({
-	__sertMatcher = true,
-	__tostring = function(self: any): string return self.description end,
-})
-
+local MATCHER_MT =
+	table.freeze({ __sertMatcher = true, __tostring = function(s: any): string return s.description end })
 local match = {}
+local function failOut(m: string): never error(m, util.outside()) end
+local function failAt(p: { any }, why: string?): (boolean, { any }?, string?) return false, table.clone(p), why end
 
---- Returns `true` when `value` is an asymmetric `Matcher` constructed by `sert.any`, `sert.subset`, `sert.within`, `sert.matching`, or `sert.exact`.
-function match.isMatcher(value: any): boolean return type(value) == "table" and getmetatable(value) == MATCHER_MT end
-
+function match.isMatcher(v: any): boolean return type(v) == "table" and getmetatable(v) == MATCHER_MT end
 local function makeMatcher(
 	kind: string,
-	description: string,
-	check: (actual: any, path: { any }) -> (boolean, { any }?, string?),
+	desc: string,
+	check: (any, { any }, { [any]: { [any]: number } }?) -> (boolean, { any }?, string?),
 	partial: { [any]: any }?
 ): Matcher
-	local m: { [string]: any } = {
+	return table.freeze(setmetatable({
 		kind = kind,
-		description = description,
-		matches = function(actual: any): boolean
-			local ok = check(actual, {})
-			return ok
-		end,
+		description = desc,
 		check = check,
 		_partial = partial,
-	}
-	setmetatable(m, MATCHER_MT :: any)
-	table.freeze(m)
-	return (m :: any) :: Matcher
+		matches = function(a: any): boolean return (check(a, {}, nil)) end,
+	}, MATCHER_MT :: any)) :: any
 end
-
-local function nearComponents(value: any): (string, { { any } }?)
-	if util.typeof(value) == "number" then return "number", { { "", value } } end
-	return format.datatypeComponents(value)
+local function nearComponents(v: any): (string, { { any } }?)
+	if util.typeof(v) == "number" then return "number", { { "", v } } end
+	return format.datatypeComponents(v)
 end
-
---- Formats numeric or Roblox datatype components for near/within failure messages.
-function match.describeNear(value: any): string
-	local kind, parts = nearComponents(value)
-	if kind == "number" or parts == nil then return if kind == "number" then tostring(value) else repr(value) end
+function match.describeNear(v: any): string
+	local k, parts = nearComponents(v)
+	if k == "number" or parts == nil then return if k == "number" then tostring(v) else repr(v) end
 	local shown = table.create(#parts)
-	for index, part in parts do
-		shown[index] = tostring(part[2])
+	for i, part in parts do
+		shown[i] = tostring(part[2])
 	end
-	return `{kind}({table.concat(shown, ", ")})`
+	return `{k}({table.concat(shown, ", ")})`
 end
 
---- Checks component-wise numeric/datatype proximity within `eps`, returning `(pass, usageError, detail)`.
-function match.nearCheck(value: any, expected: any, eps: number): (boolean, string?, string?)
+function match.nearCheck(v: any, expected: any, eps: number): (boolean, string?, string?)
 	if type(eps) ~= "number" or eps ~= eps or eps < 0 then
 		return false, `tolerance must be a non-negative number, got {repr(eps)}`, nil
 	end
-	local expectedKind, want = nearComponents(expected)
-	if want == nil then return false, `expected a number or numeric Roblox datatype, got {expectedKind}`, nil end
-	local kind, got = nearComponents(value)
-	if kind ~= expectedKind or got == nil or #got ~= #want then
-		return false, nil, `type mismatch: expected {expectedKind}, got {kind}`
+	local expKind, want = nearComponents(expected)
+	if want == nil then return false, `expected a number or numeric Roblox datatype, got {expKind}`, nil end
+	local kind, got = nearComponents(v)
+	if kind ~= expKind or got == nil or #got ~= #want then
+		return false, nil, `type mismatch: expected {expKind}, got {kind}`
 	end
-	if #want == 1 then
-		local gotVal, wantVal = got[1][2] :: number, want[1][2] :: number
-		local delta = math.abs(gotVal - wantVal)
-		if not (delta <= eps) then
-			if gotVal ~= gotVal or wantVal ~= wantVal then return false, nil, "non-finite component (nan)" end
-			return false, nil, `|actual - expected| = {format.snapNum(delta)} > {format.snapNum(eps)}`
-		end
-		return true, nil, nil
-	end
-	local mismatches: { string } = {}
-	for index, pair in want do
-		local delta = math.abs((got[index][2] :: number) - (pair[2] :: number))
-		-- `not (... <= eps)` rejects NaN components cleanly.
-		if not (delta <= eps) then
-			if #mismatches < 4 then
-				local cname = pair[1] :: string
-				if delta ~= delta then
-					table.insert(mismatches, `{cname}: nan`)
+	local mis: { string } = {}
+	for i, pair in want do
+		local gV, wV = got[i][2] :: number, pair[2] :: number
+		if gV ~= wV then
+			local d = math.abs(gV - wV)
+			if not (d <= eps) then
+				if #want == 1 then
+					return false,
+						nil,
+						if gV ~= gV or wV ~= wV
+							then "non-finite component (nan)"
+							else `|actual - expected| = {format.snapNum(d)} > {format.snapNum(eps)}`
+				elseif #mis < 4 then
+					mis[#mis + 1] = if d ~= d
+						then `{pair[1]}: nan`
+						else `{pair[1]}: |Δ|={format.snapNum(d)} > {format.snapNum(eps)}`
 				else
-					table.insert(mismatches, `{cname}: |Δ|={format.snapNum(delta)} > {format.snapNum(eps)}`)
+					mis[#mis + 1] = "…"
+					break
 				end
-			elseif #mismatches == 4 then
-				table.insert(mismatches, "…")
-				break
 			end
 		end
 	end
-	if #mismatches > 0 then return false, nil, table.concat(mismatches, ", ") end
-	return true, nil, nil
+	return #mis == 0, nil, if #mis > 0 then table.concat(mis, ", ") else nil
 end
 
-local function isKind(actual: any, kind: string): boolean
-	if util.typeof(actual) == kind or type(actual) == kind then return true end
-	if type(actual) == "table" or type(actual) == "userdata" then
-		local okMethod, isA = pcall(function() return (actual :: any).IsA end)
-		if okMethod and type(isA) == "function" then
-			local okCall, res = pcall(isA, actual, kind)
-			return okCall and res == true
+local function isKind(a: any, kind: string): boolean
+	if util.typeof(a) == kind or type(a) == kind then return true end
+	if type(a) == "table" or type(a) == "userdata" then
+		local okM, isA = pcall(function() return (a :: any).IsA end)
+		if okM and type(isA) == "function" then
+			local okC, res = pcall(isA, a, kind)
+			return okC and res == true
 		end
 	end
 	return false
 end
 
---- Matches any non-`nil` value, any value of `typeof`/`type`/`Instance:IsA` `kindOrPred` string, or any value satisfying predicate `kindOrPred`.
-function match.any(kindOrPred: (string | ((value: any) -> boolean))?): Matcher
-	if kindOrPred == nil then
-		return makeMatcher("any", "any()", function(actual: any, path: { any }): (boolean, { any }?, string?)
-			if actual ~= nil then return true, nil, nil end
-			return false, table.clone(path), "expected non-nil value"
+function match.any(kp: (string | ((value: any) -> boolean))?): Matcher
+	if kp == nil then
+		return makeMatcher("any", "any()", function(a, p)
+			if a ~= nil then return true, nil, nil end
+			return failAt(p, "expected non-nil value")
 		end)
-	elseif type(kindOrPred) == "string" then
-		local wanted = kindOrPred
-		return makeMatcher(
-			"any",
-			string.format("any(%q)", wanted),
-			function(actual: any, path: { any }): (boolean, { any }?, string?)
-				if isKind(actual, wanted) then return true, nil, nil end
-				return false, table.clone(path), `got {util.typeof(actual)}`
-			end
-		)
-	elseif type(kindOrPred) == "function" then
-		local pred = kindOrPred
-		return makeMatcher("any", "any(<predicate>)", function(actual: any, path: { any }): (boolean, { any }?, string?)
-			local ok, res = pcall(pred, actual)
-			if not ok then return false, table.clone(path), `predicate raised: {format.errorText(res)}` end
+	elseif type(kp) == "string" then
+		return makeMatcher("any", string.format("any(%q)", kp), function(a, p)
+			if isKind(a, kp) then return true, nil, nil end
+			return failAt(p, `got {util.typeof(a)}`)
+		end)
+	elseif type(kp) == "function" then
+		return makeMatcher("any", "any(<predicate>)", function(a, p)
+			local ok, res = pcall(kp, a)
+			if not ok then return failAt(p, `predicate raised: {format.errorText(res)}`) end
 			if res ~= nil and res ~= false then return true, nil, nil end
-			return false, table.clone(path), nil
+			return failAt(p, nil)
 		end)
 	end
-	error(
-		`sert.any: expected nil, type name string, or predicate function, got {util.typeof(kindOrPred)}`,
-		util.outside()
-	)
+	return failOut(`sert.any: expected nil, type name string, or predicate function, got {util.typeof(kp)}`)
 end
 
---- Matches numbers or Roblox numeric datatypes (`Vector2`, `Vector3`, `UDim`, `UDim2`, `Color3`, `CFrame`, `Rect`, `NumberRange`) within `eps` (default `1e-6`).
 function match.within(expected: any, eps: number?): Matcher
 	local tol = if eps ~= nil then eps else 1e-6
 	local _, misuse = match.nearCheck(expected, expected, tol)
-	if misuse ~= nil and not (type(expected) == "number" and expected ~= expected) then
-		error(`sert.within: {misuse}`, util.outside())
-	elseif type(expected) == "number" and expected ~= expected then
-		error("sert.within: expected value cannot be NaN", util.outside())
+	if misuse ~= nil then failOut(`sert.within: {misuse}`) end
+	local _, parts = nearComponents(expected)
+	if parts ~= nil then
+		for _, pair in parts do
+			if (pair[2] :: number) ~= (pair[2] :: number) then failOut("sert.within: expected value cannot be NaN") end
+		end
 	end
-	local desc = `within({match.describeNear(expected)}, {tol})`
-	return makeMatcher("within", desc, function(actual: any, path: { any }): (boolean, { any }?, string?)
-		local pass, _, detail = match.nearCheck(actual, expected, tol)
+	return makeMatcher("within", `within({match.describeNear(expected)}, {tol})`, function(a, p)
+		local pass, _, detail = match.nearCheck(a, expected, tol)
 		if pass then return true, nil, nil end
-		return false, table.clone(path), detail
+		return failAt(p, detail)
 	end)
 end
 
---- Matches strings containing Luau pattern `pattern`.
-function match.matching(pattern: string): Matcher
-	if type(pattern) ~= "string" then
-		error(`sert.matching: expected pattern string, got {util.typeof(pattern)}`, util.outside())
-	end
-	local okPat, patErr = pcall(function() return string.find("", pattern) end)
-	if not okPat then
-		error(`sert.matching: invalid pattern {repr(pattern)} ({format.errorText(patErr)})`, util.outside())
-	end
-	return makeMatcher(
-		"matching",
-		string.format("matching(%q)", pattern),
-		function(actual: any, path: { any }): (boolean, { any }?, string?)
-			if type(actual) ~= "string" then
-				return false, table.clone(path), `expected string, got {util.typeof(actual)}`
-			end
-			if string.find(actual, pattern) ~= nil then return true, nil, nil end
-			return false, table.clone(path), nil
-		end
-	)
+function match.matching(pat: string): Matcher
+	if type(pat) ~= "string" then failOut(`sert.matching: expected pattern string, got {util.typeof(pat)}`) end
+	local okPat, patErr = pcall(function() return string.find("", pat) end)
+	if not okPat then failOut(`sert.matching: invalid pattern {repr(pat)} ({format.errorText(patErr)})`) end
+	return makeMatcher("matching", string.format("matching(%q)", pat), function(a, p)
+		if type(a) ~= "string" then return failAt(p, `expected string, got {util.typeof(a)}`) end
+		if string.find(a, pat) ~= nil then return true, nil, nil end
+		return failAt(p, nil)
+	end)
 end
 
---- Forces bit-exact comparison (`-0.0 ~= +0.0`, `NaN == NaN`, raw table field walk bypassing metatables).
 function match.exact(expected: any): Matcher
-	return makeMatcher(
-		"exact",
-		`exact({repr(expected)})`,
-		function(actual: any, path: { any }): (boolean, { any }?, string?)
-			if util.equal(actual, expected, true) then return true, nil, nil end
-			local detail = format.diff(actual, expected, true)
-			return false, table.clone(path), detail
-		end
-	)
+	return makeMatcher("exact", `exact({repr(expected)})`, function(a, p)
+		if util.equal(a, expected, true) then return true, nil, nil end
+		return failAt(p, format.diff(a, expected, true))
+	end)
 end
 
-local orderedKeys = format.sortedKeys
-
-local function readTargetProperty(target: any, key: any): (boolean, any, string?)
-	local kind = type(target)
+local function readTargetProperty(t: any, k: any): (boolean, any, string?)
+	local kind = type(t)
 	if kind == "table" then
-		local direct = rawget(target, key)
-		if direct ~= nil or getmetatable(target) == nil then return true, direct, nil end
-		local ok, val = pcall(function() return target[key] end)
-		if not ok then return false, nil, `reading {repr(key)} raised: {format.errorText(val)}` end
-		return true, val, nil
+		local d = rawget(t, k)
+		if d ~= nil or getmetatable(t) == nil then return true, d, nil end
+		local ok, v = pcall(function() return t[k] end)
+		return ok, if ok then v else nil, if ok then nil else `reading {repr(k)} raised: {format.errorText(v)}`
 	elseif kind == "userdata" then
-		local ok, val = pcall(function() return target[key] end)
-		if not ok then return false, nil, `reading property {tostring(key)} raised: {format.errorText(val)}` end
-		return true, val, nil
+		local ok, v = pcall(function() return t[k] end)
+		return ok,
+			if ok then v else nil,
+			if ok then nil else `reading property {tostring(k)} raised: {format.errorText(v)}`
 	end
-	return false, nil, `expected table or Instance, got {util.typeof(target)}`
+	return false, nil, `expected table or Instance, got {util.typeof(t)}`
 end
 
-local matchNode: (
-	actual: any,
-	expected: any,
-	path: { any },
-	seen: { [any]: { [any]: boolean } },
-	subsetMode: boolean
-) -> (boolean, { any }?, string?)
+local function markSeen(seen: { [any]: { [any]: number } }, a: any, b: any, bit: number): boolean
+	local sA = seen[a]
+	if sA ~= nil then
+		local f = sA[b] or 0
+		if bit32.band(f, bit) ~= 0 then return true end
+		sA[b] = bit32.bor(f, bit)
+	else
+		seen[a] = { [b] = bit }
+	end
+	return false
+end
 
-function matchNode(
-	actual: any,
-	expected: any,
-	path: { any },
-	seen: { [any]: { [any]: boolean } },
-	subsetMode: boolean
+local function leafEqual(a: any, b: any): boolean
+	if a == b then return true end
+	local tA = type(a)
+	if tA ~= type(b) then return false end
+	if tA == "number" then return a ~= a and b ~= b end
+	return (tA == "vector" or tA == "buffer") and util.equal(a, b, false)
+end
+
+-- Unified comparator: `path == nil` runs the zero-alloc/zero-sort fast path for `match.equal`.
+local function compareNode(
+	a: any,
+	b: any,
+	path: { any }?,
+	seen: { [any]: { [any]: number } }?,
+	sub: boolean
 ): (boolean, { any }?, string?)
-	if match.isMatcher(expected) then return expected.check(actual, path) end
-
-	if
-		subsetMode
-		and type(expected) == "table"
-		and getmetatable(expected) == nil
-		and util.doubleTag(expected) == nil
-	then
-		local actualType = type(actual)
-		if actualType ~= "table" and actualType ~= "userdata" then
-			return false, table.clone(path), `expected table or Instance for subset, got {util.typeof(actual)}`
+	if type(b) ~= "table" then
+		if leafEqual(a, b) then return true, nil, nil end
+		return false, if path ~= nil then table.clone(path) else nil, nil
+	end
+	if getmetatable(b) == MATCHER_MT then
+		local p = rawget(b, "_partial")
+		if p ~= nil and b.kind == "subset" then return compareNode(a, p, path, seen, true) end
+		return (b :: any).check(a, path or {}, seen)
+	end
+	if sub and getmetatable(b) == nil and util.doubleTag(b) == nil then
+		local tA = type(a)
+		if tA ~= "table" and tA ~= "userdata" then
+			return false,
+				if path ~= nil then table.clone(path) else nil,
+				if path ~= nil then `expected table or Instance for subset, got {util.typeof(a)}` else nil
 		end
-		local seenA = seen[actual]
-		if seenA ~= nil then
-			if seenA[expected] then return true, nil, nil end
-			seenA[expected] = true
-		else
-			seen[actual] = { [expected] = true }
-		end
-		for _, key in orderedKeys(expected) do
-			table.insert(path, key)
-			local readable, actualVal, readErr = readTargetProperty(actual, key)
-			if not readable then
-				local failPath = table.clone(path)
-				table.remove(path)
-				return false, failPath, readErr
+		local map = seen or {}
+		if markSeen(map, a, b, 2) then return true, nil, nil end
+		if path == nil then
+			for k, expV in next, b do
+				local okR, actV = readTargetProperty(a, k)
+				if not okR or not compareNode(actV, expV, nil, map, true) then return false, nil, nil end
 			end
-			local expectedVal = rawget(expected, key)
-			local ok, subPath, reason = matchNode(actualVal, expectedVal, path, seen, true)
-			table.remove(path)
-			if not ok then return false, subPath, reason end
+			return true, nil, nil
+		end
+		for _, k in format.sortedKeys(b) do
+			path[#path + 1] = k
+			local okR, actV, rErr = readTargetProperty(a, k)
+			if not okR then
+				local fp = table.clone(path)
+				path[#path] = nil
+				return false, fp, rErr
+			end
+			local ok, sp, why = compareNode(actV, rawget(b, k), path, map, true)
+			path[#path] = nil
+			if not ok then return false, sp, why end
 		end
 		return true, nil, nil
 	end
-
-	local typeA, typeB = type(actual), type(expected)
-	if typeA == "number" and typeB == "number" then
-		if actual == expected or (actual ~= actual and expected ~= expected) then return true, nil, nil end
-		return false, table.clone(path), nil
+	if a == b then return true, nil, nil end
+	if type(a) ~= "table" or getmetatable(a) ~= nil or getmetatable(b) ~= nil then
+		return false, if path ~= nil then table.clone(path) else nil, nil
 	end
-	if actual == expected then return true, nil, nil end
-	if typeA ~= typeB then return false, table.clone(path), nil end
-	if typeA == "buffer" then
-		if util.equal(actual, expected, false) then return true, nil, nil end
-		return false, table.clone(path), nil
-	elseif typeA ~= "table" then
-		return false, table.clone(path), nil
+	local map = seen or {}
+	if markSeen(map, a, b, 1) then return true, nil, nil end
+	if path == nil then
+		for k, expV in next, b do
+			if not compareNode(rawget(a, k), expV, nil, map, false) then return false, nil, nil end
+		end
+		for k in next, a do
+			if rawget(b, k) == nil then return false, nil, nil end
+		end
+		return true, nil, nil
 	end
-	if getmetatable(actual) ~= nil or getmetatable(expected) ~= nil then return false, table.clone(path), nil end
-
-	local seenA = seen[actual]
-	if seenA ~= nil then
-		if seenA[expected] then return true, nil, nil end
-		seenA[expected] = true
-	else
-		seen[actual] = { [expected] = true }
-	end
-
-	local keys, present: { [any]: boolean } = orderedKeys(expected), {}
-	for _, key in keys do
-		present[key] = true
-	end
-	for _, key in orderedKeys(actual) do
-		if not present[key] then table.insert(keys, key) end
-	end
-	table.sort(keys, format.keyBefore)
-	for _, key in keys do
-		table.insert(path, key)
-		local ok, subPath, reason = matchNode(rawget(actual, key), rawget(expected, key), path, seen, false)
-		table.remove(path)
-		if not ok then return false, subPath, reason end
+	for _, k in format.mergedKeys(a, b) do
+		path[#path + 1] = k
+		local ok, sp, why = compareNode(rawget(a, k), rawget(b, k), path, map, false)
+		path[#path] = nil
+		if not ok then return false, sp, why end
 	end
 	return true, nil, nil
 end
 
---- Matches tables or `Instance`s where every key/property in `partial` recursively matches `actual`.
 function match.subset(partial: { [any]: any }): Matcher
-	if type(partial) ~= "table" then
-		error(`sert.subset: expected a table, got {util.typeof(partial)}`, util.outside())
-	end
+	if type(partial) ~= "table" then failOut(`sert.subset: expected a table, got {util.typeof(partial)}`) end
 	return makeMatcher(
 		"subset",
 		`subset({repr(partial)})`,
-		function(actual: any, path: { any }): (boolean, { any }?, string?)
-			return matchNode(actual, partial, path, {}, true)
-		end,
+		function(a, p, s) return compareNode(a, partial, p, s or {}, true) end,
 		partial
 	)
 end
-
---- Compares `actual` against `expected` with full asymmetric `Matcher` support at root or nested inside tables.
-function match.equal(actual: any, expected: any): boolean
-	local ok = matchNode(actual, expected, {}, {}, false)
-	return ok
-end
-
-local function formatPath(root: string, path: { any }): string
-	local parts = { root }
-	for _, key in path do
-		if type(key) == "string" and string.match(key, "^[_%a][_%w]*$") ~= nil then
-			table.insert(parts, `.{key}`)
-		else
-			table.insert(parts, `[{repr(key)}]`)
-		end
-	end
-	return table.concat(parts)
+function match.equal(a: any, b: any): boolean
+	if type(b) ~= "table" then return leafEqual(a, b) end
+	return (compareNode(a, b, nil, nil, false))
 end
 
 local EXPLAIN_UNREADABLE = table.freeze({})
-
---- Returns `nil` when `match.equal(actual, expected)` holds, or a human-readable path + mismatch explanation (`$.items[2].pos: ...`).
-function match.explain(actual: any, expected: any, path: string?): string?
-	local ok, subPath, reason = matchNode(actual, expected, {}, {}, false)
+function match.explain(a: any, b: any, path: string?): string?
+	local ok, sp, why = compareNode(a, b, {}, {}, false)
 	if ok then return nil end
-	local root = path or "$"
-	local failPath: { any } = subPath or {}
-	local here, there = actual, expected
-	local hereBroken = false
-	for _, key in failPath do
+	local here, there, broken, parts = a, b, false, { path or "$" }
+	local failPath: { any } = sp or {}
+	for _, k in failPath do
+		parts[#parts + 1] = if format.isIdent(k) then `.{k}` else `[{repr(k)}]`
 		if match.isMatcher(there) then
-			local partial = rawget(there :: any, "_partial")
-			if type(partial) == "table" then
-				there = rawget(partial, key)
+			local p = rawget(there :: any, "_partial")
+			if type(p) == "table" then
+				there = rawget(p, k)
 			else
 				break
 			end
 		elseif type(there) == "table" then
-			there = rawget(there, key)
+			there = rawget(there, k)
 		end
-		if not hereBroken then
-			local readable, nextHere = readTargetProperty(here, key)
-			if readable then
-				here = nextHere
+		if not broken then
+			local okR, nxt = readTargetProperty(here, k)
+			if okR then
+				here = nxt
 			else
-				here = EXPLAIN_UNREADABLE
-				hereBroken = true
+				here, broken = EXPLAIN_UNREADABLE, true
 			end
 		end
 	end
-	local note = if reason ~= nil and reason ~= "" then ` ({reason})` else ""
-	local hereText = if here == EXPLAIN_UNREADABLE then "<unreadable>" else repr(here)
-	return `{formatPath(root, failPath)}: expected {repr(there)}, got {hereText}{note}`
+	local note = if why ~= nil and why ~= "" then ` ({why})` else ""
+	return `{table.concat(parts)}: expected {repr(there)}, got {if here == EXPLAIN_UNREADABLE
+		then "<unreadable>"
+		else repr(here)}{note}`
 end
 
 return table.freeze(match)

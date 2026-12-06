@@ -11,7 +11,7 @@
 | `sert.sim.new(opts?: sert.SimWorldOptions) -> sert.SimWorld` | Creates a deterministic multi-peer simulation `World` for direct imperative tests. |
 | `sert.sim.vopr(name, spec: sert.SimSpec<State, Sut>, opts?: sert.SimVoprOptions)` | Registers a shrinking VOPR command-sequence test (supports `.roblox`, `.server`, `.client`, `.skip`, `.focus`). |
 | `sert.sim.check(spec, opts?: sert.SimCheckOptions) -> sert.SimCheckResult` | Runs bounded breadth-first state-space exploration (`bfs`) on finite models and/or VOPR execution immediately. |
-| `sert.sim.explore(name?, opts?, fn: (world: sert.SimWorld) -> ())` | Exhaustively explores bounded scheduler interleaving choices (`maxChoices`, `maxRuns`, `maxBranch`, `stateHash`). |
+| `sert.sim.explore(name, fn, opts?)` / `sert.sim.explore(opts?, fn)` | Exhaustively explores bounded scheduler interleaving choices (`fn: (world: sert.SimWorld) -> ()`; options: `maxChoices`, `maxRuns`, `maxBranch`, `stateHash`). |
 | `sert.sim.spec(def)` | Validates and types a `SimSpec<State, Sut>` table. |
 | `sert.sim.verifyTrace(spec, trace, initialState?)` | Replays a recorded `{ TraceStep }` against pure `pre` / `next` / `invariants` transitions without aliasing caller tables. |
 | `sert.sim.toItfJson(spec, trace, initialState?)` | Serializes a trace to Apalache Informal Trace Format (ITF) JSON for TLA+ tooling. |

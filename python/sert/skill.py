@@ -1,393 +1,117 @@
-"""Internal AI-agent SKILL.md and machine-readable schema generator (exposed via `sert init --skill`)."""
+"""Dynamic CLI skill schema & AI-agent SKILL.md renderer for `sert init --skill/--stdout/--json`."""
 
 from __future__ import annotations
 
+import argparse
 from pathlib import Path
+from typing import Any
 
-from sert.util import write_atomic
+from . import VERSION, agent
+from .util import write_atomic
 
 SKILL_REL = ".agents/skills/sert/SKILL.md"
 
-
-def render_skill_markdown() -> str:
-    return """---
+_SKILL_MD = """\
+---
 name: sert
-description: Run, fuzz, audit, benchmark, snapshot-update, and verify Luau/Roblox projects using sert's closed-loop AI-agent workflow.
+description: Luau & Roblox testing, linting, coverage, mutation testing, auditing, fuzzing, benchmarking, and Studio/Cloud execution with sert.
 ---
 
-# sert — Deterministic Luau and Roblox Testing Workflow
+# sert — Agent Verification Guide
 
-Use `sert` as a closed-loop verification harness when writing, refactoring, or debugging Luau and Roblox code.
+Use `sert` for every Luau/Roblox verification loop. Prefer `--agent` (or `SERT_AGENT=1`) for compact token-efficient output, and `--format json` for machine-readable envelopes.
 
-## Primary Verification Loop
+## Primary Workflows
+- Fast closed-loop check on your diff: `sert check --changed --agent`
+- Strict anti-reward-hacking check: `sert check --audit --agent`
+- Run tests: `sert run --agent` (use `--affected`, `--failed`, `--filter <pat>`, `--timeout <sec>`)
+- Audit test quality: `sert audit --agent` (flags zero-assertion tests, tautologies, vacuous properties, unfuzzed remotes, uncovered exports)
+- Property & corpus fuzzing: `sert fuzz --agent` (persists crashing seeds under `.sert/corpus/`)
+- Mutation testing: `sert mutate --diff HEAD --agent`
+- Benchmarks: `sert bench --agent`
+- Snapshots: `sert.inlineSnapshot(val, expected)` / `sert.snapshot(val)` — update with `sert run -u` (never in CI)
+- Lint & type probes: `sert lint --agent` (scope with `sert lint FILE...` or `--changed`, format with `--fix`)
 
-1. **Run closed-loop verification after edits (`sert check --changed --agent`):**
-   ```bash
-   python3 tools/sert.py check --changed --agent
-   ```
-   - Runs `lint` and impacted `sert run --affected --coverage` concurrently (Test Impact Analysis via cached static `require` graph and `.sert/coverage-map.json`).
-   - Runs `coverage --diff` and `sert audit` (anti-reward-hacking and export coverage check; pass `--no-audit` to skip or `--strict` to fail on uncovered exports or explicit skips).
-   - Runs incremental `sert mutate --diff` if covered modified `src/` lines exist (pass `--no-mutate` to skip).
-   - If affected specs skip engine tests (`roblox` / `server` / `client`), attempts `sert studio --warm` (falling back to cold headless `sert studio` only on bridge exit `2`), or fails with the exact follow-up command under `--no-studio` unless `--allow-skipped-targets` is set.
-   - Run `sert check --watch` to re-run on save (or `sert check --changed --watch` for continuous TIA re-verification), or `sert check --audit --agent` for a full-suite verification pass.
+## Luau Testing Primitives
+- Target gating: `sert.env` (`roblox`, `server`, `client`, `luau`) — tag specs accurately; headless `luau` skips engine targets while Studio runs them.
+- Deterministic simulation & VOPR: `sert.sim.vopr` for seeded actor/fault simulation, plus `linearizable` concurrency checks.
+- Performance & allocation guards: `sert.noAllocs` to assert zero heap allocations in hot loops.
+- Roblox UI & engine conformance: `sert.roblox.Layout` for GuiObject overlap/bounds checks and `conformance` suites for double-vs-Studio parity.
 
-2. **Check tests, lint, and coverage in agent mode:**
-   ```bash
-   python3 tools/sert.py run --affected --agent
-   python3 tools/sert.py lint --agent
-   python3 tools/sert.py coverage --diff --agent
-   python3 tools/sert.py check --agent
-   ```
-   - Pass `--format json` on any verification command (`check`, `run`, `lint`, `coverage`, `audit`, `mutate`, `fuzz`, `bench`, `studio`, `cloud`) for a single JSON envelope (`version`, `command`, `status`, `exit_code`, `summary`, `errors`, `data`).
-   - Replay failed tests and shrunk `v1:...` / `v2:...` counterexample tapes via `python3 tools/sert.py run --failed --agent`.
-   - Surface order dependencies and intermittent flakes with `--shuffle [--seed N]` and `--retry N`.
-
-3. **Audit for reward hacking and coverage blind spots (`sert audit`):**
-   ```bash
-   python3 tools/sert.py audit --diff --agent
-   ```
-   - Detects static tautologies (`sert.eq(a, a)`, `sert.ok(true)`, `sert.eq(1, 1.0)`, `sert.ne(literal, nil)`), runtime `zeroAssertionTests` (missing `{ smoke = true }`), runtime tautologies, vacuous properties, and `.OnServerEvent`/`.OnServerInvoke` handlers without `fuzzRemote`/`remotePayload` coverage (`--allow-unfuzzed-remotes` to waive).
-   - Reports uncovered public `M.foo` exports in `src/` (including single-line functions) with `file:Lx-Ly` spans (`--strict` promotes uncovered exports and explicit `sert.test.skip` calls to exit 1).
-
-4. **Fuzzing and permanent regression capture (`sert fuzz`):**
-   ```bash
-   python3 tools/sert.py fuzz --budget 10 --agent
-   ```
-   - Shrinks failing property, stateful model, and VOPR cases to minimal counterexamples and saves `v1:...` / `v2:...` tokens into `test/.sert-regressions.toml`.
-   - `sert run` and `sert studio` load `test/.sert-regressions.toml` (`RunOptions.regressions`) and fail immediately if a saved regression reappears.
-
-5. **Snapshots (`sert.inlineSnapshot` and `sert.snapshot`):**
-   - Inline snapshots live in source (`sert.inlineSnapshot(val, "...")`); file snapshots live in `test/__snapshots__/*.snap` (`sert.snapshot(val, "name")`).
-   - Update snapshots intentionally with `-u` / `--update-snapshots` (rejected when `--ci` or `CI=true`); prune obsolete `.snap` keys with `--prune-snapshots`.
-
-6. **Benchmarks and allocation budgets (`sert bench` and `sert.noAllocs`):**
-   ```bash
-   python3 tools/sert.py bench --save main --agent
-   python3 tools/sert.py bench --compare main --fail-regression 20 --agent
-   ```
-   - Runs `sert.bench(...)` specs with `luau --codegen` enabled and saves baselines in `.sert/bench/<name>.json`.
-   - Fails with exit 1 if median `ns/op` or `allocKb` regresses past `--fail-regression` (default `20.0`%).
-   - Guard hot paths with `sert.noAllocs(fn)` / `sert.maxAllocs(kb, fn)` / `sert.allocs(fn)`.
-
-7. **Warm Studio bridge (`sert studio --warm`):**
-   - Configure a bridge command with `[studio].bridge`, `SERT_STUDIO_BRIDGE`, `STUDIO_LINK`, or `sert-studio-bridge` / `studio-link` on `PATH`.
-
-## Core Luau APIs
-
-- **`sert.env`**: Deterministic headless Roblox `game`/services/Instance/task scheduler sandbox for Luau CLI specs (`sert.env.new`, `sert.env.installGlobals`).
-- **`sert.sim.vopr`, `sert.sim.check`, `sert.sim.explore`, `sert.sim.verifyTrace`, `sert.sim.linearizable`**: Deterministic multi-peer simulation with fault injection, bounded BFS/interleaving exploration (exact by default, opt-in `stateHash = "backing"` or custom callback), trace verification, and linearizable history checks.
-- **`sert.laws`**: Universal property contracts (`codec`, `order`, `algebra`, `differential`, `metamorphic`, `complexity`).
-- **`sert.roblox.conformance`, `sert.roblox.Layout`, `sert.roblox.Flicker`, `sert.roblox.fuzzRemote`**: Dual-target (`sert.env` + Studio) specs, UI layout conformance checks (`settle`, `noOverlap`, `fitsParent`, `within`, `fitsViewport`, `noTextOverflow`, `minTouchTarget`, `aligned`, `audit`, `matrix` across `Phone`/`SmallPhone`/`Tablet`/`Desktop`/`Console`/`Ultrawide`), UI flicker detection, and adversarial remote payload fuzzing.
-- **`sert.inlineSnapshot` / `sert.snapshot`**: Deterministic serialized snapshot assertions updated via `-u`.
-
-## Exit Codes
-
-- `0`: Passed or clean no-op (`--affected` with 0 impacted specs)
-- `1`: Test failure, coverage floor failure, audit finding, benchmark regression, or skipped engine targets under `--no-studio`
-- `2`: Infrastructure, config, or usage error
-- `3`: Timeout
-- `130`: Interrupted
+## Operational Guardrails (Read Before Running)
+- **Timeout spin-loop guard**: Always keep a finite `--timeout` (default 300s; use e.g. `--timeout 30` on fast unit loops). Never disable timeouts on untrusted loops.
+- **Monorepos & sub-packages**: Pass `--root <pkg>` (or set `SERT_ROOT`) to target a nested `sert.toml` without `cd`.
+- **Studio target tags & `allTargets`**: Specs tagged `roblox`/`server`/`client` are skipped in pure Luau and executed via `sert studio` (prefer `--warm` if Studio is open; cold Studio launches are serialized). When filtering Studio suites, check `allTargets` so client/server tags are not silently dropped.
+- **Studio auth (`Quick Sign-In`)**: If `sert studio` exits `2` with an authentication / Quick Sign-In prompt, STOP immediately and report the block to the user — do not retry in a loop.
+- **Local `sert` overrides**: Set `SERT_SOURCE=/path/to/sert` or `[override] sert = "..."` in `sert.local.toml` when testing against a local sert checkout (`sert lint` automatically exempts the stub check under overrides).
 """
 
+_COMMAND_SUMMARIES: dict[str, str] = {
+    "run": "Run Luau specs and test entries with markers, sharding, coverage, and snapshots.",
+    "lint": "Run StyLua, Selene, luau-lsp analyze (old/new solvers), type probes, and stub checks.",
+    "check": "Closed-loop verification pipeline (lint, tests, coverage, audit, mutate, studio).",
+    "coverage": "Summarize LCOV coverage, diff coverage, missed line ranges, and shields.io badges.",
+    "mutate": "AST-driven incremental mutation testing over covered Luau source lines.",
+    "audit": "Detect zero-assertion tests, tautologies, vacuous properties, unfuzzed remotes, and uncovered exports.",
+    "fuzz": "Coverage-guided property fuzzing with persistent crash corpus and replay.",
+    "bench": "Run Luau microbenchmarks with baseline saving and regression thresholds.",
+    "studio": "Execute Roblox specs inside warm or cold Roblox Studio (Edit / Play / Server / Client).",
+    "cloud": "Run Roblox specs remotely via Roblox Open Cloud Luau Execution.",
+    "fetch": "Download and verify pinned Luau runtime/type assets from sert.lock.",
+    "lock": "Write or update sert.lock checksums for pinned sert assets.",
+    "init": "Scaffold sert.toml / tools/sert.py or export AI-agent SKILL.md and CLI schema.",
+}
 
-def skill_schema() -> dict:
+
+def _extract_flags(parser: argparse.ArgumentParser) -> list[str]:
+    flags: list[str] = []
+    for action in parser._actions:
+        if not action.option_strings or action.dest == "help":
+            continue
+        opts = "/".join(action.option_strings)
+        meta = ""
+        if action.nargs != 0 and not isinstance(action, (argparse._StoreTrueAction, argparse._StoreFalseAction, argparse._CountAction)):
+            m = action.metavar if isinstance(action.metavar, str) else action.dest.upper()
+            meta = f" {m}"
+        flags.append(f"{opts}{meta}")
+    return flags
+
+
+def skill_schema() -> dict[str, Any]:
+    """Dynamically introspect `cli.COMMANDS` and each subcommand's argparse parser."""
+    from . import cli
+
+    commands: dict[str, Any] = {}
+    for name, (_mod, help_text) in cli.COMMANDS.items():
+        if name == "ghost":
+            continue
+        try:
+            parser = cli.build([name])
+            sub = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction)).choices[name]
+            flags = _extract_flags(sub)
+        except Exception:
+            flags = []
+        commands[name] = {
+            "summary": _COMMAND_SUMMARIES.get(name, help_text or ""),
+            "flags": flags,
+        }
     return {
-        "version": 1,
-        "skill_path": SKILL_REL,
-        "formats": ["human", "agent", "json"],
-        "exit_codes": {
-            "0": "passed or clean affected no-op",
-            "1": "test, audit, coverage, benchmark regression, or engine-target failure",
-            "2": "infrastructure or usage error",
-            "3": "timeout",
-            "130": "interrupted",
-        },
-        "commands": {
-            "init": {
-                "summary": "scaffold sert config, tools stub, starter spec, or output/install AI agent skill",
-                "flags": ["--force", "--fetch", "--agents", "--skill [DIR]", "--stdout", "--json"],
-            },
-            "fetch": {
-                "summary": "download and SHA-256 verify sert and globalTypes into .sert/ and sert.lock",
-                "flags": ["--only sert,types", "--offline", "--json"],
-            },
-            "check": {
-                "summary": "lint, run --coverage, coverage gate, plus optional audit/mutate/Studio verification",
-                "flags": [
-                    "--changed [REV]",
-                    "--diff [REV]",
-                    "--audit",
-                    "--no-audit",
-                    "--mutate",
-                    "--no-mutate",
-                    "--strict",
-                    "--allow-unfuzzed-remotes",
-                    "--allow-skipped-targets",
-                    "--compact",
-                    "--uncovered",
-                    "--fix",
-                    "--watch",
-                    "--studio",
-                    "--no-studio",
-                    "--studio-id ID",
-                    "--timeout S",
-                    "-j / --jobs N",
-                    "--ci",
-                    "--agent",
-                    "--format human|agent|json",
-                ],
-            },
-            "run": {
-                "summary": "run headless Luau specs with luau, lute, or lune",
-                "flags": [
-                    "[specs...]",
-                    "--runner luau|lute|lune",
-                    "--coverage",
-                    "--codegen",
-                    "--no-codegen",
-                    "--roblox-globals",
-                    "-j / --jobs N",
-                    "--timeout S",
-                    "--entry FILE",
-                    "--affected [REV]",
-                    "--changed [REV]",
-                    "--watch",
-                    "--junit FILE",
-                    "--json-out FILE",
-                    "--filter NAME",
-                    "-g / --grep PAT",
-                    "--exclude TEXT",
-                    "--file SPEC",
-                    "--failed",
-                    "-x / --fail-fast",
-                    "--compact",
-                    "--list",
-                    "--shuffle",
-                    "--repeat N",
-                    "--retry N",
-                    "--slowest N",
-                    "--test-timeout S",
-                    "--allow-focused",
-                    "--ci",
-                    "--seed SEED",
-                    "--runs N",
-                    "--replay TOKEN",
-                    "--exhaustive",
-                    "--budget S",
-                    "-u / --update-snapshots",
-                    "--prune-snapshots",
-                    "--strict-assertions",
-                    "--save-regressions",
-                    "--bench",
-                    "--agent",
-                    "--format human|agent|json",
-                ],
-            },
-            "fuzz": {
-                "summary": "continuous property, model, and VOPR fuzzing with shrinking and regression capture",
-                "flags": [
-                    "[specs...]",
-                    "--filter SUBSTR",
-                    "-g / --grep PAT",
-                    "--file FILE",
-                    "--budget SEC",
-                    "--runs N",
-                    "--seed N",
-                    "--dict FILE",
-                    "--corpus DIR",
-                    "--no-save-regressions",
-                    "--agent",
-                    "--format human|agent|json",
-                ],
-            },
-            "audit": {
-                "summary": "anti-reward-hacking static, runtime, remote-fuzz, and public export scanner",
-                "flags": [
-                    "--diff [REV]",
-                    "--allow-unfuzzed-remotes",
-                    "--strict",
-                    "--no-run",
-                    "--run-output FILE",
-                    "--coverage-file FILE",
-                    "--agent",
-                    "--format human|agent|json",
-                ],
-            },
-            "bench": {
-                "summary": "run sert.bench specs with luau --codegen and compare baselines",
-                "flags": [
-                    "[specs...]",
-                    "--filter PAT",
-                    "-g / --grep PAT",
-                    "--file SPEC",
-                    "--save NAME",
-                    "--compare NAME",
-                    "--fail-regression PCT",
-                    "--timeout S",
-                    "-j / --jobs N",
-                    "--ci",
-                    "--agent",
-                    "--format human|agent|json",
-                ],
-            },
-            "studio": {
-                "summary": "run specs in Roblox Studio",
-                "flags": [
-                    "[filter]",
-                    "--mode edit|play|run",
-                    "--device PRESET",
-                    "--clients N",
-                    "--warm",
-                    "--studio ID",
-                    "--studio-id ID",
-                    "--capture",
-                    "--filter TEXT",
-                    "-g / --grep PAT",
-                    "--exclude TEXT",
-                    "--file SPEC",
-                    "--side SIDE",
-                    "--failed",
-                    "--list",
-                    "--shuffle",
-                    "--repeat N",
-                    "--retry N",
-                    "--seed SEED",
-                    "--runs N",
-                    "--replay SEED",
-                    "--exhaustive",
-                    "--budget S",
-                    "--test-timeout S",
-                    "--deadline S",
-                    "--allow-focused",
-                    "-x / --fail-fast",
-                    "--compact",
-                    "--slowest N",
-                    "--timeout S",
-                    "--keep",
-                    "--launcher CMD",
-                    "--affected [REV]",
-                    "--changed [REV]",
-                    "-u / --update-snapshots",
-                    "--prune-snapshots",
-                    "--strict-assertions",
-                    "--save-regressions",
-                    "--bench",
-                    "--ci",
-                    "--agent",
-                    "--format human|agent|json",
-                    "--json-out FILE",
-                    "--junit FILE",
-                    "--check",
-                    "--suite NAME",
-                ],
-            },
-            "cloud": {
-                "summary": "run specs in parallel shards on Open Cloud Luau Execution",
-                "flags": [
-                    "--project FILE",
-                    "--script FILE",
-                    "--place FILE",
-                    "--place-version N",
-                    "--output FILE",
-                    "--shard NAME",
-                    "-j / --jobs N",
-                    "--timeout S",
-                    "--json-out FILE",
-                    "--junit FILE",
-                    "--agent",
-                    "--format human|agent|json",
-                    "--unsharded",
-                    "--dry-run",
-                    "--emit DIR",
-                ],
-            },
-            "lint": {
-                "summary": "luau-lsp analyze, type probes, StyLua, selene, and stub sync",
-                "flags": [
-                    "--fix",
-                    "--dry-run",
-                    "--only CHECK",
-                    "--skip CHECK",
-                    "--agent",
-                    "--format human|agent|json",
-                ],
-            },
-            "coverage": {
-                "summary": "summarize luau --coverage LCOV output",
-                "flags": [
-                    "[file]",
-                    "--min PCT",
-                    "--uncovered",
-                    "--diff [REV]",
-                    "--badge [FILE]",
-                    "--agent",
-                    "--format human|agent|json",
-                ],
-            },
-            "mutate": {
-                "summary": "coverage-guided Luau token mutation testing",
-                "flags": [
-                    "[paths...]",
-                    "--diff [REV]",
-                    "--min PCT",
-                    "--max-mutants N",
-                    "-j / --jobs N",
-                    "--timeout S",
-                    "--operators OPS",
-                    "--coverage-file FILE",
-                    "--no-coverage-run",
-                    "--no-cache",
-                    "--strict-cache",
-                    "--agent",
-                    "--format human|agent|json",
-                ],
-            },
-        },
-        "luau_apis": {
-            "snapshots": ["sert.inlineSnapshot", "sert.snapshot"],
-            "env": ["sert.env.new", "sert.env.installGlobals"],
-            "sim": [
-                "sert.sim.vopr",
-                "sert.sim.check",
-                "sert.sim.explore",
-                "sert.sim.verifyTrace",
-                "sert.sim.linearizable",
-                "sert.sim.recorder",
-                "sert.sim.spec",
-            ],
-            "perf": ["sert.noAllocs", "sert.maxAllocs", "sert.allocs", "sert.bench"],
-            "properties": [
-                "sert.prop",
-                "sert.laws",
-                "sert.laws.metamorphic",
-                "sert.laws.complexity",
-                "sert.model",
-                "sert.gen",
-            ],
-            "roblox": [
-                "sert.roblox.conformance",
-                "sert.roblox.Layout",
-                "sert.roblox.Layout.matrix",
-                "sert.roblox.Layout.audit",
-                "sert.roblox.Flicker",
-                "sert.roblox.fuzzRemote",
-                "sert.roblox.Runner",
-                "sert.roblox.sweep",
-            ],
-        },
-        "artifacts": {
-            "regressions": "test/.sert-regressions.toml",
-            "file_snapshots": "test/__snapshots__/<stem>.snap",
-            "bench_baselines": ".sert/bench/<name>.json",
-            "coverage_map": ".sert/coverage-map.json",
-            "last_failed": ".sert/last-failed.json",
-        },
+        "schema_version": agent.SCHEMA_VERSION,
+        "sert_version": VERSION,
+        "exit_codes": {"0": "ok", "1": "failed", "2": "infra_or_usage", "3": "timeout", "130": "interrupted"},
+        "commands": commands,
     }
 
 
-def install_skill(target_dir: Path, *, force: bool = True) -> Path:
-    dest = target_dir if target_dir.name == "SKILL.md" else (target_dir / "SKILL.md")
-    if dest.exists() and not force:
-        return dest
-    write_atomic(dest, render_skill_markdown().encode("utf-8"))
+def render_skill_markdown() -> str:
+    return _SKILL_MD
+
+
+def install_skill(target: Path, *, force: bool = False) -> Path:
+    dest = Path(target)
+    if dest.is_dir() or dest.suffix.lower() != ".md":
+        dest = dest / "SKILL.md"
+    if not dest.exists() or force:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        write_atomic(dest, render_skill_markdown().encode("utf-8"))
     return dest

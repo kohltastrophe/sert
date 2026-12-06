@@ -163,6 +163,29 @@ class ConfigAndCliTest(Case):
         self.assertEqual(rokit["luau"].rsplit("@", 1)[1], LUAU)
         self.assertEqual(rokit["luau-lsp"].rsplit("@", 1)[1], LUAU_LSP)
 
+        cloud_root = self.project(
+            '[cloud]\n'
+            'universe = 100\n'
+            'place = 200\n'
+            'script = "test/cloud.luau"\n'
+            'jobs = 3\n'
+            'shards = [{ name = "a", only = ["x"] }, { name = "rest" }]\n',
+            name="cloud_cfg",
+        )
+        cloud_cfg = config.load(cloud_root)
+        self.assertEqual(cloud_cfg.get("cloud.script"), "test/cloud.luau")
+        self.assertEqual(cloud_cfg.get("cloud.jobs"), 3)
+        self.assertEqual(cloud_cfg.get("cloud.shards"), [{"name": "a", "only": ["x"]}, {"name": "rest"}])
+        bad_cloud = '[cloud]\nscript = 123\njobs = "two"\nshards = 2\n'
+        self.assertEqual(
+            sorted(config.problems_in(tomllib.loads(bad_cloud))),
+            [
+                '[cloud].jobs must be a number, not the string "two"',
+                "[cloud].script must be a string, not the number 123",
+                "[cloud].shards must be an array, not the number 2",
+            ],
+        )
+
     def test_cli_lazy_imports_argv_and_util_edges(self):
         # Verify lazy subcommand imports: `cli.build(["run"])` and `cli.build(["--help"])` do NOT import studio/cloud/mutate!
         imported: list[str] = []

@@ -1,10 +1,8 @@
 --!strict
--- Zero-boilerplate Studio and Open Cloud test runner (`sert.roblox.Runner`). Isolates `registry` state per side,
--- matches specs by relative DataModel path, clones `ModuleScript`s on warm re-runs, aggregates `N` client reports,
--- and sweeps newly created DataModel instances after each test.
+-- Studio and Open Cloud test runner (`sert.roblox.Runner`): per-side registry isolation, DataModel spec discovery,
+-- `ModuleScript:Clone()` warm reloads, N-client aggregation, DataModel sweeping, and `LogService` error capture.
 
 local IS_ROBLOX = typeof(game) == "Instance"
-
 local format = require("../core/format")
 local registry = require("../core/registry")
 local runner = require("../core/runner")
@@ -22,7 +20,6 @@ export type Context = {
 	isEdit: boolean,
 	[string]: any,
 }
-
 export type Side = {
 	specs: Instance | { Instance } | () -> Instance | { Instance }?,
 	context: ((base: Context) -> { [string]: any }?)?,
@@ -31,7 +28,6 @@ export type Side = {
 	afterEach: ((ctx: Context) -> ())?,
 	timeout: number?,
 }
-
 export type Request = {
 	runId: string?,
 	mode: string?,
@@ -67,11 +63,11 @@ export type Request = {
 	quiet: boolean?,
 	list: boolean?,
 	sweep: boolean?,
+	failOnScriptErrors: boolean?,
 	clients: number?,
 	command: string?,
 	args: { string }?,
 }
-
 export type Config = {
 	name: string?,
 	sert: (ModuleScript | () -> any)?,
@@ -81,6 +77,7 @@ export type Config = {
 	clients: number?,
 	sweep: boolean?,
 	allTargets: boolean?,
+	failOnScriptErrors: boolean?,
 	excludeSweep: { Instance }?,
 	requestName: string?,
 	resultName: string?,
@@ -89,22 +86,8 @@ export type Config = {
 	game: any?,
 	env: any?,
 }
-
-export type FailureEntry = {
-	side: string,
-	name: string,
-	file: string?,
-	message: string,
-}
-
-export type Counts = {
-	passed: number,
-	failed: number,
-	skipped: number,
-	todo: number,
-	total: number,
-}
-
+export type FailureEntry = { side: string, name: string, file: string?, message: string }
+export type Counts = { passed: number, failed: number, skipped: number, todo: number, total: number }
 export type Verdict = {
 	runId: string,
 	name: string?,
@@ -122,122 +105,80 @@ export type Verdict = {
 	reason: string?,
 }
 
-local ARGS_ATTRIBUTE = "sert_Args"
-local DEFAULT_REQUEST_NAME = "sert.Request"
-local DEFAULT_RESULT_NAME = "sert.Result"
-local DEFAULT_CLIENT_TIMEOUT = 60
-
+local SKIP_CONTAINERS: { [string]: boolean } =
+	{ sert = true, Packages = true, DevPackages = true, ServerPackages = true }
+local DIRECT_FIELDS = string.split(
+	"filters names grep exclude excludes ci allowFocused seed seeds replay runs exhaustive budget retry shuffle slowest failFast compact quiet list",
+	" "
+)
+local COUNT_FIELDS = string.split("passed failed skipped todo total", " ")
 local defaultSert: any = nil
+local requiredOnce: { [ModuleScript]: boolean } = setmetatable({} :: any, { __mode = "k" }) :: any
+local guidSeq, clientBootSettled = 0, false
 
--- Tracks ModuleScripts already required once in this VM so warm re-runs `Clone()` them to bypass Luau's require cache.
-local requiredOnce: { [ModuleScript]: boolean } =
-	setmetatable({} :: { [ModuleScript]: boolean }, { __mode = "k" }) :: any
-
-local SKIP_AUTO_CONTAINERS: { [string]: boolean } = {
-	sert = true,
-	Packages = true,
-	DevPackages = true,
-	ServerPackages = true,
-}
-
-local guidSeq = 0
-
-local function resolveEnvAndGame(config: Config?): (any, any)
-	local envObj: any = if config ~= nil and config.env ~= nil then config.env else registry.activeEnv()
-	local dm: any = if config ~= nil and config.game ~= nil
-		then config.game
+local function resolveEnvAndGame(cfg: Config?): (any, any)
+	local e: any = if cfg ~= nil and cfg.env ~= nil then cfg.env else registry.activeEnv()
+	local dm: any = if cfg ~= nil and cfg.game ~= nil
+		then cfg.game
 		elseif IS_ROBLOX then game
-		elseif envObj ~= nil then envObj.game
+		elseif e ~= nil then e.game
 		else nil
-	return envObj, dm
+	return e, dm
 end
-
 local function getService(dm: any, name: string): any
 	if dm == nil then return nil end
 	local ok, svc = pcall(dm.GetService, dm, name)
 	return if ok then svc else nil
 end
-
-local function newInstance(envObj: any, className: string): any
-	if envObj ~= nil and envObj.Instance ~= nil then return envObj.Instance.new(className) end
-	return Instance.new(className :: any)
+local function clockMs(e: any): number
+	return math.round(
+		(if e ~= nil and type(e.clock) == "function" then (e.clock :: (any) -> number)(e) else os.clock()) * 1000
+	)
 end
-
-local function taskLib(envObj: any): any
-	if envObj ~= nil and envObj.task ~= nil then return envObj.task end
-	return task
-end
-
-local function clockNow(envObj: any): number
-	if envObj ~= nil then
-		local clockFn = envObj.clock
-		if type(clockFn) == "function" then return (clockFn :: (any) -> number)(envObj) end
-	end
-	return os.clock()
-end
-
-local function nowMs(envObj: any): number return math.round(clockNow(envObj) * 1000) end
-
-local function jsonEncode(dm: any, value: any): string
+local function jsonEncode(dm: any, v: any): string
 	local hs = getService(dm, "HttpService")
-	if hs ~= nil then return hs:JSONEncode(value) end
-	return format.json(value)
+	return if hs ~= nil then hs:JSONEncode(v) else format.json(v)
 end
-
 local function jsonDecode(dm: any, raw: string): (boolean, any)
 	local hs = getService(dm, "HttpService")
 	if hs ~= nil then return pcall(hs.JSONDecode, hs, raw) end
-	return pcall(function() return format.jsonDecode(raw) end)
+	return pcall(function(): any return format.jsonDecode(raw) end)
 end
-
 local function nextGuid(dm: any): string
 	local hs = getService(dm, "HttpService")
 	if hs ~= nil then return hs:GenerateGUID(false) end
 	guidSeq += 1
 	return string.format("00000000-0000-4000-8000-%012x", guidSeq)
 end
-
-local function isInstanceLike(v: any): boolean return util.typeof(v) == "Instance" end
-
-local function requireModule(envObj: any, mod: any): any
-	if envObj ~= nil then
-		local reqFn = envObj.require
-		if type(reqFn) == "function" then return (reqFn :: (any, any) -> any)(envObj, mod) end
-	end
+local function requireMod(e: any, mod: any): any
+	if e ~= nil and type(e.require) == "function" then return (e.require :: any)(e, mod) end
 	return (require :: any)(mod)
 end
+local function emit(kind: string, payload: string) registry.output.print(`[sert-{kind}] {payload}`) end
+local function errWithStack(e: any): any
+	local msg = format.errorText(e)
+	local tb = util.cleanTraceback(debug.traceback(), string.match(msg, "^(.-:%d+):"))
+	return if tb ~= "" then `{msg}\n   stack:\n{tb}` else msg
+end
 
-local function emitMarker(kind: string, payload: string) registry.output.print(`[sert-{kind}] {payload}`) end
-
-local function emitJsonMarker(dm: any, kind: string, value: any) emitMarker(kind, jsonEncode(dm, value)) end
-
---- Sets the default `sert` root table returned on `ctx.sert` when `config.sert` is omitted.
 function Runner.setDefaultSert(sertMod: any) defaultSert = sertMod end
+function Runner.marker(tag: string, text: string) emit(`x:{tag}`, text) end
+function Runner.phase(where: string, name: string) emit("phase", `{where} {name} {math.round(os.clock() * 1000)}`) end
 
---- Emits a custom `[sert-x:<tag>] <text>` diagnostic marker.
-function Runner.marker(tag: string, text: string) emitMarker(`x:{tag}`, text) end
-
---- Emits a `[sert-phase] <where> <name> <ms>` timing marker.
-function Runner.phase(where: string, name: string) emitMarker("phase", `{where} {name} {nowMs(nil)}`) end
-
---- Reads Studio test session arguments from `workspace:GetAttribute("sert_Args")` or `StudioTestService:GetTestArgs()`.
 function Runner.args(waitSeconds: number?, config: Config?): Request?
-	local envObj, dm = resolveEnvAndGame(config)
+	local e, dm = resolveEnvAndGame(config)
 	if dm == nil then return nil end
-	local limit = waitSeconds or 5
-	local waited = 0
-	local ws = getService(dm, "Workspace")
-	local sts = getService(dm, "StudioTestService")
-	local tLib = taskLib(envObj)
+	local limit, waited, ws, sts = waitSeconds or 5, 0, getService(dm, "Workspace"), getService(dm, "StudioTestService")
+	local tLib: any = if e ~= nil and e.task ~= nil then e.task else task
 	while true do
-		local preset = if ws ~= nil then ws:GetAttribute(ARGS_ATTRIBUTE) else nil
+		local preset = if ws ~= nil then ws:GetAttribute("sert_Args") else nil
 		if type(preset) == "string" and preset ~= "" then
 			local okDec, given = jsonDecode(dm, preset)
 			if okDec and type(given) == "table" then return given :: Request end
 		end
 		if sts ~= nil then
-			local okArgs, val = pcall((sts :: any).GetTestArgs, sts)
-			if okArgs and type(val) == "table" then return val :: Request end
+			local okA, val = pcall((sts :: any).GetTestArgs, sts)
+			if okA and type(val) == "table" then return val :: Request end
 		end
 		if waited >= limit or tLib == nil or tLib.wait == nil then return nil end
 		local dt: any = (tLib.wait :: (number) -> number)(0.05)
@@ -245,261 +186,170 @@ function Runner.args(waitSeconds: number?, config: Config?): Request?
 	end
 end
 
-local function resolveSertModule(config: Config, envObj: any, dm: any): any
-	if type(config.sert) == "function" then return (config.sert :: () -> any)() end
-	if isInstanceLike(config.sert) and (config.sert :: any):IsA("ModuleScript") then
-		return requireModule(envObj, config.sert)
+local function resolveSert(cfg: Config, e: any, dm: any): any
+	if type(cfg.sert) == "function" then return (cfg.sert :: () -> any)() end
+	if util.typeof(cfg.sert) == "Instance" and (cfg.sert :: any):IsA("ModuleScript") then
+		return requireMod(e, cfg.sert)
 	end
 	if defaultSert ~= nil then return defaultSert end
 	local rs = getService(dm, "ReplicatedStorage")
-	local rsSert: any = if rs ~= nil then rs:FindFirstChild("sert") else nil
-	if rsSert ~= nil and rsSert:IsA("ModuleScript") then return requireModule(envObj, rsSert) end
-	if IS_ROBLOX then
-		local robloxDir = script.Parent
-		local sertInit = if robloxDir ~= nil then robloxDir.Parent else nil
-		if sertInit ~= nil and sertInit:IsA("ModuleScript") then return requireModule(envObj, sertInit) end
-	end
-	return nil
+	local cand: any = if rs ~= nil then rs:FindFirstChild("sert") else nil
+	if cand ~= nil and cand:IsA("ModuleScript") then return requireMod(e, cand) end
+	local root = if IS_ROBLOX and script.Parent ~= nil then script.Parent.Parent else nil
+	return if root ~= nil and root:IsA("ModuleScript") then requireMod(e, root) else nil
 end
 
--- Computes a stable relative DataModel path (`specs/server/Inventory.spec`) so identically named specs in different
--- directories never collide under `--file`.
-local function relativeSpecPath(mod: ModuleScript, rootAnchor: Instance?, dm: any): string
-	local parts: { string } = {}
-	local cur: Instance? = mod
+local function relativeSpecPath(mod: ModuleScript, anchor: Instance?, dm: any): string
+	local parts: { string }, cur: Instance? = {}, mod
 	while cur ~= nil and cur ~= dm do
 		table.insert(parts, 1, cur.Name)
-		if rootAnchor ~= nil and cur == rootAnchor then break end
+		if anchor ~= nil and cur == anchor then break end
 		cur = cur.Parent
 	end
-	-- Strip leading service/wrapper container (`ReplicatedStorage/Tests/specs/...` -> `specs/...`) when present.
-	if rootAnchor == nil then
-		if
-			#parts >= 3
-			and (parts[1] == "ReplicatedStorage" or parts[1] == "ServerScriptService" or parts[1] == "ServerStorage")
-		then
-			if parts[2] == "Tests" or parts[2] == "Test" then return table.concat(parts, "/", 3) end
-			return table.concat(parts, "/", 2)
-		end
+	if
+		anchor == nil
+		and #parts >= 3
+		and (parts[1] == "ReplicatedStorage" or parts[1] == "ServerScriptService" or parts[1] == "ServerStorage")
+	then
+		return table.concat(parts, "/", if parts[2] == "Tests" or parts[2] == "Test" then 3 else 2)
 	end
 	return table.concat(parts, "/")
 end
 
-local function matchesFileFilter(relPath: string, fileFilter: string): boolean
-	if fileFilter == "" then return true end
-	local normRel = string.lower(registry.normalizeSpecFile(relPath))
-	local normFilter = string.lower(registry.normalizeSpecFile(fileFilter))
-	if normRel == normFilter or string.lower(relPath) == string.lower(fileFilter) then return true end
-	-- Match trailing subpath (`server/Inventory` or `Inventory` matching `specs/server/Inventory`).
-	if #normRel > #normFilter and string.sub(normRel, -(#normFilter + 1)) == "/" .. normFilter then return true end
-	return false
+local function matchFile(rel: string, flt: string): boolean
+	if flt == "" then return true end
+	local nr, nf = string.lower(registry.normalizeSpecFile(rel)), string.lower(registry.normalizeSpecFile(flt))
+	return nr == nf or string.lower(rel) == string.lower(flt) or (#nr > #nf and string.sub(nr, -(#nf + 1)) == "/" .. nf)
 end
-
-local function matchesRequestFiles(relPath: string, request: Request): boolean
-	if request.file ~= nil and request.file ~= "" then
-		if not matchesFileFilter(relPath, request.file) then return false end
-	end
-	if request.files ~= nil and #request.files > 0 then
-		for _, wanted in request.files do
-			if matchesFileFilter(relPath, wanted) then return true end
+local function matchesReqFiles(rel: string, req: Request): boolean
+	if req.file ~= nil and req.file ~= "" and not matchFile(rel, req.file) then return false end
+	if req.files ~= nil and #req.files > 0 then
+		for _, w in req.files do
+			if matchFile(rel, w) then return true end
 		end
 		return false
 	end
 	return true
 end
-
-local function sideEnabled(sideName: string, request: Request): boolean
-	if request.side ~= nil and request.side ~= "" and request.side ~= "all" and request.side ~= sideName then
-		return false
-	end
-	if request.sides ~= nil and #request.sides > 0 then
-		return table.find(request.sides, sideName) ~= nil or table.find(request.sides, "all") ~= nil
+local function sideEnabled(name: string, req: Request): boolean
+	if req.side ~= nil and req.side ~= "" and req.side ~= "all" and req.side ~= name then return false end
+	if req.sides ~= nil and #req.sides > 0 then
+		return table.find(req.sides, name) ~= nil or table.find(req.sides, "all") ~= nil
 	end
 	return true
 end
 
-local function isSpecModule(inst: Instance): boolean
-	if not inst:IsA("ModuleScript") then return false end
-	local name = inst.Name
-	return string.sub(name, -5) == ".spec" or string.sub(name, -5) == "_spec" or string.sub(name, -5) == ".test"
-end
-
-type SpecEntry = { mod: ModuleScript, path: string }
-
-local function collectSpecsUnder(
-	container: Instance,
-	anchor: Instance?,
-	dm: any,
-	out: { SpecEntry },
-	seen: { [ModuleScript]: boolean }
-)
-	if SKIP_AUTO_CONTAINERS[container.Name] then return end
-	if isSpecModule(container) then
-		local m = container :: ModuleScript
-		if not seen[m] then
-			seen[m] = true
-			table.insert(out, { mod = m, path = relativeSpecPath(m, anchor, dm) })
-		end
-	end
-	for _, child in container:GetChildren() do
-		if not SKIP_AUTO_CONTAINERS[child.Name] then collectSpecsUnder(child, anchor, dm, out, seen) end
-	end
-end
-
-local function discoverSpecs(sideDef: Side?, config: Config, isClient: boolean, dm: any): { SpecEntry }
-	local out: { SpecEntry } = {}
-	local seen: { [ModuleScript]: boolean } = {}
-
-	local explicitSource: any = if sideDef ~= nil and sideDef.specs ~= nil then sideDef.specs else config.specs
-	if type(explicitSource) == "function" then explicitSource = (explicitSource :: () -> any)() end
-
-	if explicitSource ~= nil then
-		if isInstanceLike(explicitSource) then
-			collectSpecsUnder(explicitSource, explicitSource, dm, out, seen)
-		elseif type(explicitSource) == "table" then
-			for _, item in explicitSource do
-				if isInstanceLike(item) then collectSpecsUnder(item, item, dm, out, seen) end
+local function discoverSpecs(
+	sideDef: Side?,
+	cfg: Config,
+	isClient: boolean,
+	dm: any
+): { { mod: ModuleScript, path: string } }
+	local out: { { mod: ModuleScript, path: string } }, seen: { [ModuleScript]: boolean } = {}, {}
+	local function walk(node: Instance, anchor: Instance?)
+		if SKIP_CONTAINERS[node.Name] then return end
+		if node:IsA("ModuleScript") then
+			local t = string.sub(node.Name, -5)
+			if (t == ".spec" or t == "_spec" or t == ".test") and not seen[node] then
+				seen[node] = true
+				table.insert(out, { mod = node, path = relativeSpecPath(node, anchor, dm) })
 			end
 		end
-		table.sort(out, function(a: SpecEntry, b: SpecEntry): boolean return a.path < b.path end)
-		return out
-	end
-
-	-- Zero-boilerplate auto-discovery across DataModel services accessible to this side.
-	local rs = getService(dm, "ReplicatedStorage")
-	if rs ~= nil then collectSpecsUnder(rs, nil, dm, out, seen) end
-	if not isClient then
-		local sss = getService(dm, "ServerScriptService")
-		if sss ~= nil then collectSpecsUnder(sss, nil, dm, out, seen) end
-		local ss = getService(dm, "ServerStorage")
-		if ss ~= nil then collectSpecsUnder(ss, nil, dm, out, seen) end
-	else
-		local playersSvc = getService(dm, "Players")
-		local lp: Player? = if playersSvc ~= nil then playersSvc.LocalPlayer else nil
-		if lp ~= nil then
-			local ps = lp:FindFirstChildOfClass("PlayerScripts")
-			if ps ~= nil then collectSpecsUnder(ps, nil, dm, out, seen) end
+		for _, ch in node:GetChildren() do
+			if not SKIP_CONTAINERS[ch.Name] then walk(ch, anchor) end
 		end
-		local sp = getService(dm, "StarterPlayer")
-		if sp ~= nil then collectSpecsUnder(sp, nil, dm, out, seen) end
 	end
-
-	table.sort(out, function(a: SpecEntry, b: SpecEntry): boolean return a.path < b.path end)
+	local explicit: any = if sideDef ~= nil and sideDef.specs ~= nil then sideDef.specs else cfg.specs
+	if type(explicit) == "function" then explicit = (explicit :: () -> any)() end
+	if explicit ~= nil then
+		local items: { any } = if util.typeof(explicit) == "Instance"
+			then { explicit }
+			elseif type(explicit) == "table" then explicit
+			else {}
+		for _, item in items do
+			if util.typeof(item) == "Instance" then walk(item, item) end
+		end
+	else
+		local svcs: { string } = if isClient
+			then { "ReplicatedStorage", "StarterPlayer" }
+			else { "ReplicatedStorage", "ServerScriptService", "ServerStorage" }
+		for _, sName in svcs do
+			local svc = getService(dm, sName)
+			if svc ~= nil then walk(svc, nil) end
+		end
+		if isClient then
+			local players = getService(dm, "Players")
+			local lp: Player? = if players ~= nil then players.LocalPlayer else nil
+			local ps = if lp ~= nil then lp:FindFirstChildOfClass("PlayerScripts") else nil
+			if ps ~= nil then walk(ps, nil) end
+		end
+	end
+	table.sort(
+		out,
+		function(a: { mod: ModuleScript, path: string }, b: { mod: ModuleScript, path: string }) return a.path < b.path end
+	)
 	return out
 end
 
-local function requireSpecFresh(envObj: any, mod: ModuleScript): (boolean, any)
-	if not requiredOnce[mod] then
-		requiredOnce[mod] = true
-		return pcall(requireModule, envObj, mod)
-	end
-	local clone = mod:Clone()
-	clone.Parent = mod.Parent
-	local ok, result = pcall(requireModule, envObj, clone)
-	clone:Destroy()
-	return ok, result
-end
-
 local function buildRunOptions(
-	request: Request,
-	config: Config,
+	req: Request,
+	cfg: Config,
 	targets: { registry.Target },
 	markers: boolean
 ): registry.RunOptions
-	local base: registry.RunOptions = if request.args ~= nil and #request.args > 0
-		then runner.parseCliArgs(request.args)
-		else {}
-
-	if request.filter ~= nil and request.filter ~= "" then base.filter = request.filter end
-	if request.filters ~= nil then base.filters = request.filters end
-	if request.names ~= nil then base.names = request.names end
-	if request.grep ~= nil then base.grep = request.grep end
-	if request.exclude ~= nil then base.exclude = request.exclude end
-	if request.excludes ~= nil then base.excludes = request.excludes end
-	if request.file ~= nil and request.file ~= "" then base.file = registry.normalizeSpecFile(request.file) end
-	if request.files ~= nil then
-		local normFiles: { string } = {}
-		for _, f in request.files do
-			table.insert(normFiles, registry.normalizeSpecFile(f))
+	local base: any, reqAny: any = if req.args ~= nil and #req.args > 0 then runner.parseCliArgs(req.args) else {}, req
+	for _, f in DIRECT_FIELDS do
+		if reqAny[f] ~= nil then base[f] = reqAny[f] end
+	end
+	if req.filter ~= nil and req.filter ~= "" then base.filter = req.filter end
+	if req.file ~= nil and req.file ~= "" then base.file = registry.normalizeSpecFile(req.file) end
+	if req.files ~= nil then
+		local norm: { string } = {}
+		for _, f in req.files do
+			table.insert(norm, registry.normalizeSpecFile(f))
 		end
-		base.files = normFiles
+		base.files = norm
 	end
-	if request.ci ~= nil then base.ci = request.ci end
-	if request.allowFocused ~= nil then base.allowFocused = request.allowFocused end
-	if request.seed ~= nil then base.seed = request.seed end
-	if request.seeds ~= nil then base.seeds = request.seeds end
-	if request.replay ~= nil then base.replay = request.replay end
-	if request.runs ~= nil then base.runs = request.runs end
-	if request.exhaustive ~= nil then base.exhaustive = request.exhaustive end
-	if request.budget ~= nil then base.budget = request.budget end
-	if request.testTimeout ~= nil then
-		base.testTimeout = request.testTimeout
-	elseif request.timeout ~= nil then
-		base.testTimeout = request.timeout
-	end
-	if request.repeatCount ~= nil then
-		base.repeatCount = request.repeatCount
-	elseif request["repeat"] ~= nil then
-		base.repeatCount = request["repeat"]
-	end
-	if request.retry ~= nil then base.retry = request.retry end
-	if request.shuffle ~= nil then base.shuffle = request.shuffle end
-	if request.slowest ~= nil then base.slowest = request.slowest end
-	if request.failFast ~= nil then base.failFast = request.failFast end
-	if request.compact ~= nil then base.compact = request.compact end
-	if request.quiet ~= nil then base.quiet = request.quiet end
-	if request.list ~= nil then base.list = request.list end
-	if request.command ~= nil then
-		base.command = request.command
-	elseif config.command ~= nil and base.command == nil then
-		base.command = config.command
-	end
-
-	base.targets = targets
-	base.markers = markers
-	base.raise = false
-	return base
+	if (req.testTimeout or req.timeout) ~= nil then base.testTimeout = req.testTimeout or req.timeout end
+	if (req.repeatCount or req["repeat"]) ~= nil then base.repeatCount = req.repeatCount or req["repeat"] end
+	base.command = if req.command ~= nil then req.command elseif base.command == nil then cfg.command else base.command
+	base.targets, base.markers, base.raise = targets, markers, false
+	return base :: registry.RunOptions
 end
 
-local function targetsForSide(isClient: boolean, allTargets: boolean): { registry.Target }
-	if isClient then return if allTargets then { "client", "portable" } else { "client" } end
-	return if allTargets then { "roblox", "server", "portable" } else { "roblox", "server" }
+local function isErrorMsgType(t: any, e: any): boolean
+	if t == nil then return false end
+	if t == "MessageError" or tostring(t) == "Enum.MessageType.MessageError" then return true end
+	if e ~= nil and e.Enum ~= nil and e.Enum.MessageType ~= nil and t == e.Enum.MessageType.MessageError then
+		return true
+	end
+	local okE, rbxErr = pcall(function(): any return (Enum :: any).MessageType.MessageError end)
+	return okE and t == rbxErr
 end
-
-type SideOutcome = {
-	side: string,
-	passed: number,
-	failed: number,
-	skipped: number,
-	todo: number,
-	total: number,
-	durationMs: number,
-	failures: { FailureEntry },
-	loadErrors: { { side: string, spec: string, error: string } },
-	seed: number?,
-	seeds: { [string]: number }?,
-}
 
 local function executeSide(
 	sideName: string,
 	sideDef: Side?,
-	config: Config,
-	request: Request,
+	cfg: Config,
+	req: Request,
 	isClient: boolean,
 	isEdit: boolean,
-	emitLiveMarkers: boolean
-): SideOutcome
-	local envObj, dm = resolveEnvAndGame(config)
-	local startAt = nowMs(envObj)
-	local allTargets = if request.allTargets ~= nil then request.allTargets else (config.allTargets == true)
-	local targets = targetsForSide(isClient, allTargets)
-	local doSweep = if request.sweep ~= nil then request.sweep else (config.sweep ~= false)
-	local specs = discoverSpecs(sideDef, config, isClient, dm)
+	liveMarkers: boolean
+): any
+	local e, dm = resolveEnvAndGame(cfg)
+	local startAt = clockMs(e)
+	local allTargets = if req.allTargets ~= nil then req.allTargets else (cfg.allTargets == true)
+	local targets: { registry.Target } = if isClient
+		then (if allTargets then { "client", "portable" } else { "client" })
+		else (if allTargets then { "roblox", "server", "portable" } else { "roblox", "server" })
+	local doSweep = if req.sweep ~= nil then req.sweep else (cfg.sweep ~= false)
+	local failOnErr = if req.failOnScriptErrors ~= nil
+		then req.failOnScriptErrors
+		else (cfg.failOnScriptErrors ~= false)
 
-	local sertMod = resolveSertModule(config, envObj, dm)
 	local ctx: Context = {
-		sert = sertMod,
-		config = config,
+		sert = resolveSert(cfg, e, dm),
+		config = cfg,
 		side = sideName,
 		isServer = not isClient and not isEdit,
 		isClient = isClient,
@@ -513,111 +363,87 @@ local function executeSide(
 			end
 		end
 	end
-
 	local sideState = registry.newState()
 	sideState.side = sideName
-
-	local loadErrors: { { side: string, spec: string, error: string } } = {}
-	local teardownSetup: (() -> ())? = nil
-	local runRes: any = nil
+	local loadErrors: { { side: string, spec: string, error: string } }, failures: { FailureEntry }, scriptErrors: { string } =
+		{}, {}, {}
+	local teardown: (() -> ())?, runRes: any, logConn: any = nil, nil, nil
+	local function addErr(spec: string, err: any)
+		local msg = format.errorText(err)
+		table.insert(loadErrors, { side = sideName, spec = spec, error = msg })
+		table.insert(failures, { side = sideName, name = spec, file = spec, message = msg })
+	end
+	if failOnErr and not req.list then
+		local logSvc = getService(dm, "LogService")
+		if logSvc ~= nil and logSvc.MessageOut ~= nil and type(logSvc.MessageOut.Connect) == "function" then
+			local okC, conn = pcall(logSvc.MessageOut.Connect, logSvc.MessageOut, function(msg: any, mt: any)
+				if isErrorMsgType(mt, e) then table.insert(scriptErrors, tostring(msg)) end
+			end)
+			if okC then logConn = conn end
+		end
+	end
 
 	registry.withState(sideState, function()
 		if sideDef ~= nil and sideDef.setup ~= nil then
 			local setupFn = sideDef.setup
-			local okSetup: boolean, cleanupOrErr: any = xpcall(
-				function(): any return setupFn(ctx) end,
-				function(e: any): any
-					local msg = format.errorText(e)
-					local loc = string.match(msg, "^(.-:%d+):")
-					local tb = util.cleanTraceback(debug.traceback(), loc)
-					return if tb ~= "" then `{msg}\n   stack:\n{tb}` else msg
+			local okS, res = xpcall(function(): any return setupFn(ctx) end, errWithStack)
+			if not okS then return addErr(`<{sideName}.setup>`, res) end
+			if type(res) == "function" then teardown = res end
+		end
+		if sideDef ~= nil then
+			for _, hook in { "beforeEach", "afterEach" } do
+				local fn: any = (sideDef :: any)[hook]
+				if type(fn) == "function" then
+					local cb: (Context) -> (), regHook: any = fn, (registry.api :: any)[hook]
+					regHook(function() cb(ctx) end)
 				end
-			)
-			if not okSetup then
-				table.insert(loadErrors, {
-					side = sideName,
-					spec = `<{sideName}.setup>`,
-					error = format.errorText(cleanupOrErr),
-				})
-				return
 			end
-			if type(cleanupOrErr) == "function" then teardownSetup = cleanupOrErr end
 		end
-
-		if sideDef ~= nil and sideDef.beforeEach ~= nil then
-			local fn = sideDef.beforeEach
-			registry.api.beforeEach(function() fn(ctx) end)
-		end
-		if sideDef ~= nil and sideDef.afterEach ~= nil then
-			local fn = sideDef.afterEach
-			registry.api.afterEach(function() fn(ctx) end)
-		end
-
-		-- Automatic DataModel sweep around every test unless `sweep == false`.
-		local activeSnap: sweep.Snapshot? = nil
-		local prevPostHook = registry.getPostTestHook()
-		local prevActiveEnv = registry.activeEnv()
-		if envObj ~= nil then registry.setActiveEnv(envObj) end
-		if doSweep and not request.list then
+		local activeSnap: sweep.Snapshot?, prevPost, prevEnv = nil, registry.getPostTestHook(), registry.activeEnv()
+		if e ~= nil then registry.setActiveEnv(e) end
+		if doSweep and not req.list then
 			table.insert(
 				sideState.globalHooks.before,
 				1,
-				function() activeSnap = sweep.snapshot({ gameRoot = dm, exclude = config.excludeSweep }) end
+				function() activeSnap = sweep.snapshot({ gameRoot = dm, exclude = cfg.excludeSweep }) end
 			)
-			registry.setPostTestHook(function(testCtx)
+			registry.setPostTestHook(function(tc)
 				local snap = activeSnap
 				activeSnap = nil
 				if snap ~= nil then sweep.restore(snap) end
-				if prevPostHook ~= nil then prevPostHook(testCtx) end
+				if prevPost ~= nil then prevPost(tc) end
 			end)
 		end
-
-		for _, entry in specs do
-			if matchesRequestFiles(entry.path, request) then
-				local loadStart = nowMs(envObj)
+		local clones: { ModuleScript } = {}
+		for _, entry in discoverSpecs(sideDef, cfg, isClient, dm) do
+			if matchesReqFiles(entry.path, req) then
+				local loadStart, mod = clockMs(e), entry.mod
 				sideState.file = entry.path
-				local okReq, exported = requireSpecFresh(envObj, entry.mod)
-				sideState.file = nil
-
-				if not okReq then
-					table.insert(loadErrors, {
-						side = sideName,
-						spec = entry.path,
-						error = format.errorText(exported),
-					})
-				elseif type(exported) == "function" then
-					sideState.file = entry.path
-					local expFn = exported :: (any) -> ()
-					local okFn: boolean, fnErr: any = xpcall(function(): any
-						expFn(ctx)
-						return nil
-					end, function(e: any): any
-						local msg = format.errorText(e)
-						local loc = string.match(msg, "^(.-:%d+):")
-						local tb = util.cleanTraceback(debug.traceback(), loc)
-						return if tb ~= "" then `{msg}\n   stack:\n{tb}` else msg
-					end)
-					sideState.file = nil
-					if not okFn then
-						table.insert(loadErrors, {
-							side = sideName,
-							spec = entry.path,
-							error = format.errorText(fnErr),
-						})
-					end
+				local cl = if requiredOnce[mod] then mod:Clone() else nil
+				if cl ~= nil then
+					cl.Parent = mod.Parent
+					table.insert(clones, cl)
+				else
+					requiredOnce[mod] = true
 				end
-
-				if emitLiveMarkers then
-					emitMarker(
-						"file",
-						`{sideName}|{registry.normalizeSpecFile(entry.path)}|{nowMs(envObj) - loadStart}`
-					)
+				local okReq, exported: any = pcall(requireMod, e, cl or mod)
+				if not okReq then
+					addErr(entry.path, exported)
+				elseif type(exported) == "function" then
+					local okFn, fnErr = xpcall(function(): any
+						(exported :: (any) -> ())(ctx)
+						return nil
+					end, errWithStack)
+					if not okFn then addErr(entry.path, fnErr) end
+				end
+				sideState.file = nil
+				if liveMarkers then
+					emit("file", `{sideName}|{registry.normalizeSpecFile(entry.path)}|{clockMs(e) - loadStart}`)
 				end
 			end
 		end
-
 		if #sideState.tests > 0 then
-			local runOpts = buildRunOptions(request, config, targets, emitLiveMarkers)
+			local runOpts = buildRunOptions(req, cfg, targets, liveMarkers)
 			if sideDef ~= nil and sideDef.timeout ~= nil and runOpts.testTimeout == nil then
 				runOpts.testTimeout = sideDef.timeout
 			end
@@ -625,52 +451,29 @@ local function executeSide(
 			if okRun then
 				runRes = resOrErr
 			else
-				table.insert(loadErrors, {
-					side = sideName,
-					spec = `<{sideName}.runner>`,
-					error = format.errorText(resOrErr),
-				})
+				addErr(`<{sideName}.runner>`, resOrErr)
 			end
 		end
-		if doSweep and not request.list then registry.setPostTestHook(prevPostHook) end
-		if envObj ~= nil then registry.setActiveEnv(prevActiveEnv) end
-
-		if teardownSetup ~= nil then
-			local fnTd = teardownSetup :: () -> ...any
-			local okTd, tdErr = xpcall(fnTd, function(e: any)
-				local msg = format.errorText(e)
-				local loc = string.match(msg, "^(.-:%d+):")
-				local tb = util.cleanTraceback(debug.traceback(), loc)
-				return if tb ~= "" then `{msg}\n   stack:\n{tb}` else msg
-			end)
-			if not okTd then
-				table.insert(loadErrors, {
-					side = sideName,
-					spec = `<{sideName}.teardown>`,
-					error = format.errorText(tdErr),
-				})
-			end
+		for _, cl in clones do
+			pcall(cl.Destroy, cl)
+		end
+		if doSweep and not req.list then registry.setPostTestHook(prevPost) end
+		if e ~= nil then registry.setActiveEnv(prevEnv) end
+		if teardown ~= nil then
+			local okTd, tdErr = xpcall(teardown :: () -> ...any, errWithStack)
+			if not okTd then addErr(`<{sideName}.teardown>`, tdErr) end
 		end
 	end)
 
-	local failures: { FailureEntry } = {}
-	for _, le in loadErrors do
-		table.insert(failures, {
-			side = sideName,
-			name = le.spec,
-			file = le.spec,
-			message = le.error,
-		})
+	if logConn ~= nil then
+		if e ~= nil and type(e.flush) == "function" then pcall(e.flush, e) end
+		pcall(logConn.Disconnect, logConn)
 	end
 	if runRes ~= nil and type(runRes.failures) == "table" then
 		for _, f in runRes.failures do
 			if type(f) == "string" then
-				local parsedName, parsedMsg = string.match(f, "^(.-): (.*)$")
-				table.insert(failures, {
-					side = sideName,
-					name = parsedName or f,
-					message = parsedMsg or f,
-				})
+				local pName, pMsg = string.match(f, "^(.-): (.*)$")
+				table.insert(failures, { side = sideName, name = pName or f, message = pMsg or f })
 			elseif type(f) == "table" then
 				table.insert(failures, {
 					side = sideName,
@@ -681,113 +484,77 @@ local function executeSide(
 			end
 		end
 	end
-
-	local passed = if runRes ~= nil then (runRes.passed or 0) else 0
-	local failed = (if runRes ~= nil then (runRes.failed or 0) else 0) + #loadErrors
-	local skipped = if runRes ~= nil then (runRes.skipped or 0) else 0
-	local todo = if runRes ~= nil then (runRes.todo or 0) else 0
-	local total = passed + failed + skipped + todo
-
+	local scriptFail = if #scriptErrors > 0 then 1 else 0
+	if scriptFail > 0 then
+		local errName, errMsg = `{sideName} · no script errors`, table.concat(scriptErrors, "\n")
+		table.insert(failures, { side = sideName, name = errName, message = errMsg })
+		if liveMarkers then
+			emit("test", jsonEncode(dm, { side = sideName, name = errName, status = "fail", ms = 0, error = errMsg }))
+		end
+	end
+	local passed, skipped, todo =
+		if runRes then (runRes.passed or 0) else 0,
+		if runRes then (runRes.skipped or 0) else 0,
+		if runRes then (runRes.todo or 0) else 0
+	local failed = (if runRes then (runRes.failed or 0) else 0) + #loadErrors + scriptFail
 	return {
 		side = sideName,
 		passed = passed,
 		failed = failed,
 		skipped = skipped,
 		todo = todo,
-		total = total,
-		durationMs = nowMs(envObj) - startAt,
+		total = passed + failed + skipped + todo,
+		durationMs = clockMs(e) - startAt,
 		failures = failures,
 		loadErrors = loadErrors,
-		seed = if runRes ~= nil then runRes.seed else nil,
-		seeds = if runRes ~= nil then runRes.seeds else nil,
+		seed = if runRes then runRes.seed else nil,
+		seeds = if runRes then runRes.seeds else nil,
+		registered = #sideState.tests,
+		allTargets = allTargets,
 	}
 end
 
-local function decodeRequestValue(dm: any, raw: string): Request?
-	if raw == "" then return nil end
-	local ok, decoded = jsonDecode(dm, raw)
-	if ok and type(decoded) == "table" then return decoded :: Request end
-	return nil
-end
-
-local function ensureComms(config: Config, envObj: any, dm: any): (StringValue, RemoteEvent)
+local function ensureComms(cfg: Config, e: any, dm: any): (StringValue, RemoteEvent)
 	local rs = getService(dm, "ReplicatedStorage")
 	if rs == nil then error("Runner: ReplicatedStorage is unavailable in active DataModel", 0) end
-	local reqName = config.requestName or DEFAULT_REQUEST_NAME
-	local resName = config.resultName or DEFAULT_RESULT_NAME
-
-	local reqVal = rs:FindFirstChild(reqName) :: StringValue?
-	if reqVal == nil then
-		local created = newInstance(envObj, "StringValue")
-		created.Name = reqName
-		created.Value = ""
-		created.Parent = rs
-		reqVal = created
+	local function ensure(name: string, cls: string, initVal: string?): any
+		local inst = rs:FindFirstChild(name)
+		if inst ~= nil then return inst end
+		inst = if e ~= nil and e.Instance ~= nil then e.Instance.new(cls) else Instance.new(cls :: any)
+		inst.Name = name
+		if initVal ~= nil then inst.Value = initVal end
+		inst.Parent = rs
+		return inst
 	end
-
-	local resRemote = rs:FindFirstChild(resName) :: RemoteEvent?
-	if resRemote == nil then
-		local created = newInstance(envObj, "RemoteEvent")
-		created.Name = resName
-		created.Parent = rs
-		resRemote = created
-	end
-
-	return reqVal :: StringValue, resRemote :: RemoteEvent
+	return ensure(cfg.requestName or "sert.Request", "StringValue", "") :: StringValue,
+		ensure(cfg.resultName or "sert.Result", "RemoteEvent", nil) :: RemoteEvent
 end
 
-local function expectedClientCount(request: Request, config: Config, dm: any): number
-	if not sideEnabled("client", request) then return 0 end
-	if request.clients ~= nil then return math.max(0, request.clients) end
-	if config.clients ~= nil then return math.max(0, config.clients) end
-	-- Studio `Run` mode (`IsRunMode() == true`) has no client VM.
-	local rs = getService(dm, "RunService")
-	local okRunMode, isRunMode = pcall(function() return if rs ~= nil then rs:IsRunMode() else false end)
-	if okRunMode and isRunMode then return 0 end
-	if config.sides ~= nil and config.sides.client == nil then return 0 end
-	return 1
-end
-
-local function mergeOutcomes(
-	runId: string,
-	config: Config,
-	request: Request,
-	outcomes: { SideOutcome },
-	startAt: number
+local function runSession(
+	cfg: Config,
+	req: Request,
+	body: (e: any, dm: any, runId: string, startAt: number) -> { any }
 ): Verdict
-	local counts: Counts = { passed = 0, failed = 0, skipped = 0, todo = 0, total = 0 }
-	local sides: { [string]: any } = {}
-	local failures: { FailureEntry } = {}
-	local loadErrors: { { side: string, spec: string, error: string } } = {}
-	local seeds: { [string]: number } = {}
-	local primarySeed: number? = request.seed
-
+	local e, dm = resolveEnvAndGame(cfg)
+	local runId, startAt = req.runId or nextGuid(dm), clockMs(e)
+	req.runId = runId
+	emit("run:start", runId)
+	local outcomes = body(e, dm, runId, startAt)
+	local counts: any = { passed = 0, failed = 0, skipped = 0, todo = 0, total = 0 }
+	local sides: { [string]: any }, failures: { FailureEntry }, loadErrors: { { side: string, spec: string, error: string } } =
+		{}, {}, {}
+	local seeds: { [string]: number }, primarySeed: number?, skippedPortable = {}, req.seed, 0
 	for _, o in outcomes do
-		counts.passed += o.passed
-		counts.failed += o.failed
-		counts.skipped += o.skipped
-		counts.todo += o.todo
-		counts.total += o.total
-
-		local existingSide = sides[o.side]
-		if existingSide == nil then
-			sides[o.side] = {
-				passed = o.passed,
-				failed = o.failed,
-				skipped = o.skipped,
-				todo = o.todo,
-				total = o.total,
-				durationMs = o.durationMs,
-			}
-		else
-			existingSide.passed += o.passed
-			existingSide.failed += o.failed
-			existingSide.skipped += o.skipped
-			existingSide.todo += o.todo
-			existingSide.total += o.total
-			existingSide.durationMs = math.max(existingSide.durationMs, o.durationMs)
+		if o.registered ~= nil and o.registered > 0 and o.allTargets == false then
+			skippedPortable += o.registered
 		end
-
+		local cur = sides[o.side] or { passed = 0, failed = 0, skipped = 0, todo = 0, total = 0, durationMs = 0 }
+		sides[o.side] = cur
+		for _, k in COUNT_FIELDS do
+			counts[k] += o[k]
+			cur[k] += o[k]
+		end
+		cur.durationMs = math.max(cur.durationMs, o.durationMs)
 		for _, f in o.failures do
 			table.insert(failures, f)
 		end
@@ -801,23 +568,20 @@ local function mergeOutcomes(
 			end
 		end
 	end
-
-	local listed = request.list == true
-	local passed = if listed then counts.failed == 0 else (counts.failed == 0 and counts.passed > 0)
-	local reason: string? = nil
-	if listed then
-		reason = `listed {counts.total}`
-	elseif counts.failed == 0 and counts.passed == 0 then
-		reason = "no test ran: nothing matched the selection"
-	end
-
-	return {
+	local listed = req.list == true
+	local reason: string? = if listed
+		then `listed {counts.total}`
+		elseif counts.failed == 0 and counts.passed == 0 then (if skippedPortable > 0
+			then `no test ran: 0 tests matched Studio targets ({skippedPortable} registered test(s) skipped because allTargets = false; tag tests with sert.test.server/client/roblox or set allTargets = true)`
+			else "no test ran: nothing matched the selection")
+		else nil
+	local verdict: Verdict = {
 		runId = runId,
-		name = config.name or "sert",
-		mode = request.mode,
-		passed = passed,
+		name = cfg.name or "sert",
+		mode = req.mode,
+		passed = if listed then counts.failed == 0 else (counts.failed == 0 and counts.passed > 0),
 		failed = counts.failed,
-		durationMs = nowMs((resolveEnvAndGame(config))) - startAt,
+		durationMs = clockMs(e) - startAt,
 		counts = counts,
 		sides = sides,
 		failures = failures,
@@ -827,311 +591,235 @@ local function mergeOutcomes(
 		listed = if listed then true else nil,
 		reason = reason,
 	}
+	local enc = jsonEncode(dm, verdict)
+	emit("result", enc)
+	emit("verdict", enc)
+	emit("run:end", runId)
+	return verdict
 end
 
-local function emitFinalVerdict(dm: any, verdict: Verdict)
-	emitJsonMarker(dm, "result", verdict)
-	emitJsonMarker(dm, "verdict", verdict)
-	emitMarker("run:end", verdict.runId)
-end
-
--- Waits briefly on real Play Solo client boot until `CoreGui` finishes mounting the topbar (`GuiService:GetGuiInset()`)
--- so frame-0 client UI specs never observe a false-positive 58px `IgnoreGuiInset` shift on frame 1.
-local clientBootSettled = false
-
-local function settleClientBoot(dm: any)
-	if clientBootSettled or not IS_ROBLOX then return end
-	clientBootSettled = true
-	local rs = getService(dm, "RunService")
-	local gs = getService(dm, "GuiService")
-	if rs == nil or rs.RenderStepped == nil or gs == nil then return end
-	local prevY = -1
-	local stable = 0
-	for _ = 1, 15 do
-		(rs.RenderStepped :: any):Wait()
-		local okInset, topLeft = pcall(gs.GetGuiInset, gs)
-		local curY = if okInset and topLeft ~= nil then topLeft.Y else 0
-		if curY == prevY and (curY > 0 or stable >= 3) then
-			stable += 1
-			if stable >= 2 then break end
-		elseif curY == prevY then
-			stable += 1
-		else
-			prevY = curY
-			stable = 0
-		end
-	end
-end
-
---- Runs a single coordinated server + N-client test pass and returns the aggregated `Verdict`.
 function Runner.runOnce(config: Config?, request: Request?): Verdict
-	local cfg: Config = config or {}
-	local envObj, dm = resolveEnvAndGame(cfg)
-	local req: Request = if request ~= nil then table.clone(request) else {}
-	local runId = req.runId or nextGuid(dm)
-	req.runId = runId
-
-	local startAt = nowMs(envObj)
-	emitMarker("run:start", runId)
-
-	local outcomes: { SideOutcome } = {}
-	local numClients = expectedClientCount(req, cfg, dm)
-	local reqVal, resRemote = ensureComms(cfg, envObj, dm)
-
-	local clientReports: { SideOutcome } = {}
-	local seenPlayers: { [any]: boolean } = {}
-	local receivedClients = 0
-	local clientConn: RBXScriptConnection? = nil
-
-	if numClients > 0 then
-		clientConn = resRemote.OnServerEvent:Connect(function(player: Player, payload: any)
-			if type(payload) ~= "table" or payload.runId ~= runId then return end
-			local pAny: any = player
-			local pKey: any = if pAny ~= nil then pAny else receivedClients + 1
-			if seenPlayers[pKey] then return end
-			seenPlayers[pKey] = true
-			receivedClients += 1
-
-			local outcome: SideOutcome = payload.outcome
-			if type(outcome) == "table" then
-				local pName = if pAny ~= nil then tostring(pAny.Name) else tostring(receivedClients)
-				local clientLabel = if numClients > 1 then `client:{pName}` else "client"
-				outcome.side = clientLabel
+	local cfg: Config, req: Request = config or {}, if request ~= nil then table.clone(request) else {}
+	return runSession(cfg, req, function(e, dm, runId, startAt)
+		local numClients = 0
+		if sideEnabled("client", req) then
+			if req.clients ~= nil or cfg.clients ~= nil then
+				numClients = math.max(0, (req.clients or cfg.clients) :: number)
+			else
+				local rs = getService(dm, "RunService")
+				local okR, isRun = pcall(function() return if rs ~= nil then rs:IsRunMode() else false end)
+				numClients = if (okR and isRun) or (cfg.sides ~= nil and cfg.sides.client == nil) then 0 else 1
+			end
+		end
+		local outcomes: { any }, clientReports: { any }, seenPlayers: { [any]: boolean }, received = {}, {}, {}, 0
+		local reqVal, resRemote = ensureComms(cfg, e, dm)
+		local clientConn: RBXScriptConnection? = nil
+		if numClients > 0 then
+			clientConn = resRemote.OnServerEvent:Connect(function(player: Player, payload: any)
+				if type(payload) ~= "table" or payload.runId ~= runId then return end
+				local pAny: any = player
+				local pKey: any = if pAny ~= nil then pAny else received + 1
+				if seenPlayers[pKey] then return end
+				seenPlayers[pKey], received = true, received + 1
+				local outcome: any = payload.outcome
+				if type(outcome) ~= "table" then return end
+				local label = if numClients > 1
+					then `client:{if pAny ~= nil then tostring(pAny.Name) else tostring(received)}`
+					else "client"
+				outcome.side = label
 				if type(payload.markerLines) == "table" then
-					for _, rawLine in payload.markerLines do
-						if type(rawLine) == "string" then
-							local testJson = string.match(rawLine, "^%[sert%-test%] (.+)$")
-							if testJson ~= nil then
-								local okDec, parsed = jsonDecode(dm, testJson)
-								if okDec and type(parsed) == "table" then
-									parsed.side = clientLabel
-									emitJsonMarker(dm, "test", parsed)
+					for _, line in payload.markerLines do
+						if type(line) == "string" then
+							local tj = string.match(line, "^%[sert%-test%] (.+)$")
+							if tj ~= nil then
+								local okD, parsed = jsonDecode(dm, tj)
+								if okD and type(parsed) == "table" then
+									parsed.side = label
+									emit("test", jsonEncode(dm, parsed))
 								end
-							elseif not (req.list and receivedClients > 1) then
-								registry.output.print(rawLine)
+							elseif not (req.list and received > 1) then
+								registry.output.print(line)
 							end
 						end
 					end
 				end
 				table.insert(clientReports, outcome)
+			end)
+			reqVal.Value = jsonEncode(dm, req)
+		end
+		if sideEnabled("server", req) then
+			table.insert(
+				outcomes,
+				executeSide("server", if cfg.sides ~= nil then cfg.sides.server else nil, cfg, req, false, false, true)
+			)
+		end
+		if numClients > 0 then
+			local tLib: any, timeoutSec =
+				if e ~= nil and e.task ~= nil then e.task else task, req.deadline or cfg.clientTimeout or 60
+			local deadline = clockMs(e) / 1000 + timeoutSec
+			while received < numClients and clockMs(e) / 1000 < deadline do
+				if tLib ~= nil and tLib.wait ~= nil then
+					(tLib.wait :: (number) -> any)(0.02)
+				else
+					break
+				end
 			end
-		end)
-
-		local clientReq: Request = table.clone(req)
-		clientReq.runId = runId
-		reqVal.Value = jsonEncode(dm, clientReq)
-	end
-
-	-- Run server side unless restricted to client-only.
-	if sideEnabled("server", req) then
-		local serverSideDef = if cfg.sides ~= nil then cfg.sides.server else nil
-		local serverOutcome = executeSide("server", serverSideDef, cfg, req, false, false, true)
-		table.insert(outcomes, serverOutcome)
-	end
-
-	-- Wait for all `expectedClients` distinct client reports.
-	if numClients > 0 then
-		local tLib = taskLib(envObj)
-		local timeoutSec = req.deadline or cfg.clientTimeout or DEFAULT_CLIENT_TIMEOUT
-		local deadline = clockNow(envObj) + timeoutSec
-		while receivedClients < numClients and clockNow(envObj) < deadline do
-			if tLib ~= nil and tLib.wait ~= nil then
-				(tLib.wait :: (number) -> any)(0.02)
-			else
-				break
+			if clientConn ~= nil then clientConn:Disconnect() end
+			for _, co in clientReports do
+				table.insert(outcomes, co)
+			end
+			if received < numClients then
+				local msg =
+					`Timed out after {timeoutSec}s waiting for {numClients - received} of {numClients} client report(s)`
+				table.insert(outcomes, {
+					side = "client",
+					passed = 0,
+					failed = 1,
+					skipped = 0,
+					todo = 0,
+					total = 1,
+					durationMs = clockMs(e) - startAt,
+					failures = { { side = "client", name = "<client-handoff>", message = msg } },
+					loadErrors = { { side = "client", spec = "<client-handoff>", error = msg } },
+				})
 			end
 		end
-		if clientConn ~= nil then clientConn:Disconnect() end
-
-		for _, co in clientReports do
-			table.insert(outcomes, co)
-		end
-
-		if receivedClients < numClients then
-			local missing = numClients - receivedClients
-			local msg = `Timed out after {timeoutSec}s waiting for {missing} of {numClients} client report(s)`
-			table.insert(outcomes, {
-				side = "client",
-				passed = 0,
-				failed = 1,
-				skipped = 0,
-				todo = 0,
-				total = 1,
-				durationMs = nowMs(envObj) - startAt,
-				failures = { { side = "client", name = "<client-handoff>", message = msg } },
-				loadErrors = { { side = "client", spec = "<client-handoff>", error = msg } },
-				seed = nil,
-				seeds = nil,
-			})
-		end
-	end
-
-	local verdict = mergeOutcomes(runId, cfg, req, outcomes, startAt)
-	emitFinalVerdict(dm, verdict)
-	return verdict
+		return outcomes
+	end)
 end
 
---- Starts the server test coordinator (`Runner.server(config?)`). Runs a `StudioTestService` session when test args are
---- present and listens for warm re-run requests on `sert.Request`.
 function Runner.server(config: Config?): { stop: () -> (), runOnce: (req: Request?) -> Verdict }
 	local cfg: Config = config or {}
-	local envObj, dm = resolveEnvAndGame(cfg)
-	local tLib = taskLib(envObj)
-	local reqVal = ensureComms(cfg, envObj, dm)
-	local lastRunId: string? = nil
-
-	local function handleValue(raw: string)
-		local req = decodeRequestValue(dm, raw)
-		if req == nil then return end
-		if req.runId ~= nil and req.runId == lastRunId then return end
-		local runId = req.runId or nextGuid(dm)
-		lastRunId = runId
-		req.runId = runId
-		Runner.runOnce(cfg, req)
+	local e, dm = resolveEnvAndGame(cfg)
+	local tLib: any, reqVal, lastRunId: string? =
+		if e ~= nil and e.task ~= nil then e.task else task, ensureComms(cfg, e, dm), nil
+	local function dispatch(req: Request, dedupe: boolean): Verdict?
+		if dedupe and req.runId ~= nil and req.runId == lastRunId then return nil end
+		local r = table.clone(req)
+		lastRunId = r.runId or nextGuid(dm)
+		r.runId = lastRunId
+		return Runner.runOnce(cfg, r)
 	end
-
-	local conn = reqVal.Changed:Connect(handleValue)
+	local function onVal(raw: string)
+		if raw == "" then return end
+		local ok, dec = jsonDecode(dm, raw)
+		if ok and type(dec) == "table" then dispatch(dec :: Request, true) end
+	end
+	local conn = reqVal.Changed:Connect(onVal)
 	if reqVal.Value ~= "" then
-		tLib.spawn(handleValue, reqVal.Value)
+		tLib.spawn(onVal, reqVal.Value)
 	else
 		tLib.spawn(function()
 			local studioReq = Runner.args(5, cfg)
-			if studioReq == nil then return end
-			local rid = studioReq.runId or nextGuid(dm)
-			if rid == lastRunId then return end
-			lastRunId = rid
-			local r = table.clone(studioReq)
-			r.runId = rid
-			local verdict = Runner.runOnce(cfg, r)
-			local sts = getService(dm, "StudioTestService")
-			if sts ~= nil then pcall((sts :: any).EndTest, sts, verdict) end
+			local verdict = if studioReq ~= nil then dispatch(studioReq, true) else nil
+			if verdict ~= nil then
+				local sts = getService(dm, "StudioTestService")
+				if sts ~= nil then pcall((sts :: any).EndTest, sts, verdict) end
+			end
 		end)
 	end
-
 	return {
 		stop = function() conn:Disconnect() end,
-		runOnce = function(req: Request?): Verdict
-			local r: Request = if req ~= nil then table.clone(req) else {}
-			local rid = r.runId or nextGuid(dm)
-			lastRunId = rid
-			r.runId = rid
-			return Runner.runOnce(cfg, r)
-		end,
+		runOnce = function(req: Request?): Verdict return dispatch(req or {}, false) :: Verdict end,
 	}
 end
 
---- Starts the client test listener (`Runner.client(config?)`), executing `{"client"}` target specs for each `runId`
---- broadcast on `sert.Request` and reporting back via `sert.Result`.
 function Runner.client(config: Config?): { stop: () -> () }
 	local cfg: Config = config or {}
-	local envObj, dm = resolveEnvAndGame(cfg)
-	local tLib = taskLib(envObj)
-	local rs = getService(dm, "ReplicatedStorage")
+	local e, dm = resolveEnvAndGame(cfg)
+	local tLib: any, rs = if e ~= nil and e.task ~= nil then e.task else task, getService(dm, "ReplicatedStorage")
 	if rs == nil then error("Runner.client: ReplicatedStorage is unavailable in active DataModel", 0) end
-	local reqName = cfg.requestName or DEFAULT_REQUEST_NAME
-	local resName = cfg.resultName or DEFAULT_RESULT_NAME
-
-	local reqVal = rs:WaitForChild(reqName, 30) :: StringValue?
-	local resRemote = rs:WaitForChild(resName, 30) :: RemoteEvent?
+	local reqName, resName = cfg.requestName or "sert.Request", cfg.resultName or "sert.Result"
+	local reqVal, resRemote = rs:WaitForChild(reqName, 30) :: StringValue?, rs:WaitForChild(resName, 30) :: RemoteEvent?
 	if reqVal == nil or resRemote == nil then
 		error(`Runner.client: timed out waiting for ReplicatedStorage.{reqName} / {resName}`, 0)
 	end
-
-	local lastRunId: string? = nil
-	local clientSideDef = if cfg.sides ~= nil then cfg.sides.client else nil
-
-	local function onRequestRaw(raw: string)
-		local req = decodeRequestValue(dm, raw)
-		if req == nil or req.runId == nil or req.runId == lastRunId then return end
-		if not sideEnabled("client", req) then return end
-		lastRunId = req.runId
-
-		settleClientBoot(dm)
-
-		-- Capture `[sert-...]` marker lines emitted on this client so the server replays them deterministically.
-		local markerLines: { string } = {}
-		local outcome: SideOutcome
-		local lines = registry.output.capture(
-			function() outcome = executeSide("client", clientSideDef, cfg, req, true, false, true) end
-		)
-		for _, line in lines do
-			if string.match(line, "^%[sert%-") ~= nil then table.insert(markerLines, line) end
+	local lastRunId: string?, clientSide = nil, if cfg.sides ~= nil then cfg.sides.client else nil
+	local function onReq(raw: string)
+		if raw == "" then return end
+		local okD, req = jsonDecode(dm, raw)
+		if
+			not okD
+			or type(req) ~= "table"
+			or req.runId == nil
+			or req.runId == lastRunId
+			or not sideEnabled("client", req :: Request)
+		then
+			return
 		end
-
-		(resRemote :: RemoteEvent):FireServer({
-			runId = req.runId,
-			outcome = outcome,
-			markerLines = markerLines,
-		})
+		lastRunId = req.runId
+		if not clientBootSettled and IS_ROBLOX then
+			clientBootSettled = true
+			local runSvc, gs = getService(dm, "RunService"), getService(dm, "GuiService")
+			if runSvc ~= nil and runSvc.RenderStepped ~= nil and gs ~= nil then
+				local prevY, stable = -1, 0
+				for _ = 1, 15 do
+					(runSvc.RenderStepped :: any):Wait()
+					local okI, tl = pcall(gs.GetGuiInset, gs)
+					local curY = if okI and tl ~= nil then tl.Y else 0
+					stable = if curY == prevY then stable + 1 else 0
+					prevY = curY
+					if (curY > 0 and stable >= 2) or stable >= 4 then break end
+				end
+			end
+		end
+		local markers: { string }, outcome: any = {}, nil
+		for _, line in
+			registry.output.capture(
+				function() outcome = executeSide("client", clientSide, cfg, req :: Request, true, false, true) end
+			)
+		do
+			if string.match(line, "^%[sert%-") ~= nil then table.insert(markers, line) end
+		end
+		(resRemote :: RemoteEvent):FireServer({ runId = req.runId, outcome = outcome, markerLines = markers })
 	end
-
-	local conn = (reqVal :: StringValue).Changed:Connect(onRequestRaw)
-	if (reqVal :: StringValue).Value ~= "" then tLib.spawn(onRequestRaw, (reqVal :: StringValue).Value) end
-
-	return {
-		stop = function() conn:Disconnect() end,
-	}
+	local conn = (reqVal :: StringValue).Changed:Connect(onReq)
+	if (reqVal :: StringValue).Value ~= "" then tLib.spawn(onReq, (reqVal :: StringValue).Value) end
+	return { stop = function() conn:Disconnect() end }
 end
 
---- Executes specs in Studio Edit mode (`Runner.edit(config?, requestOrArgs?)`) with fresh `ModuleScript:Clone()` reloads.
 function Runner.edit(config: Config?, requestOrArgs: (Request | { string })?): Verdict
 	local cfg: Config = config or {}
-	local envObj, dm = resolveEnvAndGame(cfg)
 	local req: Request
-	if
-		type(requestOrArgs) == "table"
-		and (#(requestOrArgs :: { any }) > 0 or next(requestOrArgs :: { [any]: any }) == nil)
-	then
-		local isArray = true
+	if type(requestOrArgs) == "table" then
+		local hasKey, hasNonNum = false, false
 		for k in next, requestOrArgs :: { [any]: any } do
+			hasKey = true
 			if type(k) ~= "number" then
-				isArray = false
+				hasNonNum = true
 				break
 			end
 		end
-		if isArray then
-			req = ({ args = requestOrArgs :: { string } } :: any) :: Request
-		else
-			req = table.clone((requestOrArgs :: any) :: Request)
-		end
+		req = if hasKey and not hasNonNum
+			then ({ args = requestOrArgs :: { string } } :: any) :: Request
+			else table.clone((requestOrArgs :: any) :: Request)
 	else
-		local studioReq = Runner.args(0, cfg)
-		req = if studioReq ~= nil then table.clone(studioReq) else {} :: Request
+		local sReq = Runner.args(0, cfg)
+		req = if sReq ~= nil then table.clone(sReq) else {} :: Request
 	end
 	if req.mode == nil then req.mode = "edit" end
-
-	local runId = req.runId or nextGuid(dm)
-	req.runId = runId
-	local startAt = nowMs(envObj)
-	emitMarker("run:start", runId)
-
-	local outcomes: { SideOutcome } = {}
-	if cfg.sides ~= nil then
-		local order: { string } = cfg.order or { "server", "client" }
-		for _, sName in order do
-			local sDef = cfg.sides[sName]
-			if sDef ~= nil and sideEnabled(sName, req) then
-				table.insert(outcomes, executeSide(sName, sDef, cfg, req, sName == "client", true, true))
+	return runSession(cfg, req, function()
+		local outcomes: { any } = {}
+		if cfg.sides ~= nil then
+			for _, sName in (cfg.order or { "server", "client" }) :: { string } do
+				local sDef = cfg.sides[sName]
+				if sDef ~= nil and sideEnabled(sName, req) then
+					table.insert(outcomes, executeSide(sName, sDef, cfg, req, sName == "client", true, true))
+				end
 			end
+		else
+			local editReq: Request = table.clone(req)
+			if editReq.allTargets == nil then editReq.allTargets = true end
+			table.insert(outcomes, executeSide("edit", nil, cfg, editReq, false, true, true))
 		end
-	else
-		local editReq: Request = table.clone(req)
-		if editReq.allTargets == nil then editReq.allTargets = true end
-		table.insert(outcomes, executeSide("edit", nil, cfg, editReq, false, true, true))
-	end
-
-	local verdict = mergeOutcomes(runId, cfg, req, outcomes, startAt)
-	emitFinalVerdict(dm, verdict)
-	return verdict
+		return outcomes
+	end)
 end
 
---- Executes specs in Roblox Open Cloud Luau Execution (`Runner.cloud(config?, request?)`) and returns the `Verdict`.
 function Runner.cloud(config: Config?, request: Request?): Verdict
-	local cfg: Config = config or {}
 	local req: Request = if request ~= nil then table.clone(request) else {}
-	req.clients = 0
-	if req.mode == nil then req.mode = "cloud" end
-	return Runner.runOnce(cfg, req)
+	req.clients, req.mode = 0, req.mode or "cloud"
+	return Runner.runOnce(config or {}, req)
 end
 
 return Runner

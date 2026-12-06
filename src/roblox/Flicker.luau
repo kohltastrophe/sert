@@ -1,21 +1,13 @@
 --!strict
--- Frame-by-frame UI geometry stability recorder (`sert.roblox.Flicker`). Detects single-frame mount jumps,
--- visibility blinks, and post-mount jitter across both Roblox Studio and headless `sert.env`.
+-- Frame-by-frame UI geometry stability recorder (`sert.roblox.Flicker`).
 
 local Layout = require("./Layout")
 local registry = require("../core/registry")
 local util = require("../core/util")
 
-local geometry = Layout.geometry
+local geometry, Flicker = Layout.geometry, {}
 
-local Flicker = {}
-
-export type Sample = {
-	frame: number,
-	visible: boolean,
-	rect: Layout.Rect?,
-}
-
+export type Sample = { frame: number, visible: boolean, rect: Layout.Rect? }
 export type Options = {
 	maxFrames: number?,
 	stableFrames: number?,
@@ -27,7 +19,6 @@ export type Options = {
 	step: (() -> ())?,
 	runService: any?,
 }
-
 export type Result = {
 	label: string?,
 	frames: number,
@@ -44,75 +35,51 @@ export type Result = {
 local function sameSize(a: Layout.Rect, b: Layout.Rect, eps: number): boolean
 	return math.abs(a.w - b.w) <= eps and math.abs(a.h - b.h) <= eps
 end
-
-local function sameRect(a: Layout.Rect, b: Layout.Rect, eps: number, positionOnly: boolean?): boolean
-	local posMatch = math.abs(a.x - b.x) <= eps and math.abs(a.y - b.y) <= eps
-	return if positionOnly then posMatch else posMatch and sameSize(a, b, eps)
+local function sameRect(a: Layout.Rect, b: Layout.Rect, eps: number, posOnly: boolean?): boolean
+	return math.abs(a.x - b.x) <= eps and math.abs(a.y - b.y) <= eps and (posOnly == true or sameSize(a, b, eps))
 end
 
-local function detectBlink(samples: { Sample }, startFrame: number): Sample?
-	local state = 0
-	for _, s in samples do
-		if s.frame >= startFrame then
-			if state == 0 and s.visible then
-				state = 1
-			elseif state == 1 and not s.visible then
-				state = 2
-			elseif state == 2 and s.visible then
-				return s
-			end
-		end
-	end
-	return nil
-end
-
---- Evaluates `result.samples` and returns a new `Result` table with `.ok`, `.problem`, `.first`, and `.settled` populated.
---- Never mutates `result` in place.
 function Flicker.judge(result: Result, options: Options?): Result
 	local opts: Options = options or {}
 	local eps = opts.tolerance or result.tolerance or 1
 	local posOnly = if opts.positionOnly ~= nil then opts.positionOnly else (result.positionOnly == true)
 	local fromSize = if opts.fromSettledSize ~= nil then opts.fromSettledSize else (result.fromSettledSize == true)
-
-	local out: Result = table.clone(result)
-	out.tolerance = eps
-	out.positionOnly = posOnly
-	out.fromSettledSize = fromSize
-
-	local shown: { Sample } = {}
+	local out: Result, shown: { Sample } = table.clone(result), {}
+	out.tolerance, out.positionOnly, out.fromSettledSize = eps, posOnly, fromSize
 	for _, s in result.samples do
 		if s.visible and s.rect ~= nil then table.insert(shown, s) end
 	end
-
 	if #shown == 0 then
-		out.ok = false
-		out.problem = "never-visible"
-		out.first = nil
-		out.settled = nil
+		out.ok, out.problem, out.first, out.settled = false, "never-visible", nil, nil
 		return out
 	end
-
 	if fromSize then
-		local finalRect = shown[#shown].rect :: Layout.Rect
-		local settleStart = #shown
-		while settleStart > 1 and sameSize(shown[settleStart - 1].rect :: Layout.Rect, finalRect, eps) do
-			settleStart -= 1
+		local finalRect, start = shown[#shown].rect :: Layout.Rect, #shown
+		while start > 1 and sameSize(shown[start - 1].rect :: Layout.Rect, finalRect, eps) do
+			start -= 1
 		end
-		shown = table.move(shown, settleStart, #shown, 1, {})
+		shown = table.move(shown, start, #shown, 1, {})
 	end
+	local first, settled = shown[1], shown[#shown]
+	out.first, out.settled = first, settled
 
-	local first = shown[1]
-	local settled = shown[#shown]
-	out.first = first
-	out.settled = settled
-
-	local blinkSample = detectBlink(result.samples, first.frame)
-	if blinkSample ~= nil then
-		out.ok = false
-		out.problem = "blinked"
+	local state = 0
+	for _, s in result.samples do
+		if s.frame >= first.frame then
+			if state == 0 and s.visible then
+				state = 1
+			elseif state == 1 and not s.visible then
+				state = 2
+			elseif state == 2 and s.visible then
+				out.ok, out.problem = false, "blinked"
+				return out
+			end
+		end
+	end
+	if state == 2 then
+		out.ok, out.problem = false, "blinked"
 		return out
 	end
-
 	local steady = true
 	for i = 2, #shown do
 		if not sameRect(shown[i].rect :: Layout.Rect, settled.rect :: Layout.Rect, eps, posOnly) then
@@ -120,106 +87,79 @@ function Flicker.judge(result: Result, options: Options?): Result
 			break
 		end
 	end
-
 	local matchedFirst = sameRect(first.rect :: Layout.Rect, settled.rect :: Layout.Rect, eps, posOnly)
-	if matchedFirst and steady then
-		out.ok = true
-		out.problem = nil
-	elseif not matchedFirst then
-		out.ok = false
-		out.problem = "jumped"
-	else
-		out.ok = false
-		out.problem = "jittered"
-	end
+	out.ok = matchedFirst and steady
+	out.problem = if out.ok then nil elseif not matchedFirst then "jumped" else "jittered"
 	return out
 end
 
-local function stepOnce(opts: Options)
-	if opts.step ~= nil then
-		opts.step()
-		return
-	end
-	if opts.runService ~= nil then
-		Layout.stepFrame(opts.runService)
-		return
-	end
-	local activeEnv: any = registry.activeEnv()
-	if activeEnv ~= nil and type(activeEnv.step) == "function" then
-		(activeEnv.step :: (any) -> ())(activeEnv)
-		return
-	end
-	Layout.stepFrame(nil)
-end
-
---- Mounts via `mount()` (or observes an already-mounted `GuiObject` / `{ target, cleanup }`) across frames until its
---- screen rect stabilizes, then returns a judged `Result` without mutating caller options.
 function Flicker.record(target: (() -> any) | GuiObject | { [string]: any }, options: Options?): Result
 	local opts: Options = options or {}
-	local maxFrames = opts.maxFrames or 60
-	local needStable = opts.stableFrames or 4
-	local eps = opts.tolerance or 1
-	local anchor = opts.anchor == true
-	local posOnly = opts.positionOnly == true
-	local fromSize = opts.fromSettledSize == true
+	local maxF, need, eps = opts.maxFrames or 60, opts.stableFrames or 4, opts.tolerance or 1
+	local anchor, posOnly, fromSize, stillEps =
+		opts.anchor == true,
+		opts.positionOnly == true,
+		opts.fromSettledSize == true,
+		math.min(opts.tolerance or 1, 0.05)
 
 	local mounted: any = if type(target) == "function" then (target :: () -> any)() else target
-	local maybeSubject: GuiObject?
-	local cleanup: (() -> ())? = nil
+	local maybeSubj: GuiObject?, cleanup: (() -> ())? = mounted :: any, nil
 	if type(mounted) == "table" and util.typeof(mounted) ~= "Instance" and mounted.target ~= nil then
-		maybeSubject = mounted.target :: GuiObject?
-		cleanup = mounted.cleanup
-	else
-		maybeSubject = mounted :: GuiObject?
+		maybeSubj, cleanup = mounted.target :: GuiObject?, mounted.cleanup
 	end
-
-	if maybeSubject == nil or util.typeof(maybeSubject) ~= "Instance" or not maybeSubject:IsA("GuiObject") then
+	if maybeSubj == nil or util.typeof(maybeSubj) ~= "Instance" or not maybeSubj:IsA("GuiObject") then
 		if cleanup ~= nil then pcall(cleanup :: () -> ...any) end
 		error(
 			"Flicker.record: target must be or return a GuiObject (or { target = GuiObject, cleanup? })",
 			util.outside()
 		)
 	end
-	local subject: GuiObject = maybeSubject
-
-	local samples: { Sample } = {}
-	local function capture(frameIndex: number): Sample
+	local subject, samples: { Sample }, settled = maybeSubj :: GuiObject, {}, false
+	local function capture(f: number): Sample
 		local vis = geometry.visible(subject)
-		local sample: Sample = {
-			frame = frameIndex,
-			visible = vis,
-			rect = if vis then geometry.rect(subject, anchor) else nil,
-		}
-		table.insert(samples, sample)
-		return sample
+		local s: Sample = { frame = f, visible = vis, rect = if vis then geometry.rect(subject, anchor) else nil }
+		table.insert(samples, s)
+		return s
 	end
 
-	local settled = false
 	local okRun, runErr = pcall(function()
-		local prev = capture(0)
-		local still = 0
-		for f = 1, maxFrames do
-			stepOnce(opts)
+		local first = capture(0)
+		local anchorRect: Layout.Rect?, still = if first.visible then first.rect else nil, 0
+		for f = 1, maxF do
+			local stepOpt = opts.step
+			if stepOpt ~= nil then
+				stepOpt()
+			elseif opts.runService ~= nil then
+				Layout.stepFrame(opts.runService)
+			else
+				local active: any = registry.activeEnv()
+				local stepFn: any = if active ~= nil then active.step else nil
+				if type(stepFn) == "function" then
+					(stepFn :: (any) -> ())(active)
+				else
+					Layout.stepFrame(nil)
+				end
+			end
 			local cur = capture(f)
-			if cur.visible and prev.visible and cur.rect ~= nil and prev.rect ~= nil then
-				local stableRect = sameRect(cur.rect, prev.rect, eps, posOnly)
-				local stableSize = if fromSize then sameSize(cur.rect, prev.rect, eps) else true
-				if stableRect and stableSize then
+			if cur.visible and cur.rect ~= nil then
+				if
+					anchorRect ~= nil
+					and sameRect(cur.rect, anchorRect, stillEps, posOnly)
+					and (not fromSize or sameSize(cur.rect, anchorRect, stillEps))
+				then
 					still += 1
-					if still >= needStable then
+					if still >= need then
 						settled = true
 						break
 					end
 				else
-					still = 0
+					anchorRect, still = cur.rect, 0
 				end
 			else
-				still = 0
+				anchorRect, still = nil, 0
 			end
-			prev = cur
 		end
 	end)
-
 	if cleanup ~= nil then pcall(cleanup) end
 	if not okRun then error(runErr, 0) end
 
@@ -231,64 +171,54 @@ function Flicker.record(target: (() -> any) | GuiObject | { [string]: any }, opt
 		fromSettledSize = fromSize,
 		samples = samples,
 	}
-
 	if not settled then
-		local anyVisible = false
+		local anyVis = false
 		for _, s in samples do
 			if s.visible then
-				anyVisible = true
+				anyVis = true
 				break
 			end
 		end
 		local failed = table.clone(raw)
-		failed.ok = false
-		failed.problem = if anyVisible then "never-settled" else "never-visible"
+		failed.ok, failed.problem = false, if anyVis then "never-settled" else "never-visible"
 		return failed
 	end
-
 	return Flicker.judge(raw, opts)
 end
 
 local function fmtRect(r: Layout.Rect?): string
-	if r == nil then return "(hidden)" end
-	return string.format("(%.1f, %.1f  %.1fx%.1f)", r.x, r.y, r.w, r.h)
+	return if r == nil then "(hidden)" else string.format("(%.1f, %.1f  %.1fx%.1f)", r.x, r.y, r.w, r.h)
 end
 
---- Formats a human-readable diagnostic timeline for `result` without mutating `result`.
 function Flicker.describe(result: Result, overrideLabel: string?): string
 	local judged = if result.ok == nil then Flicker.judge(result) else result
 	local who = overrideLabel or judged.label or "element"
-	if judged.ok then return `{who}: steady at {fmtRect(if judged.settled then judged.settled.rect else nil)}` end
-
-	local header: string
-	if judged.problem == "never-visible" then
-		header = `{who} never became visible across {judged.frames} frames`
-	elseif judged.problem == "never-settled" then
-		header = `{who} kept moving past {judged.frames} frames`
-	elseif judged.problem == "blinked" then
-		header = `{who} blinked (visible -> hidden -> visible)`
-	elseif judged.problem == "jumped" then
-		local f = judged.first :: Sample
-		local s = judged.settled :: Sample
-		header =
-			`{who} jumped after first paint: frame {f.frame} {fmtRect(f.rect)} -> frame {s.frame} {fmtRect(s.rect)}`
-	else
-		header = `{who} jittered before settling at {fmtRect(if judged.settled then judged.settled.rect else nil)}`
-	end
-
-	local lines = { header }
-	local prev: Sample? = nil
+	local sRect = fmtRect(if judged.settled then judged.settled.rect else nil)
+	if judged.ok then return `{who}: steady at {sRect}` end
+	local header = if judged.problem == "never-visible"
+		then `{who} never became visible across {judged.frames} frames`
+		elseif judged.problem == "never-settled" then `{who} kept moving past {judged.frames} frames`
+		elseif judged.problem == "blinked" then `{who} blinked (visible -> hidden -> visible)`
+		elseif
+			judged.problem == "jumped"
+		then `{who} jumped after first paint: frame {(judged.first :: Sample).frame} {fmtRect(
+			(judged.first :: Sample).rect
+		)} -> frame {(judged.settled :: Sample).frame} {sRect}`
+		else `{who} jittered before settling at {sRect}`
+	local lines: { string }, prev: Sample? = { header }, nil
 	for _, s in judged.samples do
-		local changed = prev == nil
+		if
+			prev == nil
 			or s.visible ~= prev.visible
 			or (s.rect ~= nil and prev.rect ~= nil and not sameRect(s.rect, prev.rect, 0.05, judged.positionOnly))
-		if changed then table.insert(lines, string.format("  f%-3d %s", s.frame, fmtRect(s.rect))) end
+		then
+			table.insert(lines, string.format("  f%-3d %s", s.frame, fmtRect(s.rect)))
+		end
 		prev = s
 	end
 	return table.concat(lines, "\n")
 end
 
---- Asserts that `result` has zero flicker, raising a caller-framed diagnostic without mutating `result`.
 function Flicker.expect(result: Result, label: string?): Result
 	registry.recordAssertion("layout")
 	local judged: Result = if result.ok == nil then Flicker.judge(result) else table.clone(result :: any) :: Result
@@ -297,7 +227,6 @@ function Flicker.expect(result: Result, label: string?): Result
 	return judged
 end
 
---- Convenience helper recording `target` and asserting zero flicker in one call.
 function Flicker.steady(target: (() -> any) | GuiObject | { [string]: any }, options: Options?): Result
 	return Flicker.expect(Flicker.record(target, options))
 end

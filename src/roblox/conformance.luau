@@ -1,14 +1,12 @@
 --!strict
--- Dual-target conformance harness (`sert.roblox.conformance`). Registers a portable `sert.env` run and a live
--- Roblox Studio (`roblox` / `client`) run from a single spec callback.
+-- Dual-target conformance harness (`sert.roblox.conformance`): registers paired portable `sert.env` and Studio runs.
 
+local Env = require("../env")
 local registry = require("../core/registry")
 local util = require("../core/util")
-local Env = require("../env")
 
 export type ConformanceTarget = "roblox" | "client"
 export type ContainerKind = "workspace" | "PlayerGui"
-
 export type ConformanceOptions = typeof(table.freeze({} :: {
 	target: ConformanceTarget?,
 	container: ContainerKind?,
@@ -18,7 +16,6 @@ export type ConformanceOptions = typeof(table.freeze({} :: {
 	skip: boolean?,
 	focus: boolean?,
 }))
-
 export type ConformanceContext = {
 	isRoblox: boolean,
 	target: "portable" | ConformanceTarget,
@@ -49,9 +46,7 @@ export type ConformanceContext = {
 	getService: (name: string) -> any,
 	step: (seconds: number?) -> (),
 }
-
 export type ConformanceFn = (root: Instance, ctx: ConformanceContext) -> ()
-
 export type ConformanceApi = typeof(setmetatable(
 	{} :: {
 		skip: (name: string, fn: ConformanceFn, opts: ConformanceOptions?) -> (),
@@ -60,174 +55,91 @@ export type ConformanceApi = typeof(setmetatable(
 	{} :: { __call: (self: any, name: string, fn: ConformanceFn, opts: ConformanceOptions?) -> () }
 ))
 
-local ALLOWED_OPTIONS: { [string]: boolean } = {
-	target = true,
-	container = true,
-	env = true,
-	tags = true,
-	timeout = true,
-	skip = true,
-	focus = true,
-}
+local ALLOWED_OPTS: { [string]: boolean } =
+	{ target = true, container = true, env = true, tags = true, timeout = true, skip = true, focus = true }
+local DT_NAMES = string.split(
+	"Enum Vector2 Vector3 CFrame UDim UDim2 Color3 Rect NumberRange TweenInfo Font ColorSequence ColorSequenceKeypoint NumberSequence NumberSequenceKeypoint BrickColor RaycastParams OverlapParams SharedTable",
+	" "
+)
 
-local function sanitizeName(name: string): string
-	local clean = string.gsub(name, "[^%w_%-]", "_")
-	if #clean > 48 then clean = string.sub(clean, 1, 48) end
-	return clean
-end
-
-local function makePortableContext(env: any): ConformanceContext
-	local dt = env.datatypes
-	return {
-		isRoblox = false,
-		target = "portable",
-		env = env,
-		game = env.game,
-		workspace = env.workspace,
-		Instance = env.Instance,
-		task = env.task,
-		Enum = env.Enum,
-		Vector2 = dt.Vector2,
-		Vector3 = dt.Vector3,
-		CFrame = dt.CFrame,
-		UDim = dt.UDim,
-		UDim2 = dt.UDim2,
-		Color3 = dt.Color3,
-		Rect = dt.Rect,
-		NumberRange = dt.NumberRange,
-		TweenInfo = dt.TweenInfo,
-		Font = dt.Font,
-		ColorSequence = dt.ColorSequence,
-		ColorSequenceKeypoint = dt.ColorSequenceKeypoint,
-		NumberSequence = dt.NumberSequence,
-		NumberSequenceKeypoint = dt.NumberSequenceKeypoint,
-		BrickColor = dt.BrickColor,
-		RaycastParams = dt.RaycastParams,
-		OverlapParams = dt.OverlapParams,
-		SharedTable = env.SharedTable,
-		getService = function(serviceName: string): any return env:getService(serviceName) end,
-		step = function(seconds: number?) env:step(if seconds ~= nil then seconds else 1 / 60) end,
+local function makeContext(target: "portable" | ConformanceTarget, env: any?): ConformanceContext
+	local isRbx, e: any = env == nil, env
+	local dm: any = if isRbx then game else e.game
+	local ctx: any = {
+		isRoblox = isRbx,
+		target = if isRbx then target else "portable",
+		env = e,
+		game = dm,
+		workspace = if isRbx then workspace else e.workspace,
+		Instance = if isRbx then Instance else e.Instance,
+		task = if isRbx then task else e.task,
+		getService = if isRbx
+			then function(n: string) return dm:GetService(n) end
+			else function(n: string) return e:getService(n) end,
+		step = if isRbx
+			then function(s: number?) task.wait(s) end
+			else function(s: number?) e:step(if s ~= nil then s else 1 / 60) end,
 	}
+	local src: any = if isRbx then Env.datatypes else e.datatypes
+	for _, k in DT_NAMES do
+		ctx[k] = src[k]
+	end
+	return ctx
 end
 
-local function makeStudioContext(target: ConformanceTarget): ConformanceContext
-	local realGame: any = game
-	local realWorkspace: any = workspace
-	local sharedTableGlobal: any = SharedTable :: any
-	return {
-		isRoblox = true,
-		target = target,
-		env = nil,
-		game = realGame,
-		workspace = realWorkspace,
-		Instance = Instance,
-		task = task,
-		Enum = Enum,
-		Vector2 = Vector2,
-		Vector3 = Vector3,
-		CFrame = CFrame,
-		UDim = UDim,
-		UDim2 = UDim2,
-		Color3 = Color3,
-		Rect = Rect,
-		NumberRange = NumberRange,
-		TweenInfo = TweenInfo,
-		Font = Font,
-		ColorSequence = ColorSequence,
-		ColorSequenceKeypoint = ColorSequenceKeypoint,
-		NumberSequence = NumberSequence,
-		NumberSequenceKeypoint = NumberSequenceKeypoint,
-		BrickColor = BrickColor,
-		RaycastParams = RaycastParams,
-		OverlapParams = OverlapParams,
-		SharedTable = sharedTableGlobal,
-		getService = function(serviceName: string): any return realGame:GetService(serviceName) end,
-		step = function(seconds: number?) task.wait(seconds) end,
-	}
-end
-
-local function resolvePlayerGuiContainer(ctx: ConformanceContext, name: string): any
+local function createContainer(ctx: ConformanceContext, kind: ContainerKind, name: string): any
+	local tag = `sert_Conformance_{string.sub(string.gsub(name, "[^%w_%-]", "_"), 1, 48)}`
+	if kind ~= "PlayerGui" then
+		local folder = ctx.Instance.new("Folder")
+		folder.Name, folder.Parent = tag, ctx.workspace
+		return folder
+	end
 	local guiHost: any = nil
 	if ctx.env ~= nil then
 		local lp = ctx.env.LocalPlayer
-		guiHost = if lp ~= nil then lp:FindFirstChildOfClass("PlayerGui") else ctx.env.playerGui
-		if guiHost == nil then guiHost = ctx.getService("StarterGui") end
+		guiHost = (if lp ~= nil then lp:FindFirstChildOfClass("PlayerGui") else ctx.env.playerGui)
+			or ctx.getService("StarterGui")
 	else
-		local okPlayers, players = pcall(ctx.getService, "Players")
-		local lp = if okPlayers and players ~= nil then players.LocalPlayer else nil
+		local okP, plrs = pcall(ctx.getService, "Players")
+		local lp = if okP and plrs ~= nil then plrs.LocalPlayer else nil
 		guiHost = if lp ~= nil then lp:FindFirstChildOfClass("PlayerGui") else nil
 		if guiHost == nil then
-			local okStarter, starterGui = pcall(ctx.getService, "StarterGui")
-			if okStarter then guiHost = starterGui end
+			local okS, sg = pcall(ctx.getService, "StarterGui")
+			if okS then guiHost = sg end
 		end
 	end
 	local sg = ctx.Instance.new("ScreenGui")
-	sg.Name = `sert_Conformance_{sanitizeName(name)}`
-	sg.IgnoreGuiInset = true
+	sg.Name, sg.IgnoreGuiInset = tag, true
 	if ctx.isRoblox then sg.ResetOnSpawn = false end
 	sg.Parent = guiHost
 	return sg
 end
 
-local function createContainer(ctx: ConformanceContext, kind: ContainerKind, name: string): any
-	if kind == "PlayerGui" then return resolvePlayerGuiContainer(ctx, name) end
-	local folder = ctx.Instance.new("Folder")
-	folder.Name = `sert_Conformance_{sanitizeName(name)}`
-	folder.Parent = ctx.workspace
-	return folder
-end
-
-local function runPortable(
+local function runCase(
 	name: string,
 	fn: ConformanceFn,
-	studioTarget: ConformanceTarget,
+	target: "portable" | ConformanceTarget,
 	kind: ContainerKind,
-	opts: ConformanceOptions
+	env: any?
 )
-	local prevActive = registry.activeEnv()
-	local envOpts: { [string]: any } = if opts.env ~= nil then table.clone(opts.env :: any) else {}
-	if studioTarget == "client" then
-		if envOpts.isClient == nil then envOpts.isClient = true end
-		if envOpts.isServer == nil then envOpts.isServer = false end
-	end
-	local env = Env.new(envOpts :: any)
-	registry.setActiveEnv(env)
-
 	local container: any = nil
 	local ok, err = pcall(function()
-		local ctx = makePortableContext(env)
-		container = createContainer(ctx, kind, name)
-		fn(container :: Instance, ctx)
-	end)
-
-	pcall(function()
-		if container ~= nil then container:Destroy() end
-	end)
-	pcall(function() env:destroy() end)
-	registry.setActiveEnv(prevActive)
-
-	if not ok then error(err, 0) end
-end
-
-local function runStudio(name: string, fn: ConformanceFn, studioTarget: ConformanceTarget, kind: ContainerKind)
-	local ctx = makeStudioContext(studioTarget)
-	local container: any = nil
-	local ok, err = pcall(function()
+		local ctx = makeContext(target, env)
 		container = createContainer(ctx, kind, name)
 		fn(container :: Instance, ctx)
 	end)
 	pcall(function()
 		if container ~= nil then container:Destroy() end
 	end)
-	if not ok then error(err, 0) end
+	return ok, err
 end
 
-local function validateAndRegister(
+local function register(
 	apiName: string,
 	name: string,
 	fn: ConformanceFn,
 	opts: ConformanceOptions?,
-	forcedMode: ("skip" | "focus")?
+	forced: ("skip" | "focus")?
 )
 	if type(name) ~= "string" or name == "" then
 		error(`{apiName}: expected non-empty test name, got {util.typeof(name)}`, util.outside())
@@ -238,52 +150,60 @@ local function validateAndRegister(
 			error(`{apiName}: options must be a table, got {util.typeof(opts)}`, util.outside())
 		end
 		for k in opts :: { [any]: any } do
-			if not ALLOWED_OPTIONS[k] then error(`{apiName}: unknown option '{tostring(k)}'`, util.outside()) end
+			if not ALLOWED_OPTS[k] then error(`{apiName}: unknown option '{tostring(k)}'`, util.outside()) end
 		end
 	end
-
-	local resolvedOpts: ConformanceOptions = opts or {}
-	local studioTarget: ConformanceTarget = if resolvedOpts.target ~= nil then resolvedOpts.target else "roblox"
+	local res: ConformanceOptions = opts or {}
+	local studioTarget: ConformanceTarget = res.target or "roblox"
 	if studioTarget ~= "roblox" and studioTarget ~= "client" then
 		error(`{apiName}: target must be "roblox" or "client", got {tostring(studioTarget)}`, util.outside())
 	end
-	local containerKind: ContainerKind = if resolvedOpts.container ~= nil then resolvedOpts.container else "workspace"
-	if containerKind ~= "workspace" and containerKind ~= "PlayerGui" then
-		error(`{apiName}: container must be "workspace" or "PlayerGui", got {tostring(containerKind)}`, util.outside())
+	local kind: ContainerKind = res.container or "workspace"
+	if kind ~= "workspace" and kind ~= "PlayerGui" then
+		error(`{apiName}: container must be "workspace" or "PlayerGui", got {tostring(kind)}`, util.outside())
 	end
+	local regOpts: any = {
+		tags = res.tags,
+		timeout = res.timeout,
+		skip = if forced == "skip" or res.skip == true then true else nil,
+		focus = if forced == "focus" or res.focus == true then true else nil,
+	}
 
-	local regOpts: { [string]: any } = {}
-	if resolvedOpts.tags ~= nil then regOpts.tags = resolvedOpts.tags end
-	if resolvedOpts.timeout ~= nil then regOpts.timeout = resolvedOpts.timeout end
-	if forcedMode == "skip" or resolvedOpts.skip == true then regOpts.skip = true end
-	if forcedMode == "focus" or resolvedOpts.focus == true then regOpts.focus = true end
+	registry.api.test(`{name} [portable]`, function()
+		local prevActive, prevDriver = registry.activeEnv(), registry.getYieldDriver()
+		local envOpts: { [string]: any } = if res.env ~= nil then table.clone(res.env :: any) else {}
+		if studioTarget == "client" then
+			if envOpts.isClient == nil then envOpts.isClient = true end
+			if envOpts.isServer == nil then envOpts.isServer = false end
+		end
+		local env = Env.new(envOpts :: any)
+		registry.setActiveEnv(env)
+		local ok, err = runCase(name, fn, "portable", kind, env)
+		pcall(function() env:destroy() end)
+		registry.setActiveEnv(prevActive)
+		registry.setYieldDriver(prevDriver)
+		if not ok then error(err, 0) end
+	end, regOpts)
 
-	local portableBody = function() runPortable(name, fn, studioTarget, containerKind, resolvedOpts) end
-	local studioBody = function() runStudio(name, fn, studioTarget, containerKind) end
-
-	registry.api.test(`{name} [portable]`, portableBody, regOpts :: any)
-	if studioTarget == "client" then
-		registry.api.test.client(`{name} [client]`, studioBody, regOpts :: any)
-	else
-		registry.api.test.roblox(`{name} [roblox]`, studioBody, regOpts :: any)
-	end
+	local studioApi = if studioTarget == "client" then registry.api.test.client else registry.api.test.roblox
+	studioApi(`{name} [{studioTarget}]`, function()
+		local ok, err = runCase(name, fn, studioTarget, kind, nil)
+		if not ok then error(err, 0) end
+	end, regOpts)
 end
 
 local conformance = {}
-
-local callTable = {
-	skip = function(name: string, fn: ConformanceFn, opts: ConformanceOptions?)
-		validateAndRegister("sert.roblox.conformance.skip", name, fn, opts, "skip")
-	end,
-	focus = function(name: string, fn: ConformanceFn, opts: ConformanceOptions?)
-		validateAndRegister("sert.roblox.conformance.focus", name, fn, opts, "focus")
-	end,
-}
-
 conformance.api = (
-	setmetatable(callTable, {
-		__call = function(_self: any, name: string, fn: ConformanceFn, opts: ConformanceOptions?)
-			validateAndRegister("sert.roblox.conformance", name, fn, opts, nil)
+	setmetatable({
+		skip = function(n: string, f: ConformanceFn, o: ConformanceOptions?)
+			register("sert.roblox.conformance.skip", n, f, o, "skip")
+		end,
+		focus = function(n: string, f: ConformanceFn, o: ConformanceOptions?)
+			register("sert.roblox.conformance.focus", n, f, o, "focus")
+		end,
+	}, {
+		__call = function(_s: any, n: string, f: ConformanceFn, o: ConformanceOptions?)
+			register("sert.roblox.conformance", n, f, o, nil)
 		end,
 	}) :: any
 ) :: ConformanceApi

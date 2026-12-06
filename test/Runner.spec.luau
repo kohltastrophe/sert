@@ -64,7 +64,9 @@ sert.describe("test and describe modifiers", function()
 		if not sert.isRoblox then
 			sert.eq(ran, { "portable" })
 			sert.eq(headlessRes.passed, 1)
-			sert.eq(headlessRes.skippedRoblox, 5)
+			sert.eq(headlessRes.skipped, 5)
+			sert.eq(headlessRes.skippedRoblox, 4)
+			sert.eq(headlessRes.skippedByReason.explicit, 1)
 		end
 
 		table.clear(ran)

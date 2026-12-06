@@ -1,6 +1,5 @@
 --!strict
--- Shared internal utilities: virtual clock constants, datatype tag inspection, stack frame resolution, deep equality, and deep copy.
-
+-- Shared internal utilities: datatype tags, stack resolution, cycle-safe deep equality, and deep copy.
 local bytes = require("./bytes")
 
 export type CopyOptions = {
@@ -11,49 +10,47 @@ export type CopyOptions = {
 }
 
 local nativeType, nativeTypeof = type, typeof
-
-local SELF_SOURCE: string = debug.info(1, "s") or ""
-local CLEAN_SELF: string = string.gsub(SELF_SOURCE, "%.luau?$", "")
--- Compute `src/` root (parent of `core/util`) so frames in `core`, `prop`, `engine`, `env`, `sim`, and `roblox` all count as internal.
-local ROOT: string = string.match(CLEAN_SELF, "^(.*)[/\\%.]core[/\\%.]util$")
+local SELF_SOURCE = debug.info(1, "s") or ""
+local CLEAN_SELF = string.gsub(SELF_SOURCE, "%.luau?$", "")
+local ROOT = string.match(CLEAN_SELF, "^(.*)[/\\%.]core[/\\%.]util$")
 	or (if CLEAN_SELF == "core/util" or CLEAN_SELF == "core\\util" or CLEAN_SELF == "core.util" then "" else nil)
 	or string.match(CLEAN_SELF, "^(.*)[/\\%.]util$")
 	or CLEAN_SELF
 
-local INTERNAL_SUBDIRS: { [string]: boolean } = {
-	init = true,
-	core = true,
-	prop = true,
-	engine = true,
-	env = true,
-	sim = true,
-	roblox = true,
-}
+local util = { EPSILON = 1e-9, UNIX_EPOCH = 1700000000 }
 
-local util = {
-	-- Virtual times within EPSILON count as equal to absorb fixed-step rounding error.
-	EPSILON = 1e-9,
-	-- Deterministic Unix timestamp at virtual time 0.
-	UNIX_EPOCH = 1700000000,
-}
-
---- Returns the headless engine datatype tag (`__type` or `"Instance"`) when `value` is a datatype/Instance double, or `nil`.
-function util.doubleTag(value: any): string?
-	if nativeType(value) == "table" then
-		local mt = getmetatable(value)
-		if nativeType(mt) == "table" then
-			local tag = rawget(mt, "__type")
-			if nativeType(tag) == "string" then return tag end
-		end
-		if rawget(value, "_isInstance") == true then return "Instance" end
+function util.toSet<T>(list: { T }): { [T]: boolean }
+	local out: { [T]: boolean } = {}
+	for _, k in list do
+		out[k] = true
 	end
-	return nil
+	return out
 end
 
---- Returns the Roblox or headless engine datatype name for `value`.
+local INTERNAL_SUBDIRS = util.toSet(string.split("init core prop engine env sim roblox", " "))
+local STAGE_PREFIXES = string.split(
+	"./.sert/stage/lexical/ ./.sert/stage/files/ ./.sert/stage/specs/ ./.sert/fuzz/overlay/ .sert/stage/lexical/ .sert/stage/files/ .sert/stage/specs/ .sert/fuzz/overlay/ ./stage/lexical/ ./stage/files/ ./stage/specs/ stage/lexical/ stage/files/ stage/specs/",
+	" "
+)
+
+function util.doubleTag(value: any): string?
+	if nativeType(value) ~= "table" then return nil end
+	local mt = getmetatable(value)
+	local tag = if nativeType(mt) == "table" then rawget(mt, "__type") else nil
+	if nativeType(tag) == "string" then return tag end
+	return if rawget(value, "_isInstance") == true then "Instance" else nil
+end
+
 function util.typeof(value: any): string return util.doubleTag(value) or nativeTypeof(value) end
 
---- Returns `true` when `chunk` (`debug.info(level, "s")`) belongs to `sert` or is `[C]`.
+function util.isCallable(v: any): boolean
+	local k = nativeType(v)
+	if k == "function" then return true end
+	if k ~= "table" and k ~= "userdata" then return false end
+	local mt: any = getmetatable(v)
+	return mt ~= nil and (nativeType(mt) ~= "table" or rawget(mt, "__call") ~= nil)
+end
+
 function util.internal(chunk: string): boolean
 	if chunk == "[C]" or chunk == SELF_SOURCE then return true end
 	local clean = string.gsub(chunk, "%.luau?$", "")
@@ -67,53 +64,33 @@ function util.internal(chunk: string): boolean
 	return sep == "/" or sep == "\\" or sep == "."
 end
 
-local STAGE_PREFIXES = {
-	"./.sert/stage/lexical/",
-	"./.sert/stage/files/",
-	"./.sert/stage/specs/",
-	"./.sert/fuzz/overlay/",
-	".sert/stage/lexical/",
-	".sert/stage/files/",
-	".sert/stage/specs/",
-	".sert/fuzz/overlay/",
-	"./stage/lexical/",
-	"./stage/files/",
-	"./stage/specs/",
-	"stage/lexical/",
-	"stage/files/",
-	"stage/specs/",
-}
-
---- Strips `.sert` staging directory prefixes from error paths and stack frames.
 function util.stripStagePrefix(text: string): string
 	if nativeType(text) ~= "string" or text == "" then return text end
 	local out = text
 	for _, prefix in STAGE_PREFIXES do
 		while true do
-			local startPos, endPos = string.find(out, prefix, 1, true)
-			if startPos == nil or endPos == nil then break end
-			out = string.sub(out, 1, startPos - 1) .. string.sub(out, endPos + 1)
+			local s, e = string.find(out, prefix, 1, true)
+			if s == nil or e == nil then break end
+			out = string.sub(out, 1, s - 1) .. string.sub(out, e + 1)
 		end
 	end
 	return out
 end
 
---- Filters `debug.traceback(...)` output to user frames, stripping internal `sert` and staging prefixes.
 function util.cleanTraceback(raw: string, primaryLocation: string?): string
 	if nativeType(raw) ~= "string" or raw == "" then return "" end
 	local frames: { string } = {}
 	for line in string.gmatch(raw, "[^\r\n]+") do
 		local trimmed = string.match(line, "^%s*(.-)%s*$") or ""
 		if trimmed ~= "" and trimmed ~= "stack traceback:" then
-			local chunk, lineAndRest = string.match(trimmed, "^(.-):(%d+.*)$")
+			local chunk, rest = string.match(trimmed, "^(.-):(%d+.*)$")
 			if
 				chunk ~= nil
 				and chunk ~= "[C]"
 				and not util.internal(chunk)
 				and string.match(chunk, "%.sert[/\\]run%.luau?$") == nil
 			then
-				local cleanChunk = util.stripStagePrefix(chunk)
-				table.insert(frames, `{cleanChunk}:{lineAndRest}`)
+				table.insert(frames, `{util.stripStagePrefix(chunk)}:{rest}`)
 				if #frames >= 12 then break end
 			end
 		end
@@ -121,8 +98,9 @@ function util.cleanTraceback(raw: string, primaryLocation: string?): string
 	if #frames == 0 then return "" end
 	if #frames == 1 and primaryLocation ~= nil then
 		local cleanPrimary = util.stripStagePrefix(primaryLocation)
-		local only = frames[1]
-		if only == cleanPrimary or string.sub(only, 1, #cleanPrimary + 1) == cleanPrimary .. " " then return "" end
+		if frames[1] == cleanPrimary or string.sub(frames[1], 1, #cleanPrimary + 1) == cleanPrimary .. " " then
+			return ""
+		end
 	end
 	for i, frame in frames do
 		frames[i] = `      {frame}`
@@ -130,7 +108,6 @@ function util.cleanTraceback(raw: string, primaryLocation: string?): string
 	return table.concat(frames, "\n")
 end
 
---- Returns the `error` stack level of the nearest caller outside `sert` (or `2` if none).
 function util.outside(): number
 	for level = 3, 64 do
 		local chunk = debug.info(level, "s")
@@ -140,88 +117,68 @@ function util.outside(): number
 	return 2
 end
 
-local function exactNumberEqual(a: number, b: number): boolean
+local function numEq(a: number, b: number, raw: boolean): boolean
 	if a ~= a and b ~= b then return true end
-	if a ~= b then return false end
-	return a ~= 0 or 1 / a == 1 / b
+	return a == b and (not raw or a ~= 0 or 1 / a == 1 / b)
 end
 
--- Track paired tables in `seen` so cycles and shared DAG nodes terminate.
-local function deepEquals(a: any, b: any, seen: { [any]: { [any]: boolean } }, raw: boolean): boolean
-	local typeA, typeB = nativeType(a), nativeType(b)
-	if typeA ~= typeB then return false end
+local function deepEquals(a: any, b: any, seen: { [any]: { [any]: boolean } }?, raw: boolean): boolean
+	local typeA = nativeType(a)
+	if typeA ~= nativeType(b) then return false end
 	if typeA == "number" then
-		if raw then return exactNumberEqual(a, b) end
-		return a == b or (a ~= a and b ~= b)
+		return numEq(a, b, raw)
 	elseif typeA == "vector" then
-		if raw then
-			local va: any, vb: any = a, b
-			return exactNumberEqual(va.x, vb.x) and exactNumberEqual(va.y, vb.y) and exactNumberEqual(va.z, vb.z)
-		end
-		return a == b
+		return (not raw and a == b) or (numEq(a.x, b.x, raw) and numEq(a.y, b.y, raw) and numEq(a.z, b.z, raw))
 	end
 	if if raw then rawequal(a, b) else a == b then return true end
-	if typeA == "buffer" then
-		return bytes.equal(a, b :: buffer)
-	elseif typeA ~= "table" then
-		return raw and a == b
-	end
-	-- Under `raw = false`, tables with metatables compare via `==` / `__eq` and are not walked structurally.
+	if typeA == "buffer" then return bytes.equal(a, b :: buffer) end
+	if typeA ~= "table" then return raw and a == b end
 	if not raw and (getmetatable(a :: any) ~= nil or getmetatable(b :: any) ~= nil) then return false end
-	local seenA = seen[a]
+	local map: { [any]: { [any]: boolean } } = seen or {}
+	local seenA = map[a]
 	if seenA ~= nil then
 		if seenA[b] then return true end
 		seenA[b] = true
 	else
-		seen[a] = { [b] = true }
+		map[a] = { [b] = true }
 	end
-	for key, value in next, a do
-		if not deepEquals(value, rawget(b, key), seen, raw) then return false end
+	local countA, countB = 0, 0
+	for k, v in next, a do
+		countA += 1
+		if not deepEquals(v, rawget(b, k), map, raw) then return false end
 	end
-	for key in next, b do
-		if rawget(a, key) == nil then return false end
+	for _ in next, b do
+		countB += 1
 	end
-	return true
+	return countA == countB
 end
 
---- Compares `a` and `b` for cycle-safe deep equality (`raw = true` distinguishes `-0.0` vs `+0.0` and walks raw fields).
-function util.equal(a: any, b: any, raw: boolean?): boolean return deepEquals(a, b, {}, raw == true) end
+function util.equal(a: any, b: any, raw: boolean?): boolean return deepEquals(a, b, nil, raw == true) end
 
 local DEFAULT_COPY: CopyOptions = {}
+local function cloneBuf(v: buffer): buffer
+	local b = buffer.create(buffer.len(v))
+	buffer.copy(b, 0, v)
+	return b
+end
 
---- Deep-copies tables and buffers using `next` so custom `__iter` metamethods are never invoked.
 function util.copy(value: any, options: CopyOptions?): any
 	local kind = nativeType(value)
-	if kind == "buffer" then
-		local b = buffer.create(buffer.len(value))
-		buffer.copy(b, 0, value)
-		return b
-	elseif kind ~= "table" then
-		return value
-	end
-	local o: CopyOptions = options or DEFAULT_COPY
-	local keepMetatables = o.keepMetatables ~= false
-	local map = o.map
-	local limit = o.depth or 64
-	local overflow = o.overflow
-	local seen: { [any]: any } = {}
-
+	if kind == "buffer" then return cloneBuf(value) end
+	if kind ~= "table" then return value end
+	local o = options or DEFAULT_COPY
+	local keepMt, map, limit, overflow, seen: { [any]: any } =
+		o.keepMetatables ~= false, o.map, o.depth or 64, o.overflow, {}
 	local function walk(v: any, level: number): any
 		local t = nativeType(v)
-		if t == "buffer" then
-			local b = buffer.create(buffer.len(v))
-			buffer.copy(b, 0, v)
-			return b
-		elseif t ~= "table" then
-			return v
-		end
-		local done = seen[v]
-		if done ~= nil then return done end
+		if t == "buffer" then return cloneBuf(v) end
+		if t ~= "table" then return v end
+		if seen[v] ~= nil then return seen[v] end
 		if map ~= nil then
-			local handled, replacement = map(v)
-			if handled then return replacement end
+			local handled, rep = map(v)
+			if handled then return rep end
 		end
-		if keepMetatables and getmetatable(v) ~= nil then return v end
+		if keepMt and util.doubleTag(v) ~= nil then return v end
 		if level >= limit then
 			if overflow ~= nil then return overflow(v) end
 			error(`copy: table exceeds {limit} levels`, 0)
@@ -232,13 +189,15 @@ function util.copy(value: any, options: CopyOptions?): any
 			local ck = walk(k, level + 1)
 			if ck ~= nil then out[ck] = walk(item, level + 1) end
 		end
+		if keepMt then
+			local mt = getmetatable(v)
+			if nativeType(mt) == "table" then setmetatable(out, mt) end
+		end
 		return out
 	end
-
 	return walk(value, 0)
 end
 
---- Returns the string keys of `tbl` in ascending lexicographic order (or `{}` when `tbl` is `nil`).
 function util.sortedKeys(tbl: { [string]: any }?): { string }
 	local keys: { string } = {}
 	if tbl == nil then return keys end

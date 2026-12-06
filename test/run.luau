@@ -25,6 +25,9 @@ local SPECS: { string } = {
 	"Conformance.spec",
 	"Roblox.spec",
 	"layout_headless.spec",
+	"PropBugRegressions.spec",
+	"EngineInvariants.spec",
+	"SimEnvBugRegressions.spec",
 	"roblox/specs/conformance/EngineParity.spec",
 }
 
@@ -34,22 +37,10 @@ local function isZeroReturnRequireError(err: any): boolean
 		or string.find(err, "did not return exactly one value", 1, true) ~= nil
 end
 
-local function isMissingModuleError(err: any): boolean
-	if type(err) ~= "string" then return false end
-	return string.find(err, "error requiring module", 1, true) ~= nil
-		or string.find(err, "could not resolve", 1, true) ~= nil
-		or string.find(err, "cannot find", 1, true) ~= nil
-		or string.find(err, "No such file", 1, true) ~= nil
-end
-
 local function loadSpec(specName: string)
-	local okStaged, stagedErr = pcall(dynRequire, `../.sert/stage/specs/test/{specName}`)
-	if okStaged or isZeroReturnRequireError(stagedErr) then return end
-	if not isMissingModuleError(stagedErr) then error(stagedErr, 0) end
-
 	local okLocal, localErr = pcall(dynRequire, `./{specName}`)
 	if okLocal or isZeroReturnRequireError(localErr) then return end
-	if not isMissingModuleError(localErr) then error(localErr, 0) end
+	error(localErr, 0)
 end
 
 local function matchesFileFilter(specName: string, options: sert.RunOptions): boolean

@@ -1,6 +1,5 @@
 --!strict
 -- Property testing engine (`sert.prop`): tape draws, shrinking, bounded-exhaustive enumeration, assumption tracking, and replay.
-
 local corpus = require("@self/corpus")
 local format = require("./core/format")
 local internal = require("@self/internal")
@@ -14,13 +13,11 @@ export type ShrinkBudget = registry.ShrinkBudget
 export type Target = registry.Target
 export type Span = internal.Span
 export type Hint = internal.Hint
-
 export type GenContext = internal.GenContext
 export type Gen = internal.Gen
 export type Generator<T> = internal.Generator<T>
 export type PropFn = internal.PropFn
 export type PropOptions = internal.PropOptions
-
 export type PropResult = {
 	ok: boolean,
 	cases: number,
@@ -36,42 +33,25 @@ export type PropResult = {
 	attempts: number,
 	stopped: boolean?,
 }
-
 export type EachFormat<T> = registry.EachFormat<T>
-export type PropCall = (name: string, fn: PropFn, options: PropOptions?) -> ()
-export type PropSkipFn = (name: string, fn: PropFn?, options: PropOptions?) -> ()
 export type PropEachFn = <T>(
 	cases: { T }
 ) -> (fmt: EachFormat<T>, fn: (case: T, g: GenContext) -> (), options: PropOptions?) -> ()
 export type PropEachTupleFn = (
 	tuples: { { any } }
 ) -> (fmt: EachFormat<{ any }>, fn: (...any) -> (), options: PropOptions?) -> ()
-
 export type PropSkipApi = typeof(setmetatable(
-	{} :: {
-		each: PropEachFn,
-		eachTuple: PropEachTupleFn,
-	},
+	{} :: { each: PropEachFn, eachTuple: PropEachTupleFn },
 	{} :: { __call: (self: any, name: string, fn: PropFn?, options: PropOptions?) -> () }
 ))
 export type PropFocusApi = typeof(setmetatable(
-	{} :: {
-		each: PropEachFn,
-		eachTuple: PropEachTupleFn,
-	},
+	{} :: { each: PropEachFn, eachTuple: PropEachTupleFn },
 	{} :: { __call: (self: any, name: string, fn: PropFn, options: PropOptions?) -> () }
 ))
-
 export type TargetPropApi = typeof(setmetatable(
-	{} :: {
-		skip: PropSkipApi,
-		focus: PropFocusApi,
-		each: PropEachFn,
-		eachTuple: PropEachTupleFn,
-	},
+	{} :: { skip: PropSkipApi, focus: PropFocusApi, each: PropEachFn, eachTuple: PropEachTupleFn },
 	{} :: { __call: (self: any, name: string, fn: PropFn, options: PropOptions?) -> () }
 ))
-
 export type PropNamespace = typeof(setmetatable(
 	{} :: {
 		skip: PropSkipApi,
@@ -92,83 +72,54 @@ export type PropNamespace = typeof(setmetatable(
 	},
 	{} :: { __call: (self: any, name: string, fn: PropFn, options: PropOptions?) -> () }
 ))
-
-type NoteEntry = internal.NoteEntry
+export type ShrinkCase = any
+export type ShrinkEval = (candidate: { number }) -> (boolean, ShrinkCase?)
 type GenImpl = internal.GenImpl
 
-local U32 = internal.U32
-local U21, U53 = internal.U21, internal.U53
-local DEFAULT_BASE = internal.DEFAULT_BASE
-local SHRINK_ATTEMPTS = 500
-local SHRINK_SECONDS = 2
-local TRACE_LINES = 200
-local MUTANT_RUNS = 5
+local U32, U21, U53, DEFAULT_BASE = internal.U32, internal.U21, internal.U53, internal.DEFAULT_BASE
+local SHRINK_ATTEMPTS, SHRINK_SECONDS, TRACE_LINES, MUTANT_RUNS = 500, 2, 200, 5
 local MUTANT_SHRINK: ShrinkBudget = { tries = 0, seconds = 0 }
-local ASSUME_REJECT = internal.ASSUME_REJECT
-local PROP_OPTIONS = internal.PROP_OPTIONS
-
-local xorshift32 = rng.xorshift32
-local fnv1a32 = rng.fnv1a32
-local mutant = registry.mutant
-local caseSeedOf = internal.caseSeedOf
-local newGen = internal.newGen
-local tapeText = internal.tapeText
-
-local SHRINK_BUDGET_KEYS = { "seconds", "tries" }
-local EXHAUSTIVE_KEYS = { "size" }
-local VALID_TARGETS: { [string]: boolean } = { portable = true, roblox = true, server = true, client = true }
-
-local prop: { [string]: any } = {}
+local ASSUME_REJECT, PROP_OPTIONS = internal.ASSUME_REJECT, internal.PROP_OPTIONS
+local SHRINK_BLOCKS, SHRINK_CHUNKS, Z_99, MAX_TARGET = { 0, 2, 1 }, { 8, 4, 2, 1 }, 2.3263478740408408, 2
+local Z2_99 = Z_99 * Z_99
+local xorshift32, fnv1a32 = rng.xorshift32, rng.fnv1a32
+local mutant, caseSeedOf, newGen, tapeText = registry.mutant, internal.caseSeedOf, internal.newGen, internal.tapeText
+local VALID_TARGETS = util.toSet({ "portable", "roblox", "server", "client" })
+local NOOP_TEST: registry.TestFn = function() end
+local function failOut(m: string): never error(m, util.outside()) end
 
 local function simpler(a: { number }, b: { number }): boolean
 	if #a ~= #b then return #a < #b end
-	for index = 1, #a do
-		if a[index] ~= b[index] then return a[index] < b[index] end
+	for i = 1, #a do
+		if a[i] ~= b[i] then return a[i] < b[i] end
 	end
 	return false
 end
 
-type Case = {
-	tape: { number },
-	spans: { Span },
-	hints: { Hint },
-	message: string,
-	notes: { string },
-	exhausted: boolean?,
-}
-
 local function spanRanges(spans: { Span }, size: number): { { number } }
-	local lists: { [number]: { Span } } = {}
-	local order: { number } = {}
-	for _, span in spans do
-		local elements = lists[span.list]
-		if elements == nil then
-			elements = {}
-			lists[span.list] = elements
-			table.insert(order, span.list)
+	local lists: { [number]: { Span } }, order: { number }, ranges: { { number } } = {}, {}, {}
+	for _, sp in spans do
+		if lists[sp.list] == nil then
+			lists[sp.list], order[#order + 1] = {}, sp.list
 		end
-		table.insert(elements, span)
+		lists[sp.list][#lists[sp.list] + 1] = sp
 	end
 	table.sort(order)
-	local ranges = {}
 	for _, list in order do
-		local elements = lists[list]
-		table.sort(elements, function(a: Span, b: Span) return a.start < b.start end)
-		local count = #elements
+		local elems = lists[list]
+		table.sort(elems, function(a: Span, b: Span) return a.start < b.start end)
+		local n = #elems
 		if size > 0 then
-			for first = count - size + 1, 1, -1 do
-				table.insert(ranges, { elements[first].start, elements[first + size - 1].stop })
+			for f = n - size + 1, 1, -1 do
+				ranges[#ranges + 1] = { elems[f].start, elems[f + size - 1].stop }
 			end
 		else
-			local block = count // 2
-			while block > 2 do
-				for first = 1 + (count - 1) // block * block, 1, -block do
-					table.insert(
-						ranges,
-						{ elements[first].start, elements[math.min(first + block, count + 1) - 1].stop }
-					)
+			local blk = n // 2
+			while blk > 2 do
+				for f = 1 + (n - 1) // blk * blk, 1, -blk do
+					ranges[#ranges + 1] = { elems[f].start, elems[math.min(f + blk, n + 1) - 1].stop }
 				end
-				block //= 2
+				blk //= 2
 			end
 		end
 	end
@@ -176,93 +127,81 @@ local function spanRanges(spans: { Span }, size: number): { { number } }
 end
 
 local function hinted(tape: { number }, hints: { Hint }): { number }?
+	if #hints == 0 then return nil end
 	local sorted = table.clone(hints)
 	table.sort(sorted, function(a: Hint, b: Hint) return a.first > b.first end)
 	local out, floor = tape, math.huge
-	for _, hint in sorted do
-		local spanLen = hint.last - hint.first + 1
-		if hint.last < floor and #hint.draws <= spanLen then
-			local copy = table.move(out, 1, hint.first - 1, 1, {})
-			table.move(hint.draws, 1, #hint.draws, hint.first, copy)
-			copy = table.move(out, hint.last + 1, #out, hint.first + #hint.draws, copy)
-			if simpler(copy, out) then
-				out = copy
-				floor = hint.first
+	for _, h in sorted do
+		if h.last < floor and #h.draws <= h.last - h.first + 1 then
+			local c = table.move(out, 1, h.first - 1, 1, {})
+			table.move(h.draws, 1, #h.draws, h.first, c)
+			c = table.move(out, h.last + 1, #out, h.first + #h.draws, c)
+			if simpler(c, out) then
+				out, floor = c, h.first
 			end
 		end
 	end
 	return if out ~= tape then out else nil
 end
 
-local function resolveNotes(raw: { NoteEntry }): { string }
-	local out: { string } = {}
-	for index, entry in raw do
-		if type(entry) == "function" then
-			local ok, text = pcall(entry)
-			out[index] = if ok then tostring(text) else `(note raised: {format.errorText(text)})`
+local function resolveNotes(raw: { internal.NoteEntry }): { string }
+	local out: { string } = table.create(#raw, "")
+	for i, e in raw do
+		if type(e) == "function" then
+			local ok, t = pcall(e)
+			out[i] = if ok then tostring(t) else `(note raised: {format.errorText(t)})`
 		else
-			out[index] = entry
+			out[i] = e
 		end
 	end
 	return out
 end
 
-local function caseOf(gen: GenImpl, err: any): Case
-	local state = gen._s
+local function caseOf(g: GenImpl, err: any): ShrinkCase
+	local s = g._s
 	return {
-		tape = state.out,
-		spans = state.spans,
-		hints = state.hints,
+		tape = s.out,
+		spans = s.spans,
+		hints = s.hints,
 		message = format.errorText(err),
-		notes = resolveNotes(state.notes),
-		exhausted = state.exhausted == true,
+		notes = resolveNotes(s.notes),
+		exhausted = s.exhausted == true,
 	}
 end
+local function isAssumedOut(g: GenImpl, err: any): boolean return g._s.assumedOut ~= nil or err == ASSUME_REJECT end
 
-local function isAssumedOut(gen: GenImpl, err: any): boolean return gen._s.assumedOut ~= nil or err == ASSUME_REJECT end
-
-local function shrink(
-	fn: PropFn,
-	seed: number,
-	size: number,
-	exhaustive: boolean,
-	failing: Case,
+local function shrinkWith(
+	evalCand: ShrinkEval,
+	failing: ShrinkCase,
 	limits: ShrinkBudget?
-): (Case, number, boolean)
-	local best, attempts = failing, 0
+): (ShrinkCase, number, boolean)
+	local best, attempts, timedOut = failing, 0, false
 	local tries = if limits and limits.tries then limits.tries else SHRINK_ATTEMPTS
 	local deadline = os.clock() + (if limits and limits.seconds then limits.seconds else SHRINK_SECONDS)
-
-	local function budget(): boolean return attempts < tries and os.clock() < deadline end
-
-	local function try(candidate: { number }): boolean
-		if not budget() then return false end
-		attempts += 1
-		local gen = newGen(seed, size, candidate, exhaustive)
-		local ok, err = pcall(fn :: (GenContext) -> ...any, gen)
-		if
-			ok
-			or isAssumedOut(gen, err)
-			or (gen._s.exhausted and not failing.exhausted)
-			or not simpler(gen._s.out, best.tape)
-		then
+	local function budget(): boolean
+		if attempts >= tries or timedOut then return false end
+		if (attempts == 0 or attempts % 16 == 0 or tries <= 32) and os.clock() >= deadline then
+			timedOut = true
 			return false
 		end
-		best = caseOf(gen, err)
 		return true
 	end
-
-	local function with(index: number, value: number): { number }
-		local copy = table.clone(best.tape)
-		copy[index] = value
-		return copy
+	local function try(cand: { number }): boolean
+		if not budget() then return false end
+		attempts += 1
+		local failed, nxt = evalCand(cand)
+		if not failed or nxt == nil or not simpler(nxt.tape, best.tape) then return false end
+		best = nxt
+		return true
 	end
-
-	local function without(first: number, last: number): { number }
-		local copy = table.move(best.tape, 1, first - 1, 1, {})
-		return table.move(best.tape, last + 1, #best.tape, first, copy)
+	local function withSlot(i: number, v: number): { number }
+		local c = table.clone(best.tape)
+		c[i] = v
+		return c
 	end
-
+	local function without(a: number, b: number): { number }
+		return table.move(best.tape, b + 1, #best.tape, a, table.move(best.tape, 1, a - 1, 1, {}))
+	end
 	local converged = false
 	repeat
 		local improved = false
@@ -270,213 +209,172 @@ local function shrink(
 		if all ~= nil and try(all) then
 			improved = true
 		elseif all ~= nil then
-			local cursor = 1
-			while budget() and best.hints[cursor] ~= nil do
-				local one = hinted(best.tape, { best.hints[cursor] })
+			local cur = 1
+			while budget() and best.hints[cur] ~= nil do
+				local one = hinted(best.tape, { best.hints[cur] })
 				if one ~= nil and try(one) then
 					improved = true
 				else
-					cursor += 1
+					cur += 1
 				end
 			end
 		end
-		-- Run binary-halving span deletion (`blocks == 0`) first so large failing lists shrink in O(log N) evaluations.
-		for _, blocks in { 0, 2, 1 } do
-			local cursor, ranges = 1, spanRanges(best.spans, blocks)
-			while budget() do
-				local range = ranges[cursor]
-				if range == nil then break end
-				if try(without(range[1], range[2])) then
-					improved = true
-					ranges = spanRanges(best.spans, blocks)
-					cursor = 1
+		for _, blocks in SHRINK_BLOCKS do
+			local cur, ranges = 1, spanRanges(best.spans, blocks)
+			while budget() and ranges[cur] ~= nil do
+				if try(without(ranges[cur][1], ranges[cur][2])) then
+					improved, ranges, cur = true, spanRanges(best.spans, blocks), 1
 				else
-					cursor += 1
+					cur += 1
 				end
 			end
 		end
-		for _, chunk in { 8, 4, 2, 1 } do
-			local index = 1
-			while index + chunk - 1 <= #best.tape and budget() do
-				if try(without(index, index + chunk - 1)) then
+		for _, ch in SHRINK_CHUNKS do
+			local i = 1
+			while i + ch - 1 <= #best.tape and budget() do
+				if try(without(i, i + ch - 1)) then
 					improved = true
 				else
-					index += 1
+					i += 1
 				end
 			end
 		end
-		local index = 1
-		while index <= #best.tape and budget() do
-			local value = best.tape[index]
-			if value > 0 and (try(with(index, 0)) or (value > 2 and try(with(index, value // 2)))) then
+		local i = 1
+		while i <= #best.tape and budget() do
+			local v = best.tape[i]
+			if v > 0 and (try(withSlot(i, 0)) or (v > 2 and try(withSlot(i, v // 2)))) then
 				improved = true
-			elseif value > 1 and try(with(index, value - 1)) then
+			elseif v > 1 and try(withSlot(i, v - 1)) then
 				improved = true
-				local lo, hi = if value > 2 then value // 2 else 0, value - 1
-				while hi - lo > 1 and budget() and best.tape[index] == hi do
+				local lo, hi = if v > 2 then v // 2 else 0, v - 1
+				while hi - lo > 1 and budget() and best.tape[i] == hi do
 					local mid = lo + (hi - lo) // 2
-					if try(with(index, mid)) then
+					if try(withSlot(i, mid)) then
 						hi = mid
 					else
 						lo = mid
 					end
 				end
 			else
-				index += 1
+				local probe, escaped = v // 4, false
+				while probe >= 1 and budget() do
+					if try(withSlot(i, probe)) then
+						improved, escaped = true, true
+						break
+					end
+					probe //= 2
+				end
+				if not escaped then
+					i += 1
+				end
 			end
 		end
 		converged = not improved and budget()
 	until converged or not budget()
-
 	return best, attempts, not converged
 end
 
 local function indent(text: string, pad: string): string return (string.gsub(text, "\n([^\n])", "\n" .. pad .. "%1")) end
 
-local Z_99 = 2.3263478740408408
-local Z2_99 = Z_99 * Z_99
-local MAX_TARGET_PER_LABEL = 2
-
-local function sortedStringKeys(map: { [string]: any }): { string }
-	local keys: { string } = {}
-	for k in next, map do
-		table.insert(keys, k)
-	end
-	table.sort(keys)
-	return keys
-end
-
-local function formatClassifyLines(counts: { [string]: number }, total: number, pad: string): { string }
+local function classifyBlock(counts: { [string]: number }, total: number, pad: string): { string }
 	if total <= 0 or next(counts) == nil then return {} end
-	local keys = sortedStringKeys(counts)
-	local lines = {}
-	for _, label in keys do
-		local hitCount = counts[label]
-		local pct = hitCount * 100 / total
-		table.insert(lines, `{pad}{label}: {hitCount}/{total} ({string.format("%.1f", pct)}%)`)
+	local lines: { string } = {}
+	for _, lbl in util.sortedKeys(counts) do
+		local hit = counts[lbl]
+		lines[#lines + 1] = `{pad}{lbl}: {hit}/{total} ({string.format("%.1f", hit * 100 / total)}%)`
 	end
 	return lines
 end
 
-local function wilsonCoverFailure(coverStats: { [string]: { minPct: number, hits: number } }, total: number): string?
+local function wilsonFailure(coverStats: { [string]: { minPct: number, hits: number } }, total: number): string?
 	if total <= 0 or next(coverStats) == nil then return nil end
-	local keys = sortedStringKeys(coverStats)
-	for _, label in keys do
-		local entry = coverStats[label]
-		local minPct = entry.minPct
-		if minPct > 0 then
-			local hits = entry.hits
-			local pHat = hits / total
-			local observedPct = pHat * 100
-			if observedPct < minPct then
-				local p0 = minPct / 100
-				local denom = 1 + Z2_99 / total
-				local center = pHat + Z2_99 / (2 * total)
-				local rad = Z_99 * math.sqrt(math.max(0, pHat * (1 - pHat) / total + Z2_99 / (4 * total * total)))
-				local upper = (center + rad) / denom
-				if upper < p0 or (minPct == 100 and hits < total) then
-					return `coverage check failed for "{label}": observed {hits}/{total} ({string.format(
-						"%.1f",
-						observedPct
-					)}%, 99% upper bound {string.format("%.1f", upper * 100)}%) < required {string.format(
-						"%.1f",
-						minPct
-					)}%`
-				end
+	for _, lbl in util.sortedKeys(coverStats) do
+		local e = coverStats[lbl]
+		local pHat = e.hits / total
+		if e.minPct > 0 and pHat * 100 < e.minPct then
+			local upper = (
+				pHat
+				+ Z2_99 / (2 * total)
+				+ Z_99 * math.sqrt(math.max(0, pHat * (1 - pHat) / total + Z2_99 / (4 * total * total)))
+			) / (1 + Z2_99 / total)
+			if upper < e.minPct / 100 or (e.minPct == 100 and e.hits < total) then
+				return string.format(
+					'coverage check failed for "%s": observed %d/%d (%.1f%%, 99%% upper bound %.1f%%) < required %.1f%%',
+					lbl,
+					e.hits,
+					total,
+					pHat * 100,
+					upper * 100,
+					e.minPct
+				)
 			end
 		end
 	end
 	return nil
 end
 
-local function encodeTokenSafe(seed: number, size: number, tape: { number }): string?
-	local ok, token = pcall(corpus.encode, seed, size, tape)
-	if ok and type(token) == "string" then return token end
-	return nil
-end
-
-local function emitRegressionMarker(fullName: string, file: string, seed: number, token: string)
-	if registry.isolateDepth > 0 and registry.output.depth() == 0 then return end
-	local payload = format.json({
-		name = fullName,
-		file = file,
-		seed = seed,
-		token = token,
-	})
-	registry.output.marker(`[sert-x:regression] {payload}`)
-end
-
-local function report(name: string, result: PropResult, where: string, replay: string, classLines: { string }?): string
-	local lines = { `property "{name}" failed: {indent(result.message :: string, "   ")}` }
-	if result.original ~= result.message then
-		table.insert(lines, `   first failure: {indent(result.original :: string, "   ")}`)
+local function report(name: string, res: PropResult, where: string, replay: string, cLines: { string }): string
+	local lines = { `property "{name}" failed: {indent(res.message :: string, "   ")}` }
+	if res.original ~= res.message then
+		lines[#lines + 1] = `   first failure: {indent(res.original :: string, "   ")}`
 	end
-	table.insert(lines, `   {where}`)
-	local tape, shrunk = result.tape :: { number }, result.shrunk :: { number }
-	local stopped = if result.stopped then ", stopped by the shrink budget" else ""
-	table.insert(
-		lines,
-		`   tape: {#tape} draw{if #tape == 1 then "" else "s"} → {#shrunk} after shrinking `
-			.. `({result.attempts} attempt{if result.attempts == 1 then "" else "s"}{stopped}): {tapeText(shrunk)}`
-	)
-	local notes = result.notes :: { string }
+	lines[#lines + 1] = `   {where}`
+	local tape, shrunk = res.tape :: { number }, res.shrunk :: { number }
+	lines[#lines + 1] =
+		`   tape: {#tape} draw{if #tape == 1 then "" else "s"} → {#shrunk} after shrinking ({res.attempts} attempt{if res.attempts
+				== 1
+			then ""
+			else "s"}{if res.stopped then ", stopped by the shrink budget" else ""}): {tapeText(shrunk)}`
+	local notes = res.notes :: { string }
 	if #notes > 0 then
-		table.insert(lines, "   trace:")
-		for index, note in notes do
-			if index > TRACE_LINES then
-				table.insert(lines, `      … {#notes - TRACE_LINES} more`)
+		lines[#lines + 1] = "   trace:"
+		for i, note in notes do
+			if i > TRACE_LINES then
+				lines[#lines + 1] = `      … {#notes - TRACE_LINES} more`
 				break
 			end
-			table.insert(lines, "      " .. indent(note, "      "))
+			lines[#lines + 1] = "      " .. indent(note, "      ")
 		end
 	end
-	if classLines ~= nil and #classLines > 0 then
-		table.insert(lines, "   classification:")
-		for _, line in classLines do
-			table.insert(lines, line)
-		end
+	if #cLines > 0 then
+		lines[#lines + 1] = "   classification:"
+		table.move(cLines, 1, #cLines, #lines + 1, lines)
 	end
-	table.insert(lines, `   {replay}`)
-	if result.replay ~= nil then table.insert(lines, `   replay = "{result.replay}"`) end
+	lines[#lines + 1] = `   {replay}`
+	if res.replay ~= nil then lines[#lines + 1] = `   replay = "{res.replay}"` end
 	return table.concat(lines, "\n")
 end
 
-local function fail(
-	fn: PropFn,
-	seed: number,
-	size: number,
-	exhaustive: boolean,
-	gen: GenImpl,
-	err: any,
-	limits: ShrinkBudget?
-): PropResult
-	local first = caseOf(gen, err)
-	local best, attempts, stopped = shrink(fn, seed, size, exhaustive, first, limits)
+local function fail(fn: PropFn, g: GenImpl, err: any, limits: ShrinkBudget?): PropResult
+	local seed, size, exh, first = g.seed, g.size, g.exhaustive, caseOf(g, err)
+	local best, attempts, stopped = shrinkWith(function(cand: { number }): (boolean, ShrinkCase?)
+		local cg = newGen(seed, size, cand, exh)
+		local ok, cErr = pcall(fn :: (GenContext) -> ...any, cg)
+		if ok or isAssumedOut(cg, cErr) or (cg._s.exhausted and not first.exhausted) then return false, nil end
+		return true, caseOf(cg, cErr)
+	end, first, limits)
 	local notes = best.notes
 	if #notes == 0 then
-		if best == first and gen._s.recordDraws then
-			local auto = internal.autoDraws(gen)
+		if best == first and g._s.recordDraws then
+			local auto = internal.autoDraws(g)
 			if #auto > 0 then notes = auto end
 		elseif limits == nil or limits.tries == nil or limits.tries > 0 then
-			local replayGen = newGen(seed, size, best.tape, exhaustive, true)
-			local rOk, rErr = pcall(fn :: (GenContext) -> ...any, replayGen)
-			local auto = internal.autoDraws(replayGen)
+			local rg = newGen(seed, size, best.tape, exh, true)
+			local rOk = pcall(fn :: (GenContext) -> ...any, rg)
+			local auto = internal.autoDraws(rg)
 			if not rOk and #auto > 0 then
-				local resolved = resolveNotes(replayGen._s.notes)
+				local resolved = resolveNotes(rg._s.notes)
 				notes = if #resolved > 0 then resolved else auto
-			elseif not rOk and rErr ~= nil then
-				-- Keep existing best notes when replay fails without auto draws.
-				notes = best.notes
 			end
 		end
 	end
 	return {
 		ok = false,
 		cases = 0,
-		exhaustive = exhaustive,
+		exhaustive = exh,
 		message = best.message,
 		original = first.message,
-		seed = if exhaustive then nil else seed,
+		seed = if exh then nil else seed,
 		tape = first.tape,
 		shrunk = best.tape,
 		notes = notes,
@@ -487,513 +385,378 @@ end
 
 local function tally(mark: (string | boolean)?, vacuous: boolean, why: string?): (boolean, string?)
 	if mark == nil then return false, why end
-	local nextWhy: string? = if why ~= nil then why elseif type(mark) == "string" then mark else "vacuous property"
-	return vacuous, nextWhy
+	if type(mark) == "string" and (why == nil or why == "vacuous property") then return vacuous, mark end
+	return vacuous, why or "vacuous property"
 end
 
-local function vacuity(name: string, cases: number, exhaustive: boolean, vacuous: boolean, why: string?): PropResult?
-	if not vacuous then return nil end
-	local reason = why or "assumption failed"
-	local message = `{reason} in all {cases} {if exhaustive then "programs" else "cases"}`
-	return {
-		ok = false,
-		cases = cases,
-		exhaustive = exhaustive,
-		message = message,
-		original = message,
-		report = `property "{name}" failed: {message}`,
-		attempts = 0,
-	}
-end
-
-local function printClassifyIfVerbose(
-	fullName: string,
-	run: RunOptions,
-	isMutant: boolean,
-	counts: { [string]: number },
-	total: number
-)
-	if isMutant or run.quiet == true or run.silent == true or run.compact == true then return end
-	if total <= 0 or next(counts) == nil then return end
-	local lines = { `property "{fullName}" classification ({total} cases):` }
-	for _, line in formatClassifyLines(counts, total, "   ") do
-		table.insert(lines, line)
-	end
-	registry.output.print(table.concat(lines, "\n"))
-end
-
-type RegressionEntry = {
-	raw: number | string,
-	parsed: corpus.ReplaySpec,
-}
-
-local function appendRegressionItem(
+local function collectRegressions(
 	propName: string,
-	item: any,
-	outList: { RegressionEntry },
-	seen: { [string]: boolean }
-)
-	if type(item) ~= "number" and type(item) ~= "string" then
-		error(`property "{propName}": invalid regression entry {format.repr(item)}`, util.outside())
-	end
-	local parsed = corpus.parseReplay(item)
-	if parsed == nil then
-		error(`property "{propName}": invalid regression token {format.repr(item)}`, util.outside())
-	end
-	local dedupKey = if parsed.kind == "tape" then `tape:{item}` else `seed:{parsed.seed}`
-	if seen[dedupKey] then return end
-	seen[dedupKey] = true
-	table.insert(outList, { raw = item, parsed = parsed })
-end
-
-local function collectFromBucket(
-	propName: string,
-	bucket: any,
-	outList: { RegressionEntry },
-	seen: { [string]: boolean }
-)
-	if type(bucket) == "table" then
-		for i = 1, #bucket do
-			appendRegressionItem(propName, bucket[i], outList, seen)
-		end
-	elseif type(bucket) == "string" or type(bucket) == "number" then
-		appendRegressionItem(propName, bucket, outList, seen)
-	end
-end
-
-local function collectRegressionsFromMap(
-	propName: string,
-	source: any,
+	sources: { any },
 	fullName: string,
 	shortName: string,
 	filter: string,
-	file: string,
-	outList: { RegressionEntry },
-	seen: { [string]: boolean }
-)
-	if type(source) ~= "table" then return end
-	if source[1] ~= nil then collectFromBucket(propName, source, outList, seen) end
-	collectFromBucket(propName, source[fullName], outList, seen)
-	if shortName ~= fullName then collectFromBucket(propName, source[shortName], outList, seen) end
-	if filter ~= fullName and filter ~= shortName then collectFromBucket(propName, source[filter], outList, seen) end
-	if file ~= "?" and type(source[file]) == "table" and source[file][1] == nil then
-		local fileBucket = source[file]
-		collectFromBucket(propName, fileBucket[fullName], outList, seen)
-		if shortName ~= fullName then collectFromBucket(propName, fileBucket[shortName], outList, seen) end
-		if filter ~= fullName and filter ~= shortName then
-			collectFromBucket(propName, fileBucket[filter], outList, seen)
+	file: string
+): { corpus.ReplaySpec }
+	local out: { corpus.ReplaySpec }, seen: { [string]: boolean } = {}, {}
+	local function addBucket(b: any)
+		local items: { any } = if type(b) == "table"
+			then b
+			elseif type(b) == "string" or type(b) == "number" then { b }
+			else {}
+		for i = 1, #items do
+			local item = items[i]
+			if type(item) ~= "number" and type(item) ~= "string" then
+				failOut(`property "{propName}": invalid regression entry {format.repr(item)}`)
+			end
+			local parsed = corpus.parseReplay(item)
+			if parsed == nil then
+				error(`property "{propName}": invalid regression token {format.repr(item)}`, util.outside())
+			end
+			local k = if parsed.kind == "tape" then `tape:{item}` else `seed:{parsed.seed}`
+			if not seen[k] then
+				seen[k], out[#out + 1] = true, parsed
+			end
 		end
 	end
+	local function scan(t: any)
+		addBucket(t[fullName])
+		if shortName ~= fullName then addBucket(t[shortName]) end
+		if filter ~= fullName and filter ~= shortName then addBucket(t[filter]) end
+	end
+	for _, src in sources do
+		if type(src) == "table" then
+			if src[1] ~= nil then addBucket(src) end
+			scan(src)
+			if file ~= "?" and type(src[file]) == "table" and src[file][1] == nil then scan(src[file]) end
+		end
+	end
+	return out
 end
 
-local function trailingSegment(fullName: string): string
-	local tail = string.match(fullName, " > ([^>]+)$")
-	return tail or fullName
+local function bitWidth(n: number, cap: number): number
+	local b, r = 1, n
+	while r >= 2 and b < cap do
+		b, r = b + 1, r // 2
+	end
+	return b
 end
 
-type TargetPoolEntry = {
-	score: number,
-	tape: { number },
-	ranges: { number },
-}
-
-local function mutateTape(
-	tape: { number },
-	ranges: { number },
-	nextU: () -> number,
-	altPool: { TargetPoolEntry }?
-): { number }
-	local copy = table.clone(tape)
-	local len = #copy
+local function mutateTape(tape: { number }, ranges: { number }, nextU: () -> number, altPool: { any }?): { number }
+	local copy, len = table.clone(tape), #tape
 	if len == 0 then return copy end
-
-	local numEdits = if len > 1 and (nextU() % 4 == 0) then 2 else 1
-	for _ = 1, numEdits do
+	for _ = 1, if len > 1 and nextU() % 4 == 0 then 2 else 1 do
 		local idx = 1 + nextU() % len
 		for _ = 1, 4 do
 			if (ranges[idx] or 0) > 0 then break end
 			idx = 1 + nextU() % len
 		end
-		local maxVal = math.max(ranges[idx] or 0, 0)
-		if maxVal > 0 then
-			local cur = copy[idx]
-			local op = nextU() % 10
+		local mv = math.max(ranges[idx] or 0, 0)
+		if mv > 0 then
+			local cur, op = copy[idx], nextU() % 10
 			if op < 3 then
-				local step = if maxVal >= 4 and (nextU() % 2 == 0) then 1 + nextU() % math.min(4, maxVal) else 1
-				local sign = if nextU() % 2 == 0 then 1 else -1
-				copy[idx] = math.clamp(cur + sign * step, 0, maxVal)
+				local step = if mv >= 4 and nextU() % 2 == 0 then 1 + nextU() % math.min(4, mv) else 1
+				copy[idx] = math.clamp(cur + (if nextU() % 2 == 0 then step else -step), 0, mv)
 			elseif op < 7 then
-				local bits = 1
-				local rem = maxVal
-				while rem >= 2 and bits < 53 do
-					bits += 1
-					rem = rem // 2
-				end
-				local shift = nextU() % bits
-				local step = math.floor(2 ^ shift)
-				local sign = if nextU() % 2 == 0 then 1 else -1
-				copy[idx] = math.clamp(cur + sign * step, 0, maxVal)
-			elseif op == 7 and maxVal <= 0xFFFFFFFF and cur <= 0xFFFFFFFF then
-				local bits = 1
-				local rem = maxVal
-				while rem >= 2 and bits < 32 do
-					bits += 1
-					rem = rem // 2
-				end
-				local bitIdx = nextU() % bits
-				copy[idx] = math.clamp(bit32.bxor(cur, bit32.lshift(1, bitIdx)), 0, maxVal)
+				local step = math.floor(2 ^ (nextU() % bitWidth(mv, 53)))
+				copy[idx] = math.clamp(cur + (if nextU() % 2 == 0 then step else -step), 0, mv)
+			elseif op == 7 and mv <= 0xFFFFFFFF and cur <= 0xFFFFFFFF then
+				copy[idx] = math.clamp(bit32.bxor(cur, bit32.lshift(1, nextU() % bitWidth(mv, 32))), 0, mv)
 			elseif op == 8 then
-				local edgePick = nextU() % 3
-				copy[idx] = if edgePick == 0 then 0 elseif edgePick == 1 then maxVal else maxVal // 2
+				local e = nextU() % 3
+				copy[idx] = if e == 0 then 0 elseif e == 1 then mv else mv // 2
+			elseif mv < U32 - 1 then
+				copy[idx] = nextU() % (mv + 1)
 			else
-				if maxVal < U32 - 1 then
-					copy[idx] = nextU() % (maxVal + 1)
-				else
-					local wide = (nextU() % U21) * U32 + nextU() - 1
-					copy[idx] = math.clamp(if maxVal < U53 then wide % (maxVal + 1) else wide, 0, maxVal)
-				end
+				local w = (nextU() % U21) * U32 + nextU() - 1
+				copy[idx] = math.clamp(if mv < U53 then w % (mv + 1) else w, 0, mv)
 			end
 		end
 	end
-
-	if len >= 2 and (nextU() % 10 == 0) then
+	if len >= 2 and nextU() % 10 == 0 then
 		if altPool ~= nil and #altPool > 0 then
-			local partner = altPool[1 + nextU() % #altPool]
-			local pLen = #partner.tape
-			if pLen > 1 then
-				local cut = 1 + nextU() % math.min(len, pLen)
-				for i = cut, pLen do
-					local maxVal = math.max(ranges[i] or partner.ranges[i] or 0, 0)
-					copy[i] = math.clamp(partner.tape[i], 0, maxVal)
+			local pt = altPool[1 + nextU() % #altPool]
+			if #pt.tape > 1 then
+				for i = 1 + nextU() % math.min(len, #pt.tape), #pt.tape do
+					copy[i] = math.clamp(pt.tape[i], 0, math.max(ranges[i] or pt.ranges[i] or 0, 0))
 				end
 			end
 		elseif len > 2 then
-			local i = 1 + nextU() % len
-			local j = 1 + nextU() % len
+			local i, j = 1 + nextU() % len, 1 + nextU() % len
 			if i ~= j then
-				local rI = math.max(ranges[i] or 0, 0)
-				local rJ = math.max(ranges[j] or 0, 0)
-				local aVal, bVal = copy[i], copy[j]
-				copy[i] = math.clamp(bVal, 0, rI)
-				copy[j] = math.clamp(aVal, 0, rJ)
+				copy[i], copy[j] =
+					math.clamp(copy[j], 0, math.max(ranges[i] or 0, 0)),
+					math.clamp(copy[i], 0, math.max(ranges[j] or 0, 0))
 			end
 		end
 	end
-
 	return copy
 end
 
-local function reportTargetToFuzz(fuzzCtrl: any, label: string, score: number, fullName: string)
-	if type(fuzzCtrl) ~= "table" then return end
-	if type(fuzzCtrl.onTarget) == "function" then pcall(fuzzCtrl.onTarget, label, score, fullName) end
-	if type(fuzzCtrl.reportTarget) == "function" then pcall(fuzzCtrl.reportTarget, score, label, fullName) end
-	if not table.isfrozen(fuzzCtrl) and getmetatable(fuzzCtrl) == nil then
-		if fuzzCtrl.maxScore == nil or score > fuzzCtrl.maxScore then fuzzCtrl.maxScore = score end
-		if fuzzCtrl.targets == nil then fuzzCtrl.targets = {} end
-		if type(fuzzCtrl.targets) == "table" and not table.isfrozen(fuzzCtrl.targets) then
-			local prev = fuzzCtrl.targets[label]
-			if prev == nil or score > prev then fuzzCtrl.targets[label] = score end
+local function reportTarget(fc: any, lbl: string, score: number, fullName: string)
+	if type(fc) ~= "table" then return end
+	if type(fc.onTarget) == "function" then pcall(fc.onTarget, lbl, score, fullName) end
+	if type(fc.reportTarget) == "function" then pcall(fc.reportTarget, score, lbl, fullName) end
+	if not table.isfrozen(fc) and getmetatable(fc) == nil then
+		if fc.maxScore == nil or score > fc.maxScore then fc.maxScore = score end
+		fc.targets = fc.targets or {}
+		if
+			type(fc.targets) == "table"
+			and not table.isfrozen(fc.targets)
+			and (fc.targets[lbl] == nil or score > fc.targets[lbl])
+		then
+			fc.targets[lbl] = score
 		end
 	end
-end
-
-local function finalizeFailure(
-	fullName: string,
-	filter: string,
-	file: string,
-	command: string,
-	fn: PropFn,
-	caseSeed: number,
-	caseSize: number,
-	exhaustive: boolean,
-	gen: GenImpl,
-	err: any,
-	limits: ShrinkBudget?,
-	isMutant: boolean,
-	whereText: string,
-	classCounts: { [string]: number },
-	classTrials: number
-): PropResult
-	local res = fail(fn, caseSeed, caseSize, exhaustive, gen, err, limits)
-	local tokenSeed = if exhaustive then 0 else caseSeed
-	local token = encodeTokenSafe(tokenSeed, caseSize, res.shrunk :: { number })
-	res.replay = token
-	local replayCmd = if exhaustive
-		then `replay: {command} --filter "{filter}" --exhaustive`
-		else `replay: {command} --filter "{filter}" --replay={token or tostring(caseSeed)}`
-	local classLines = formatClassifyLines(classCounts, classTrials, "      ")
-	res.report = report(fullName, res, whereText, replayCmd, classLines)
-	if not isMutant and token ~= nil then emitRegressionMarker(fullName, file, tokenSeed, token) end
-	return res
 end
 
 local function runProperty(
 	name: string,
 	filter: string,
 	fn: PropFn,
-	options: PropOptions,
-	runOptions: RunOptions?,
-	capMutant: boolean?,
-	fileOverride: string?,
-	shortNameOverride: string?,
-	fromRegistry: boolean?
+	opts: PropOptions,
+	runOpts: RunOptions?,
+	capMut: boolean?,
+	fileOv: string?,
+	shortOv: string?,
+	fromReg: boolean?
 ): PropResult
-	local run: RunOptions = runOptions or {}
-	local command = run.command or "python3 tools/sert.py run"
-	local current = registry.currentRun()
-	local file: string = if fileOverride ~= nil and fileOverride ~= ""
-		then fileOverride
-		elseif options.file ~= nil then registry.normalizeSpecFile(options.file)
-		elseif current ~= nil and current.file ~= "?" then current.file
+	local run: RunOptions, cur = runOpts or {}, registry.currentRun()
+	local cmd = run.command or "python3 tools/sert.py run"
+	local file: string = if fileOv ~= nil and fileOv ~= ""
+		then fileOv
+		elseif opts.file ~= nil then registry.normalizeSpecFile(opts.file)
+		elseif cur ~= nil and cur.file ~= "?" then cur.file
 		else "?"
-	local shortName: string = shortNameOverride or trailingSegment(name)
-	local isMutant = capMutant == true
-		and options.capMutant ~= false
+	local shortName: string = shortOv or (string.match(name, " > ([^>]+)$") or name)
+	local isMut = capMut == true
+		and opts.capMutant ~= false
 		and (run.mutant ~= nil or run.mutants ~= nil or (registry.isolateDepth == 0 and mutant.get() ~= nil))
-	local shrinkLimits: ShrinkBudget? = if isMutant then MUTANT_SHRINK else options.shrinkBudget
+	local shrinkLim: ShrinkBudget? = if isMut then MUTANT_SHRINK else opts.shrinkBudget
+	local cCounts: { [string]: number }, cTrials, covStats: { [string]: { minPct: number, hits: number } }, covTrials =
+		{}, 0, {}, 0
+	local fuzzCtrl: any = rawget(mutant._sharedG, "__SERT_FUZZ")
+	local tPools: { [string]: { any } }, tLabels: { string }, repMax: { [string]: number } = {}, {}, {}
 
-	local classCounts: { [string]: number } = {}
-	local classTrials = 0
-	local coverStats: { [string]: { minPct: number, hits: number } } = {}
-	local coverTrials = 0
-
-	local function recordClassify(gInst: GenImpl)
-		classTrials += 1
-		local classified = gInst._s.classified
-		if classified ~= nil then
-			for label, hit in next, classified do
-				classCounts[label] = (classCounts[label] or 0) + (if hit then 1 else 0)
+	local function simpleFail(cases: number, exh: boolean, msg: string, rep: string?): PropResult
+		return {
+			ok = false,
+			cases = cases,
+			exhaustive = exh,
+			message = msg,
+			original = msg,
+			report = rep or `property "{name}" failed: {msg}`,
+			attempts = 0,
+		}
+	end
+	local function recClassify(g: GenImpl)
+		cTrials += 1
+		local cl: { [string]: boolean }? = g._s.classified
+		if cl ~= nil then
+			for lbl, hit in next, cl do
+				cCounts[lbl] = (cCounts[lbl] or 0) + (if hit then 1 else 0)
 			end
 		end
 	end
-
-	local function recordCover(gInst: GenImpl)
-		coverTrials += 1
-		local covers = gInst._s.covers
-		if covers ~= nil then
-			for label, entry in next, covers do
-				local stat = coverStats[label]
-				if stat == nil then
-					stat = { minPct = entry.minPct, hits = 0 }
-					coverStats[label] = stat
-				else
-					stat.minPct = math.max(stat.minPct, entry.minPct)
-				end
-				if entry.hit then
-					stat.hits += 1
+	local function recPass(g: GenImpl, trackTgt: boolean)
+		recClassify(g)
+		covTrials += 1
+		local covs: { [string]: internal.CoverEntry }? = g._s.covers
+		if covs ~= nil then
+			for lbl, e in next, covs do
+				local st: { minPct: number, hits: number } = covStats[lbl] or { minPct = e.minPct, hits = 0 }
+				covStats[lbl], st.minPct = st, math.max(st.minPct, e.minPct)
+				if e.hit then
+					st.hits += 1
 				end
 			end
 		end
+		local tgts: { [string]: number }? = if trackTgt then g._s.targets else nil
+		if tgts ~= nil then
+			for lbl, sc in next, tgts do
+				if repMax[lbl] == nil or sc > repMax[lbl] then
+					repMax[lbl] = sc
+					if not isMut and type(fuzzCtrl) == "table" then reportTarget(fuzzCtrl, lbl, sc, name) end
+				end
+				local pool = tPools[lbl]
+				if pool == nil then
+					pool = {}
+					tPools[lbl], tLabels[#tLabels + 1] = pool, lbl
+					table.sort(tLabels)
+				end
+				if #pool < MAX_TARGET or sc > pool[#pool].score then
+					pool[#pool + 1] = { score = sc, tape = table.clone(g._s.out), ranges = table.clone(g._s.ranges) }
+					table.sort(pool, function(a: any, b: any) return a.score > b.score end)
+					while #pool > MAX_TARGET do
+						pool[#pool] = nil
+					end
+				end
+			end
+		end
+	end
+	local function printClassify()
+		if isMut or run.quiet or run.silent or run.compact or cTrials <= 0 or next(cCounts) == nil then return end
+		local lines = { `property "{name}" classification ({cTrials} cases):` }
+		local cb = classifyBlock(cCounts, cTrials, "   ")
+		table.move(cb, 1, #cb, 2, lines)
+		registry.output.print(table.concat(lines, "\n"))
+	end
+	local function failRun(g: GenImpl, err: any, where: string, cases: number, lim: ShrinkBudget?): PropResult
+		local res = fail(fn, g, err, lim or shrinkLim)
+		local tokSeed = if g.exhaustive then 0 else g.seed
+		local okT, rawT = pcall(corpus.encode, tokSeed, g.size, res.shrunk :: { number })
+		local tok: string? = if okT and type(rawT) == "string" then rawT else nil
+		res.replay, res.cases = tok, cases
+		local rCmd = if g.exhaustive
+			then `replay: {cmd} --filter "{filter}" --exhaustive`
+			else `replay: {cmd} --filter "{filter}" --replay={tok or tostring(g.seed)}`
+		res.report = report(name, res, where, rCmd, classifyBlock(cCounts, cTrials, "      "))
+		if not isMut and tok ~= nil and not (registry.isolateDepth > 0 and registry.output.depth() == 0) then
+			registry.output.marker(
+				`[sert-x:regression] {format.json({ name = name, file = file, seed = tokSeed, token = tok })}`
+			)
+		end
+		return res
+	end
+	local function finishPass(total: number, exh: boolean, vac: boolean, why: string?): PropResult
+		if vac then
+			return simpleFail(
+				total,
+				exh,
+				`{why or "assumption failed"} in all {total} {if exh then "programs" else "cases"}`
+			)
+		end
+		local cf = wilsonFailure(covStats, covTrials)
+		if cf ~= nil then
+			local cl, cb = { `property "{name}" failed: {cf}` }, classifyBlock(cCounts, cTrials, "      ")
+			if #cb > 0 then
+				cl[#cl + 1] = "   classification:"
+				table.move(cb, 1, #cb, 3, cl)
+			end
+			return simpleFail(total, exh, cf, table.concat(cl, "\n"))
+		end
+		printClassify()
+		return { ok = true, cases = total, exhaustive = exh, attempts = 0 }
+	end
+	local function runOnce(
+		s: number,
+		sz: number,
+		tape: { number }?,
+		exh: boolean,
+		recDraws: boolean?
+	): (GenImpl, boolean, any)
+		local g = newGen(s, sz, tape, exh, recDraws)
+		registry.recordAssertion("prop")
+		local ok, err = pcall(fn :: (GenContext) -> ...any, g)
+		return g, ok, err
+	end
+	local vac, why: string?, discards = true, nil, 0
+	local function handleTrial(
+		g: GenImpl,
+		ok: boolean,
+		err: any,
+		where: string,
+		cases: number,
+		trackTgt: boolean
+	): (PropResult?, boolean)
+		if not ok and isAssumedOut(g, err) then
+			discards, why = discards + 1, why or g._s.assumedOut or "assumption failed"
+			return nil, true
+		elseif not ok then
+			recClassify(g)
+			return failRun(g, err, where, cases), false
+		end
+		vac, why = tally(g._s.vacuous, vac, why)
+		if g._s.vacuous == nil then recPass(g, trackTgt) end
+		return nil, false
 	end
 
 	if run.exhaustive then
-		local bound = options.exhaustive
-		if bound == nil then error(`sert.prop "{name}": no exhaustive bound`, util.outside()) end
+		local bound = opts.exhaustive
+		if bound == nil then failOut(`sert.prop "{name}": no exhaustive bound`) end
 		local budget = run.budget or 600
-		local deadline = os.clock() + budget
-		local prefix: { number }, programs = {}, 0
-		local vacuous, why: string? = true, nil
+		local deadline, prefix: { number }, progs = os.clock() + budget, {}, 0
 		while true do
-			programs += 1
-			local gen = newGen(0, bound.size, prefix, true)
-			registry.recordAssertion("prop")
-			local ok, err = pcall(fn :: (GenContext) -> ...any, gen)
-			if not ok and isAssumedOut(gen, err) then
-				if why == nil then why = gen._s.assumedOut or "assumption failed" end
-			elseif not ok then
-				recordClassify(gen)
-				local res = finalizeFailure(
-					name,
-					filter,
-					file,
-					command,
-					fn,
-					0,
-					bound.size,
-					true,
-					gen,
-					err,
-					shrinkLimits,
-					isMutant,
-					`exhaustive · size {bound.size} · program {programs} · tape {tapeText(gen._s.out)}`,
-					classCounts,
-					classTrials
-				)
-				res.cases = programs
-				return res
-			else
-				vacuous, why = tally(gen._s.vacuous, vacuous, why)
-				if gen._s.vacuous == nil then
-					recordClassify(gen)
-					recordCover(gen)
-				end
-			end
-			local out, ranges = gen._s.out, gen._s.ranges
+			progs += 1
+			local g, ok, err = runOnce(0, (bound :: registry.ExhaustiveOption).size, prefix, true)
+			local res = handleTrial(
+				g,
+				ok,
+				err,
+				`exhaustive · size {(bound :: registry.ExhaustiveOption).size} · program {progs} · tape {tapeText(
+					g._s.out
+				)}`,
+				progs,
+				false
+			)
+			if res ~= nil then return res end
+			local out, ranges = g._s.out, g._s.ranges
 			local last = #out
 			while last > 0 and out[last] >= ranges[last] do
 				last -= 1
 			end
-			if last == 0 then
-				local vac = vacuity(name, programs, true, vacuous, why)
-				if vac ~= nil then return vac end
-				local covFail = wilsonCoverFailure(coverStats, coverTrials)
-				if covFail ~= nil then
-					local covLines = { `property "{name}" failed: {covFail}` }
-					local cLines = formatClassifyLines(classCounts, classTrials, "      ")
-					if #cLines > 0 then
-						table.insert(covLines, "   classification:")
-						for _, line in cLines do
-							table.insert(covLines, line)
-						end
-					end
-					return {
-						ok = false,
-						cases = programs,
-						exhaustive = true,
-						message = covFail,
-						original = covFail,
-						report = table.concat(covLines, "\n"),
-						attempts = 0,
-					}
-				end
-				printClassifyIfVerbose(name, run, isMutant, classCounts, classTrials)
-				return { ok = true, cases = programs, exhaustive = true, attempts = 0 }
-			end
+			if last == 0 then return finishPass(progs, true, vac, why) end
 			prefix = table.move(out, 1, last, 1, {})
 			prefix[last] += 1
 			if os.clock() > deadline then
-				local message =
-					`exhaustive budget of {budget} s exceeded after {programs} programs (tape space not exhausted)`
-				return {
-					ok = false,
-					cases = programs,
-					exhaustive = true,
-					message = message,
-					original = message,
-					report = `property "{name}" failed: {message}`,
-					attempts = 0,
-				}
+				return simpleFail(
+					progs,
+					true,
+					`exhaustive budget of {budget} s exceeded after {progs} programs (tape space not exhausted)`
+				)
 			end
 		end
 	end
 
-	local base = options.seed or run.seed or DEFAULT_BASE
-	local size = options.size or 40
-
+	local base, size = opts.seed or run.seed or DEFAULT_BASE, opts.size or 40
 	if run.replay ~= nil then
-		local replaySpec = corpus.parseReplay(run.replay)
-		if replaySpec == nil then
+		local rs = corpus.parseReplay(run.replay)
+		if rs == nil then
 			error(`property "{name}": malformed replay token {format.repr(run.replay)}`, util.outside())
 		end
-		local rSeed = replaySpec.seed
-		local rSize = if replaySpec.kind == "tape" then replaySpec.size else size
-		local rTape: { number }? = if replaySpec.kind == "tape" then replaySpec.tape else nil
-		local gen = newGen(rSeed, rSize, rTape, false, true)
-		registry.recordAssertion("prop")
-		local ok, err = pcall(fn :: (GenContext) -> ...any, gen)
-		if not ok and not isAssumedOut(gen, err) then
-			recordClassify(gen)
-			local replayLimits: ShrinkBudget? = if replaySpec.kind == "tape" then { tries = 0 } else shrinkLimits
-			local res = finalizeFailure(
-				name,
-				filter,
-				file,
-				command,
-				fn,
-				rSeed,
-				rSize,
-				false,
-				gen,
+		local g, ok, err = runOnce(
+			rs.seed,
+			if rs.kind == "tape" then rs.size else size,
+			if rs.kind == "tape" then rs.tape else nil,
+			false,
+			true
+		)
+		if not ok and not isAssumedOut(g, err) then
+			recClassify(g)
+			return failRun(
+				g,
 				err,
-				replayLimits,
-				isMutant,
-				`seed: base {base} · replay · case seed {rSeed}`,
-				classCounts,
-				classTrials
+				`seed: base {base} · replay · case seed {rs.seed}`,
+				1,
+				if rs.kind == "tape" then { tries = 0 } else nil
 			)
-			res.cases = 1
-			return res
 		end
-		if ok and gen._s.vacuous == nil then
-			recordClassify(gen)
-			printClassifyIfVerbose(name, run, isMutant, classCounts, classTrials)
+		if ok and g._s.vacuous == nil then
+			recClassify(g)
+			printClassify()
 		end
 		return { ok = true, cases = 1, exhaustive = false, attempts = 0 }
 	end
 
-	local targetRuns = run.runs or options.runs or 100
-	if isMutant then targetRuns = math.min(targetRuns, MUTANT_RUNS) end
-
-	local fuzzCtrl: any = rawget(mutant._sharedG, "__SERT_FUZZ")
-	local targetPools: { [string]: { TargetPoolEntry } } = {}
-	local targetLabels: { string } = {}
-	local reportedMax: { [string]: number } = {}
+	local targetRuns = if isMut
+		then math.min(run.runs or opts.runs or 100, MUTANT_RUNS)
+		else (run.runs or opts.runs or 100)
 	local nameHash = fnv1a32(name)
-	local mutRngState = caseSeedOf(nameHash, base, 0x7A96E7)
-	if mutRngState == 0 then mutRngState = 1 end
-
+	local mutRng = caseSeedOf(nameHash, base, 0x7A96E7)
+	if mutRng == 0 then mutRng = 1 end
 	local function nextMut(): number
-		mutRngState = xorshift32(mutRngState)
-		return mutRngState
+		mutRng = xorshift32(mutRng)
+		return mutRng
 	end
-
-	local function recordTargetSamples(gInst: GenImpl)
-		local targets = gInst._s.targets
-		if targets == nil then return end
-		for label, score in next, targets do
-			local prevMax = reportedMax[label]
-			if prevMax == nil or score > prevMax then
-				reportedMax[label] = score
-				if not isMutant and type(fuzzCtrl) == "table" then reportTargetToFuzz(fuzzCtrl, label, score, name) end
-			end
-			local pool = targetPools[label]
-			if pool == nil then
-				pool = {}
-				targetPools[label] = pool
-				table.insert(targetLabels, label)
-				table.sort(targetLabels)
-			end
-			if #pool < MAX_TARGET_PER_LABEL or score > pool[#pool].score then
-				local entry: TargetPoolEntry = {
-					score = score,
-					tape = table.clone(gInst._s.out),
-					ranges = table.clone(gInst._s.ranges),
-				}
-				table.insert(pool, entry)
-				table.sort(pool, function(a: TargetPoolEntry, b: TargetPoolEntry) return a.score > b.score end)
-				while #pool > MAX_TARGET_PER_LABEL do
-					table.remove(pool)
-				end
-			end
-		end
-	end
-
-	local regressions: { RegressionEntry } = {}
-	local seenReg: { [string]: boolean } = {}
-	collectRegressionsFromMap(name, run.regressions, name, shortName, filter, file, regressions, seenReg)
-	collectRegressionsFromMap(
+	local regs = collectRegressions(
 		name,
-		rawget(mutant._sharedG, "__SERT_REGRESSIONS"),
+		{ run.regressions, rawget(mutant._sharedG, "__SERT_REGRESSIONS"), opts.regressions },
 		name,
 		shortName,
 		filter,
-		file,
-		regressions,
-		seenReg
+		file
 	)
-	if options.regressions ~= nil then
-		local optRegs = options.regressions :: { any }
-		for i = 1, #optRegs do
-			appendRegressionItem(name, optRegs[i], regressions, seenReg)
-		end
-	end
-
-	local vacuous, why: string? = true, nil
-	local validCases = 0
-	local discards = 0
-	local maxDiscards = math.max(targetRuns * 10, 100)
-
-	local allowFuzz = not isMutant
+	local validCases, maxDiscards = 0, math.max(targetRuns * 10, 100)
+	local allowFuzz = not isMut
 		and type(fuzzCtrl) == "table"
 		and type(fuzzCtrl.runProperty) == "function"
 		and (
@@ -1001,163 +764,79 @@ local function runProperty(
 			or (
 				registry.isolateDepth == 0
 				and registry.output.depth() == 0
-				and (fromRegistry == true or not registry.inline())
+				and (fromReg == true or not registry.inline())
 			)
 		)
 
 	if not (allowFuzz and fuzzCtrl._isCliFuzzer == true) then
-		for regIndex, regEntry in regressions do
-			local regSpec = regEntry.parsed
-			local regSeed = regSpec.seed
-			local regSize = if regSpec.kind == "tape" then regSpec.size else size
-			local regTape: { number }? = if regSpec.kind == "tape" then regSpec.tape else nil
-			local gen = newGen(regSeed, regSize, regTape, false)
-			registry.recordAssertion("prop")
-			local ok, err = pcall(fn :: (GenContext) -> ...any, gen)
-			if not ok and isAssumedOut(gen, err) then
-				discards += 1
-				if why == nil then why = gen._s.assumedOut or "assumption failed" end
-			elseif not ok then
-				recordClassify(gen)
-				local res = finalizeFailure(
-					name,
-					filter,
-					file,
-					command,
-					fn,
-					regSeed,
-					regSize,
-					false,
-					gen,
-					err,
-					shrinkLimits,
-					isMutant,
-					`seed: base {base} · regression {regIndex} · case seed {regSeed}`,
-					classCounts,
-					classTrials
-				)
-				res.cases = validCases + 1
-				return res
-			else
+		for idx, rs in regs do
+			local g, ok, err = runOnce(
+				rs.seed,
+				if rs.kind == "tape" then rs.size else size,
+				if rs.kind == "tape" then rs.tape else nil,
+				false
+			)
+			local res, disc = handleTrial(
+				g,
+				ok,
+				err,
+				`seed: base {base} · regression {idx} · case seed {rs.seed}`,
+				validCases + 1,
+				true
+			)
+			if res ~= nil then return res end
+			if not disc then
 				validCases += 1
-				vacuous, why = tally(gen._s.vacuous, vacuous, why)
-				if gen._s.vacuous == nil then
-					recordClassify(gen)
-					recordCover(gen)
-					recordTargetSamples(gen)
-				end
 			end
 		end
 	end
-
-	local regressionCount = validCases
+	local regCount = validCases
 
 	if allowFuzz then
-		local fuzzCases = 0
-		local fuzzSeq = 0
-		local lastFailure: any = nil
-
-		local function fuzzTrial(tapeOverride: { number }?, seedOverride: number?, sizeOverride: number?)
-			fuzzSeq += 1
-			local effSeed = if seedOverride ~= nil then seedOverride else caseSeedOf(nameHash, base, fuzzSeq)
-			local effSize = if sizeOverride ~= nil then sizeOverride else size
-			local tGen = newGen(effSeed, effSize, tapeOverride, false)
-			registry.recordAssertion("prop")
-			local tOk, tErr = pcall(fn :: (GenContext) -> ...any, tGen)
-			if not tOk and isAssumedOut(tGen, tErr) then
-				discards += 1
-				if why == nil then why = tGen._s.assumedOut or "assumption failed" end
-				local out: { [string]: any } = {
-					ok = false,
-					assumed = true,
-					vacuous = false,
-					tape = table.clone(tGen._s.out),
-					ranges = table.clone(tGen._s.ranges),
-					seed = effSeed,
-					size = effSize,
-					message = tGen._s.assumedOut or "assumption failed",
-				}
-				return out
-			elseif not tOk then
-				fuzzCases += 1
-				recordClassify(tGen)
-				local info: { [string]: any } = {
-					ok = false,
-					assumed = false,
-					vacuous = false,
-					tape = table.clone(tGen._s.out),
-					ranges = table.clone(tGen._s.ranges),
-					targets = if tGen._s.targets ~= nil then table.clone(tGen._s.targets) else nil,
-					seed = effSeed,
-					size = effSize,
-					message = format.errorText(tErr),
-					_gen = tGen,
-					_err = tErr,
-				}
-				lastFailure = info
-				return info
+		local fCases, fSeq, lastFail: any = 0, 0, nil
+		local function fuzzTrial(tapeOv: { number }?, seedOv: number?, sizeOv: number?): { [string]: any }
+			fSeq += 1
+			local g, ok, err = runOnce(seedOv or caseSeedOf(nameHash, base, fSeq), sizeOv or size, tapeOv, false)
+			local info: { [string]: any } = {
+				ok = ok,
+				assumed = false,
+				vacuous = false,
+				tape = table.clone(g._s.out),
+				ranges = table.clone(g._s.ranges),
+				seed = g.seed,
+				size = g.size,
+			}
+			if not ok and isAssumedOut(g, err) then
+				discards, why = discards + 1, why or g._s.assumedOut or "assumption failed"
+				info.assumed, info.message = true, g._s.assumedOut or "assumption failed"
+			elseif not ok then
+				fCases += 1
+				recClassify(g)
+				info.targets, info.message, info._gen, info._err, lastFail =
+					if g._s.targets ~= nil then table.clone(g._s.targets) else nil, format.errorText(err), g, err, info
 			else
-				fuzzCases += 1
-				vacuous, why = tally(tGen._s.vacuous, vacuous, why)
-				if tGen._s.vacuous == nil then
-					recordClassify(tGen)
-					recordCover(tGen)
-					recordTargetSamples(tGen)
-				end
-				local okOut: { [string]: any } = {
-					ok = true,
-					assumed = false,
-					vacuous = tGen._s.vacuous ~= nil,
-					tape = table.clone(tGen._s.out),
-					ranges = table.clone(tGen._s.ranges),
-					targets = if tGen._s.targets ~= nil then table.clone(tGen._s.targets) else nil,
-					seed = effSeed,
-					size = effSize,
-				}
-				return okOut
+				fCases += 1
+				vac, why = tally(g._s.vacuous, vac, why)
+				if g._s.vacuous == nil then recPass(g, true) end
+				info.vacuous, info.targets =
+					g._s.vacuous ~= nil, if g._s.targets ~= nil then table.clone(g._s.targets) else nil
 			end
+			return info
 		end
-
-		local function fuzzShrink(
-			failInfo: any?,
-			seedOverride: number?,
-			sizeOverride: number?,
-			limitsOverride: ShrinkBudget?
-		): PropResult
-			local targetFail = if type(failInfo) == "table" and failInfo._gen ~= nil then failInfo else lastFailure
-			if targetFail == nil then
-				error(`property "{name}": shrinkFn called with no failing trial`, util.outside())
-			end
-			local sSeed = seedOverride or targetFail.seed
-			local sSize = sizeOverride or targetFail.size
-			local res = finalizeFailure(
-				name,
-				filter,
-				file,
-				command,
-				fn,
-				sSeed,
-				sSize,
-				false,
-				targetFail._gen,
-				targetFail._err,
-				limitsOverride or shrinkLimits,
-				isMutant,
-				`seed: base {base} · fuzz · case seed {sSeed}`,
-				classCounts,
-				classTrials
-			)
-			res.cases = regressionCount + fuzzCases
-			lastFailure = nil
-			return res
+		local function fuzzShrink(fi: any?, seedOv: number?, sizeOv: number?, limOv: ShrinkBudget?): PropResult
+			local tf = if type(fi) == "table" and fi._gen ~= nil then fi else lastFail
+			if tf == nil then failOut(`property "{name}": shrinkFn called with no failing trial`) end
+			lastFail = nil
+			local g = tf._gen
+			if seedOv ~= nil then g.seed = seedOv end
+			if sizeOv ~= nil then g.size = sizeOv end
+			return failRun(g, tf._err, `seed: base {base} · fuzz · case seed {g.seed}`, regCount + fCases, limOv)
 		end
-
-		local runFuzz: (any) -> any = fuzzCtrl.runProperty
-		local ctrlRes = runFuzz({
+		local ctrlRes = (fuzzCtrl.runProperty :: (any) -> any)({
 			fn = fn,
 			name = name,
 			filter = filter,
-			options = options,
+			options = opts,
 			runOptions = run,
 			trial = fuzzTrial,
 			shrinkFn = fuzzShrink,
@@ -1169,195 +848,92 @@ local function runProperty(
 				baseSeed = base,
 				size = size,
 				runs = targetRuns,
-				remainingRuns = math.max(0, targetRuns - regressionCount),
+				remainingRuns = math.max(0, targetRuns - regCount),
 				maxDiscards = maxDiscards,
-				regressionCount = regressionCount,
+				regressionCount = regCount,
 			},
 		})
-
 		if type(ctrlRes) == "table" then
 			if ctrlRes._gen ~= nil and ctrlRes.ok == false and ctrlRes.assumed ~= true then
 				return fuzzShrink(ctrlRes)
 			end
-			if type(ctrlRes.ok) == "boolean" then
-				if ctrlRes.ok == false then
-					if ctrlRes.report == nil and lastFailure ~= nil then return fuzzShrink(lastFailure) end
-					return ctrlRes :: PropResult
-				end
+			if ctrlRes.ok == false then
+				return if ctrlRes.report == nil and lastFail ~= nil then fuzzShrink(lastFail) else ctrlRes :: PropResult
 			end
-		elseif lastFailure ~= nil then
-			return fuzzShrink(lastFailure)
+		elseif lastFail ~= nil then
+			return fuzzShrink(lastFail)
 		end
-
-		local fuzzTotal = regressionCount + fuzzCases
-		local fuzzVac = vacuity(name, fuzzTotal, false, vacuous, why)
-		if fuzzVac ~= nil then return fuzzVac end
-		local fuzzCov = wilsonCoverFailure(coverStats, coverTrials)
-		if fuzzCov ~= nil then
-			local covLines = { `property "{name}" failed: {fuzzCov}` }
-			local cLines = formatClassifyLines(classCounts, classTrials, "      ")
-			if #cLines > 0 then
-				table.insert(covLines, "   classification:")
-				for _, line in cLines do
-					table.insert(covLines, line)
-				end
-			end
-			return {
-				ok = false,
-				cases = fuzzTotal,
-				exhaustive = false,
-				message = fuzzCov,
-				original = fuzzCov,
-				report = table.concat(covLines, "\n"),
-				attempts = 0,
-			}
-		end
-		printClassifyIfVerbose(name, run, isMutant, classCounts, classTrials)
-		return { ok = true, cases = fuzzTotal, exhaustive = false, attempts = 0 }
+		return finishPass(regCount + fCases, false, vac, why)
 	end
 
-	local runIndex = 0
-	local validGenerated = 0
-	local mutatePhase = 0
-
-	while validGenerated < targetRuns do
-		runIndex += 1
-		local caseSeed = caseSeedOf(nameHash, base, runIndex)
-		local forcedTape: { number }? = nil
-		if #targetLabels > 0 then
-			local useTarget = (mutatePhase % 10 == 2 or mutatePhase % 10 == 5 or mutatePhase % 10 == 8)
-			mutatePhase += 1
-			if useTarget then
-				local lbl = targetLabels[1 + nextMut() % #targetLabels]
-				local pool = targetPools[lbl]
-				if pool ~= nil and #pool > 0 then
-					local pickIdx = if #pool > 1 and (nextMut() % 4 == 0) then 2 else 1
-					local parent = pool[pickIdx]
-					if #parent.tape > 0 then
-						local altPool = if #targetLabels > 1
-							then targetPools[targetLabels[1 + nextMut() % #targetLabels]]
-							else pool
-						forcedTape = mutateTape(parent.tape, parent.ranges, nextMut, altPool)
-					end
+	local runIdx, validGen, mPhase = 0, 0, 0
+	while validGen < targetRuns do
+		runIdx += 1
+		local cSeed, forced: { number }? = caseSeedOf(nameHash, base, runIdx), nil
+		if #tLabels > 0 then
+			local ph = mPhase % 10
+			mPhase += 1
+			if ph == 2 or ph == 5 or ph == 8 then
+				local pool = tPools[tLabels[1 + nextMut() % #tLabels]]
+				local parent: any = if pool ~= nil and #pool > 0
+					then pool[if #pool > 1 and nextMut() % 4 == 0 then 2 else 1]
+					else nil
+				if type(parent) == "table" and #parent.tape > 0 then
+					forced = mutateTape(
+						parent.tape,
+						parent.ranges,
+						nextMut,
+						if #tLabels > 1 then tPools[tLabels[1 + nextMut() % #tLabels]] else pool
+					)
 				end
 			end
 		end
-		local gen = newGen(caseSeed, size, forcedTape, false)
-		registry.recordAssertion("prop")
-		local ok, err = pcall(fn :: (GenContext) -> ...any, gen)
-		if not ok and isAssumedOut(gen, err) then
-			discards += 1
-			if why == nil then why = gen._s.assumedOut or "assumption failed" end
-			if discards > maxDiscards then
-				local reason = why :: string
-				local message =
-					`{reason} (discarded {discards} cases, completed {validGenerated} of {targetRuns} required runs)`
-				return {
-					ok = false,
-					cases = regressionCount + validGenerated,
-					exhaustive = false,
-					message = message,
-					original = message,
-					report = `property "{name}" failed: {message}`,
-					attempts = 0,
-				}
-			end
-		elseif not ok then
-			recordClassify(gen)
-			local res = finalizeFailure(
-				name,
-				filter,
-				file,
-				command,
-				fn,
-				caseSeed,
-				size,
-				false,
-				gen,
-				err,
-				shrinkLimits,
-				isMutant,
-				`seed: base {base} · run {runIndex} of {targetRuns} · case seed {caseSeed}`,
-				classCounts,
-				classTrials
-			)
-			res.cases = regressionCount + validGenerated + 1
-			return res
-		else
-			validGenerated += 1
-			vacuous, why = tally(gen._s.vacuous, vacuous, why)
-			if gen._s.vacuous == nil then
-				recordClassify(gen)
-				recordCover(gen)
-				recordTargetSamples(gen)
-			end
-		end
-	end
-
-	local totalCases = regressionCount + validGenerated
-	local vacResult = vacuity(name, totalCases, false, vacuous, why)
-	if vacResult ~= nil then return vacResult end
-	local covFail = wilsonCoverFailure(coverStats, coverTrials)
-	if covFail ~= nil then
-		local covLines = { `property "{name}" failed: {covFail}` }
-		local cLines = formatClassifyLines(classCounts, classTrials, "      ")
-		if #cLines > 0 then
-			table.insert(covLines, "   classification:")
-			for _, line in cLines do
-				table.insert(covLines, line)
-			end
-		end
-		return {
-			ok = false,
-			cases = totalCases,
-			exhaustive = false,
-			message = covFail,
-			original = covFail,
-			report = table.concat(covLines, "\n"),
-			attempts = 0,
-		}
-	end
-	printClassifyIfVerbose(name, run, isMutant, classCounts, classTrials)
-	return { ok = true, cases = totalCases, exhaustive = false, attempts = 0 }
-end
-
-function prop.run(
-	name: string,
-	fn: PropFn,
-	options: PropOptions?,
-	runOptions: RunOptions?,
-	capMutant: boolean?,
-	filter: string?
-): PropResult
-	return runProperty(name, filter or name, fn, options or {}, runOptions, capMutant)
-end
-
-local function validatePropOptions(where: string, options: PropOptions?)
-	if options == nil then return end
-	registry.checkKeys(where, "option", options, PROP_OPTIONS)
-	local targetVal: any = options.target
-	if targetVal ~= nil and (type(targetVal) ~= "string" or not VALID_TARGETS[targetVal]) then
-		error(
-			`{where}: invalid target {format.repr(targetVal)} (expected portable, roblox, server, or client)`,
-			util.outside()
+		local g, ok, err = runOnce(cSeed, size, forced, false)
+		local res, disc = handleTrial(
+			g,
+			ok,
+			err,
+			`seed: base {base} · run {runIdx} of {targetRuns} · case seed {cSeed}`,
+			regCount + validGen + 1,
+			true
 		)
-	end
-	if options.shrinkBudget ~= nil then
-		registry.checkKeys(`{where}.shrinkBudget`, "field", options.shrinkBudget, SHRINK_BUDGET_KEYS)
-	end
-	if options.exhaustive ~= nil then
-		registry.checkKeys(`{where}.exhaustive`, "field", options.exhaustive, EXHAUSTIVE_KEYS)
-		local sz = options.exhaustive.size
-		if type(sz) ~= "number" or sz ~= math.floor(sz) or sz < 0 then
-			error(`{where}.exhaustive: expected integer size >= 0, got {format.repr(sz)}`, util.outside())
+		if res ~= nil then return res end
+		if disc then
+			if discards > maxDiscards then
+				return simpleFail(
+					regCount + validGen,
+					false,
+					`{why :: string} (discarded {discards} cases, completed {validGen} of {targetRuns} required runs)`
+				)
+			end
+		else
+			validGen += 1
 		end
 	end
-	if options.runs ~= nil and (type(options.runs) ~= "number" or options.runs < 1) then
-		error(`{where}: expected runs >= 1, got {format.repr(options.runs)}`, util.outside())
-	end
+	return finishPass(regCount + validGen, false, vac, why)
 end
 
-local NOOP_TEST: registry.TestFn = function() end
+local function validatePropOpts(where: string, opts: PropOptions?)
+	if opts == nil then return end
+	registry.checkKeys(where, "option", opts, PROP_OPTIONS)
+	local tv: any = opts.target
+	if tv ~= nil and (type(tv) ~= "string" or not VALID_TARGETS[tv]) then
+		failOut(`{where}: invalid target {format.repr(tv)} (expected portable, roblox, server, or client)`)
+	end
+	if opts.shrinkBudget ~= nil then
+		registry.checkKeys(`{where}.shrinkBudget`, "field", opts.shrinkBudget, { "seconds", "tries" })
+	end
+	if opts.exhaustive ~= nil then
+		registry.checkKeys(`{where}.exhaustive`, "field", opts.exhaustive, { "size" })
+		local sz = opts.exhaustive.size
+		if type(sz) ~= "number" or sz ~= math.floor(sz) or sz < 0 then
+			failOut(`{where}.exhaustive: expected integer size >= 0, got {format.repr(sz)}`)
+		end
+	end
+	if opts.runs ~= nil and (type(opts.runs) ~= "number" or opts.runs < 1) then
+		failOut(`{where}: expected runs >= 1, got {format.repr(opts.runs)}`)
+	end
+end
 
 local function definePropEntry(
 	name: string,
@@ -1365,202 +941,87 @@ local function definePropEntry(
 	mode: registry.Mode,
 	target: Target?,
 	focused: boolean,
-	options: PropOptions?
+	opts: PropOptions?,
+	defaultReplay: (number | string)?
 )
-	local effectiveSkip = mode == "skip" or (options ~= nil and options.skip == true)
+	local skip = mode == "skip" or (opts ~= nil and opts.skip == true)
+	local function withReplay(baseRo: RunOptions?, fallbackSeed: number?): RunOptions?
+		local r = defaultReplay or fallbackSeed
+		if r == nil or (baseRo ~= nil and baseRo.replay ~= nil) then return baseRo end
+		local c: RunOptions = if baseRo ~= nil then table.clone(baseRo) else {}
+		c.replay = r
+		return c
+	end
 	if registry.inline() then
-		if effectiveSkip or fn == nil then return end
-		local current = registry.currentRun() :: registry.Current
-		local fullName = `{current.name} > {name}`
-		local runOpts = registry.currentOptions()
-		local seeded = if runOpts ~= nil and runOpts.seeds ~= nil then runOpts.seeds[current.name] else nil
-		if seeded ~= nil and runOpts ~= nil and runOpts.replay == nil then
-			local cloned = table.clone(runOpts)
-			cloned.replay = seeded
-			runOpts = cloned
-		end
-		local capMutant = (runOpts ~= nil and (runOpts.mutant ~= nil or runOpts.mutants ~= nil))
+		if skip or fn == nil then return end
+		local cur, ro = registry.currentRun() :: registry.Current, registry.currentOptions()
+		ro = withReplay(ro, if ro ~= nil and ro.seeds ~= nil then ro.seeds[cur.name] else nil)
+		local capMut = (ro ~= nil and (ro.mutant ~= nil or ro.mutants ~= nil))
 			or (registry.isolateDepth == 0 and mutant.get() ~= nil)
-		local result = runProperty(fullName, current.name, fn, options or {}, runOpts, capMutant, current.file, name)
-		if not result.ok then
-			if result.seed ~= nil then registry.recordInlineSeed(current.name, result.seed) end
-			error(result.report or result.message or "property failed", 0)
+		local res = runProperty(`{cur.name} > {name}`, cur.name, fn, opts or {}, ro, capMut, cur.file, name)
+		if not res.ok then
+			if res.seed ~= nil then registry.recordInlineSeed(cur.name, res.seed) end
+			error(res.report or res.message or "property failed", 0)
 		end
 		return
 	end
-
-	local testOpts: registry.TestOptions? = if options ~= nil
+	local tOpts: registry.TestOptions? = if opts ~= nil
 		then {
-			timeout = options.timeout,
-			skip = options.skip,
-			focus = options.focus,
-			smoke = options.smoke,
-			tags = options.tags,
-			file = options.file,
-			target = options.target,
+			timeout = opts.timeout,
+			skip = opts.skip,
+			focus = opts.focus,
+			smoke = opts.smoke,
+			tags = opts.tags,
+			file = opts.file,
+			target = target or opts.target,
 		}
 		else nil
-
-	if effectiveSkip or fn == nil then
-		registry.registerEntry(name, NOOP_TEST, "skip", target, focused, testOpts, nil)
+	if skip or fn == nil then
+		registry.registerEntry(name, NOOP_TEST, "skip", target, focused, tOpts, nil)
 		return
 	end
-
-	local propFn = fn :: PropFn
-	local shortName = name
-	local attachment: registry.PropAttachment
-	local registeredEntry: registry.Test
-	attachment = {
+	local propFn, att: any, reg: any = fn :: PropFn, nil, nil
+	att = {
 		name = name,
-		exhaustive = if options ~= nil then options.exhaustive else nil,
-		defaultSeed = if options ~= nil and options.seed ~= nil then options.seed else DEFAULT_BASE,
-		exec = function(runOptions: RunOptions, capMutant: boolean): registry.PropExecResult
-			return runProperty(
-				attachment.name,
-				attachment.name,
-				propFn,
-				options or {},
-				runOptions,
-				capMutant,
-				registeredEntry.file,
-				shortName,
-				true
-			)
+		exhaustive = if opts ~= nil then opts.exhaustive else nil,
+		defaultSeed = if opts ~= nil and opts.seed ~= nil then opts.seed else DEFAULT_BASE,
+		exec = function(ro: RunOptions, cm: boolean)
+			return runProperty(att.name, att.name, propFn, opts or {}, withReplay(ro, nil), cm, reg.file, name, true)
 		end,
 	}
-	registeredEntry = registry.registerEntry(name, function()
-		local res = runProperty(
-			attachment.name,
-			attachment.name,
-			propFn,
-			options or {},
-			registry.currentOptions(),
-			false,
-			registeredEntry.file,
-			shortName,
-			true
-		)
+	reg = registry.registerEntry(name, function()
+		local res = att.exec(registry.currentOptions() or {}, false)
 		if not res.ok then error(res.report or res.message or "property failed", 0) end
-	end, "run", target, focused, testOpts, attachment)
+	end, "run", target, focused, tOpts, att)
 end
 
-local function buildPropNamespace(
-	apiPrefix: string,
-	target: Target?,
-	fixedMode: registry.Mode?,
-	fixedFocus: boolean,
-	baseTable: { [string]: any }?
-): TargetPropApi
-	local function propLabel(name: any): string
-		return if type(name) == "string" then `sert.{apiPrefix}("{name}")` else `sert.{apiPrefix}`
-	end
+local prop: { [string]: any } = registry.buildNamespace({
+	prefix = "prop",
+	register = function(p, name, fn, opts, tgt, mode, focus)
+		registry.checkName(p, name)
+		if mode ~= "skip" or fn ~= nil then registry.checkFn(p, name, fn, opts, "(name, fn, opts?)") end
+		validatePropOpts(if type(name) == "string" then `sert.{p}("{name}")` else `sert.{p}`, opts)
+		definePropEntry(name, fn, mode or "run", tgt, focus, opts)
+	end,
+	each = {
+		withExtraArg = true,
+		allowNilSkip = true,
+		checkOpts = validatePropOpts,
+		emit = function(t, b, o, tgt, m, f) definePropEntry(t, b, m or "run", tgt, f, o) end,
+	},
+})
 
-	local function callProp(name: string, fn: PropFn?, options: PropOptions?)
-		registry.checkName(apiPrefix, name)
-		if fixedMode == "skip" and fn == nil then
-			validatePropOptions(propLabel(name), options)
-			definePropEntry(name, nil, "skip", target, fixedFocus, options)
-			return
-		end
-		registry.checkFn(apiPrefix, name, fn, options, "(name, fn, opts?)")
-		validatePropOptions(propLabel(name), options)
-		definePropEntry(name, fn, fixedMode or "run", target, fixedFocus, options)
-	end
-
-	local function eachFn<T>(cases: { T })
-		if type(cases) ~= "table" then
-			error(`sert.{apiPrefix}.each: expected a table of cases, got {util.typeof(cases)}`, util.outside())
-		end
-		if #cases == 0 and next(cases :: { [any]: any }) ~= nil then
-			error(`sert.{apiPrefix}.each: expected a 1-indexed array of cases, got a keyed dictionary`, util.outside())
-		end
-		return function(fmt: EachFormat<T>, fn: (case: T, g: GenContext) -> (), options: PropOptions?)
-			if fixedMode ~= "skip" or fn ~= nil then
-				registry.checkFn(`{apiPrefix}.each`, fmt, fn, options, "(cases)(fmt, fn, opts?)")
-			end
-			validatePropOptions(`sert.{apiPrefix}.each`, options)
-			for index = 1, #cases do
-				local item = cases[index]
-				local title = registry.formatEachTitle(fmt, item, false, 1, index)
-				local body: PropFn? = if fn == nil then nil else function(g: GenContext) fn(item, g) end
-				definePropEntry(title, body, fixedMode or "run", target, fixedFocus, options)
-			end
-		end
-	end
-
-	local function eachTupleFn(tuples: { { any } })
-		if type(tuples) ~= "table" then
-			error(
-				`sert.{apiPrefix}.eachTuple: expected a table of tuple rows, got {util.typeof(tuples)}`,
-				util.outside()
-			)
-		end
-		if #tuples == 0 and next(tuples :: { [any]: any }) ~= nil then
-			error(
-				`sert.{apiPrefix}.eachTuple: expected a 1-indexed array of tuple rows, got a keyed dictionary`,
-				util.outside()
-			)
-		end
-		return function(fmt: EachFormat<{ any }>, fn: (...any) -> (), options: PropOptions?)
-			if fixedMode ~= "skip" or fn ~= nil then
-				registry.checkFn(`{apiPrefix}.eachTuple`, fmt, fn, options, "(tuples)(fmt, fn, opts?)")
-			end
-			validatePropOptions(`sert.{apiPrefix}.eachTuple`, options)
-			for index = 1, #tuples do
-				local row = tuples[index]
-				if type(row) ~= "table" then
-					error(
-						`sert.{apiPrefix}.eachTuple: row {index} must be a table, got {util.typeof(row)}`,
-						util.outside()
-					)
-				end
-				local rowAny: { [any]: any } = row :: any
-				local rowLen = if type(rawget(rowAny, "n")) == "number" then rawget(rowAny, "n") :: number else #row
-				local title = registry.formatEachTitle(fmt, row, true, rowLen, index)
-				local body: PropFn? = if fn == nil
-					then nil
-					else function(g: GenContext)
-						local unpacked = table.move(row, 1, rowLen, 1, {})
-						unpacked[rowLen + 1] = g
-						fn(table.unpack(unpacked, 1, rowLen + 1))
-					end
-				definePropEntry(title, body, fixedMode or "run", target, fixedFocus, options)
-			end
-		end
-	end
-
-	local ns: { [string]: any } = baseTable or {}
-	ns.each = eachFn
-	ns.eachTuple = eachTupleFn
-
-	if fixedMode == nil and not fixedFocus then
-		ns.skip = buildPropNamespace(`{apiPrefix}.skip`, target, "skip", false, nil)
-		ns.focus = buildPropNamespace(`{apiPrefix}.focus`, target, "run", true, nil)
-	else
-		ns.skip = function(name: string, fn: PropFn?, options: PropOptions?)
-			registry.checkName(`{apiPrefix}.skip`, name)
-			if fn ~= nil then registry.checkFn(`{apiPrefix}.skip`, name, fn, options, "(name, fn?, opts?)") end
-			validatePropOptions(`sert.{apiPrefix}.skip("{name}")`, options)
-			definePropEntry(name, fn, "skip", target, false, options)
-		end
-		ns.focus = function(name: string, fn: PropFn, options: PropOptions?)
-			registry.checkName(`{apiPrefix}.focus`, name)
-			registry.checkFn(`{apiPrefix}.focus`, name, fn, options, "(name, fn, opts?)")
-			validatePropOptions(`sert.{apiPrefix}.focus("{name}")`, options)
-			definePropEntry(name, fn, "run", target, true, options)
-		end
-	end
-
-	return (
-		setmetatable(ns, {
-			__call = function(_self: any, name: string, fn: PropFn, options: PropOptions?) callProp(name, fn, options) end,
-		}) :: any
-	) :: TargetPropApi
+function prop.run(
+	name: string,
+	fn: PropFn,
+	opts: PropOptions?,
+	ro: RunOptions?,
+	cm: boolean?,
+	filter: string?
+): PropResult
+	return runProperty(name, filter or name, fn, opts or {}, ro, cm)
 end
-
-buildPropNamespace("prop", nil, nil, false, prop)
-prop.roblox = buildPropNamespace("prop.roblox", "roblox", nil, false, nil)
-prop.server = buildPropNamespace("prop.server", "server", nil, false, nil)
-prop.client = buildPropNamespace("prop.client", "client", nil, false, nil)
+prop._define, prop._shrinkWith, prop._mutateTape, prop.DEFAULT_BASE, prop.mutant, prop.gen =
+	definePropEntry, shrinkWith, mutateTape, DEFAULT_BASE, mutant, internal.gen
 
 return (prop :: any) :: PropNamespace

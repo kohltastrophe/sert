@@ -1,7 +1,5 @@
 --!strict
---[[
-Testing, property shrinking, headless DataModel simulation, and Studio verification for Luau and Roblox.
-]]
+-- Testing, property shrinking, headless DataModel simulation, and Studio verification for Luau and Roblox.
 
 local assertions = require("@self/core/assert")
 local bytes = require("@self/core/bytes")
@@ -20,7 +18,6 @@ local sim = require("@self/sim")
 local snapshot = require("@self/core/snapshot")
 local spy = require("@self/core/spy")
 
--- cast: Roblox's definitions type `game` as a DataModel, which the old solver will not compare with nil
 local IS_ROBLOX = (game :: any) ~= nil
 if not IS_ROBLOX then
 	local function installCaller()
@@ -55,11 +52,9 @@ export type BenchContext = perf.BenchContext
 export type BenchOptions = perf.BenchOptions
 export type Results = runner.Results
 export type Failure = runner.Failure
-
 export type Matcher = match.Matcher
 export type Spy = spy.Spy
 export type SpyCall = spy.Call
-
 export type GenContext = prop.GenContext
 export type Gen = prop.Gen
 export type Generator<T> = gen.Generator<T>
@@ -67,12 +62,10 @@ export type FloatOptions = gen.FloatOptions
 export type PropFn = prop.PropFn
 export type PropOptions = prop.PropOptions
 export type PropResult = prop.PropResult
-
 export type ModelCommand<State = any, Sut = any, Arg = any, Res = any> = model.Command<State, Sut, Arg, Res>
 export type ModelSpec<State = any, Sut = any> = model.Spec<State, Sut>
 export type ModelOptions = model.Options
 export type ModelStep = model.Step
-
 export type Equals<T> = laws.Equals<T>
 export type CodecSpec<T = any, E = any> = laws.CodecSpec<T, E>
 export type OrderSpec<T = any> = laws.OrderSpec<T>
@@ -82,7 +75,6 @@ export type MetamorphicRelation<A = any, B = any> = laws.MetamorphicRelation<A, 
 export type MetamorphicSpec<A = any, B = any> = laws.MetamorphicSpec<A, B>
 export type ComplexityBound = laws.ComplexityBound
 export type ComplexitySpec<Input = any> = laws.ComplexitySpec<Input>
-
 export type Env = env.Env
 export type EnvNamespace = env.EnvNamespace
 export type EnvOptions = env.Options
@@ -91,7 +83,6 @@ export type EnvHost = env.Host
 export type EnvInput = env.Input
 export type EnvKick = env.Kick
 export type EnvSettleOptions = env.SettleOptions
-
 export type SimWorld = sim.World
 export type SimWorldOptions = sim.WorldOptions
 export type SimServer = sim.Server
@@ -114,7 +105,6 @@ export type SimRecorder = sim.Recorder
 export type SimOperationHandle = sim.OperationHandle
 export type SimExploreOptions = sim.ExploreOptions
 export type SimExploreOutcome = sim.ExploreOutcome
-
 export type RobloxConfig = roblox.Config
 export type RobloxContext = roblox.Context
 export type RobloxVerdict = roblox.Verdict
@@ -137,7 +127,6 @@ export type ConformanceOptions = roblox.ConformanceOptions
 export type ConformanceContext = roblox.ConformanceContext
 export type ConformanceFn = roblox.ConformanceFn
 export type ConformanceApi = roblox.ConformanceApi
-
 export type JsonOptions = format.JsonOptions
 
 type SimExploreFn = (
@@ -146,13 +135,7 @@ type SimExploreFn = (
 	maybeOpts: sim.ExploreOptions?
 ) -> sim.ExploreOutcome?
 
-local api = registry.api
-local output = registry.output
-
-local publicBytes = table.freeze({
-	hex = bytes.hex,
-	fromHex = bytes.fromHex,
-})
+local api, output = registry.api, registry.output
 
 local publicSim: {
 	Scheduler: typeof(sim.Scheduler),
@@ -172,7 +155,6 @@ local publicSim: {
 	sim :: any
 
 local sert = {
-	-- Runtime & Subsystems
 	isRoblox = IS_ROBLOX,
 	mutant = registry.mutant.get,
 	gen = gen,
@@ -181,9 +163,7 @@ local sert = {
 	env = env :: env.EnvNamespace,
 	sim = publicSim,
 	roblox = roblox,
-	bytes = publicBytes,
-
-	-- Registration & Lifecycle
+	bytes = table.freeze({ hex = bytes.hex, fromHex = bytes.fromHex }),
 	test = api.test,
 	describe = api.describe,
 	prop = prop,
@@ -193,8 +173,6 @@ local sert = {
 	afterEach = api.afterEach,
 	defer = api.defer,
 	setup = api.setup,
-
-	-- Procedural Assertions
 	ok = assertions.ok,
 	eq = assertions.eq,
 	ne = assertions.ne,
@@ -210,35 +188,25 @@ local sert = {
 	doesNotThrow = assertions.doesNotThrow,
 	fail = assertions.fail,
 	waitFor = assertions.waitFor,
-
-	-- Snapshots & Performance
 	inlineSnapshot = snapshot.inlineSnapshot,
 	snapshot = snapshot.snapshot,
 	allocs = perf.allocs,
 	maxAllocs = perf.maxAllocs,
 	noAllocs = perf.noAllocs,
 	bench = perf.bench,
-
-	-- Asymmetric Matchers
 	any = match.any,
 	subset = match.subset,
 	within = match.within,
 	matching = match.matching,
 	exact = match.exact,
-
-	-- Spies & Spy Assertions
 	spy = spy.new,
 	called = assertions.called,
 	calledTimes = assertions.calledTimes,
 	calledWith = assertions.calledWith,
-
-	-- Output Sink
 	print = output.print,
 	warn = output.warn,
 	quiet = output.quiet,
 	capture = output.capture,
-
-	-- Runner Entrypoints
 	run = runner.run,
 	parseCliArgs = runner.parseCliArgs,
 }

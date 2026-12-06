@@ -235,12 +235,12 @@ end, {
 | `g:pick(items)` / `g:weighted(pairs)` | Picks uniformly from `{ T }` or by `{ { weight, Generator<T> } }`. |
 | `g:list(gen, min?, max?)` / `g:dict(kGen, vGen, min?, max?)` | Draws shrinkable arrays and dictionaries. |
 | `g:optional(gen)` / `g:tuple(...)` / `g:record(shape)` | Draws `T?`, fixed tuples, or shaped record tables. |
-| `g:string(charset?, min?, max?)` / `g:bytes(min?, max?)` | Draws strings (`"ascii"`, `"alnum"`, `"alpha"`, `"digit"`, `"hex"`, `"printable"`, `"utf8"`, or custom characters) and `buffer`s. |
+| `g:string(charset?, min?, max?)` / `g:bytes(min?, max?)` | Draws strings (`charset` is a literal character-pool string or `Generator<string>`; defaults to `sert.gen.CHARACTERS`) and `buffer`s. |
 | `g:target(score, label?)` | Records a numeric guidance score per `label` so `sert fuzz` steers evolutionary byte-tape mutations toward higher scores. |
 | `g:classify(cond, label)` | Tallies label hit percentages across non-vacuous trials and prints distributions on failure (or when verbose). |
 | `g:cover(minPct, cond, label)` | Requires `label` to occur in at least `minPct` (`0–100`) percent of trials, failing when the 99% Wilson upper confidence bound falls below `minPct`. |
 
-`PropOptions` accepts `runs`, `size`, `seed`, `regressions: { number | string }` (integer seeds or `"v1:..."` / `"v2:..."` lossless 53-bit shrunk tapes), `exhaustive: { size: number }`, `shrinkBudget: { tries?: number, seconds?: number }`, `timeout`, `smoke`, and `tags`. Failing properties automatically print the shrunk drawn values captured during counterexample replay alongside any `g:note` annotations. Use `sert.prop.skip`, `.focus`, `.each`, and `.eachTuple` across `sert.prop` and target namespaces. `sert run` and `sert studio` load saved tokens from `test/.sert-regressions.toml` into `RunOptions.regressions` automatically. Call `sert.prop.run(fn, opts?)` to execute a property inline and get back a `PropResult`.
+`PropOptions` accepts `runs`, `size`, `seed`, `regressions: { number | string }` (integer seeds or `"v1:..."` / `"v2:..."` lossless 53-bit shrunk tapes), `exhaustive: { size: number }`, `shrinkBudget: { tries?: number, seconds?: number }`, `timeout`, `smoke`, and `tags`. Failing properties automatically print the shrunk drawn values captured during counterexample replay alongside any `g:note` annotations. Use `sert.prop.skip`, `.focus`, `.each`, and `.eachTuple` across `sert.prop` and target namespaces. `sert run` and `sert studio` load saved tokens from `test/.sert-regressions.toml` into `RunOptions.regressions` automatically. Call `sert.prop.run(name, fn, opts?)` to execute a property inline and get back a `PropResult`.
 
 ### Built-in generators (`sert.gen`)
 
@@ -249,11 +249,11 @@ end, {
 | Category | Generators |
 | --- | --- |
 | Primitives and boundaries | `int(lo, hi)`, `boundaryInt(lo?, hi?)` (biases toward `0`, `±1`, `±2^k`, and bounds while shrinking toward `0`), `float(lo, hi, opts?)` (`opts = { nan?, inf?, negZero?, subnormal? }`), `boundaryFloat(lo?, hi?)` (injects `-0.0`, subnormals, `±math.huge`, and `NaN`, encoded `0.0`-first so finite failures never shrink into `NaN`), `bool()`, `constant(val)` |
-| Strings and binary | `string(optsOrMax?)`, `utf8(maxCodepoints?)`, `malformedString(maxBytes?)`, `bytes(min?, max?)` |
+| Strings and binary | `string(charset?, min?, max?)` (`charset` is a literal character-pool string or `Generator<string>`), `utf8(maxCodepoints?)`, `malformedString(maxBytes?)`, `bytes(min?, max?)` |
 | Collections | `list(elem, min?, max?)`, `uniqueList(elem, min?, max?, keyFn?)`, `set(elem, min?, max?)`, `dict(k, v, min?, max?)`, `record(shape)`, `tuple(...)`, `subset(items)`, `shuffle(items)`, `sparseTable(valGen?)` |
 | Combinators | `pick(items)`, `oneOf(gens)`, `frequency(weightedPairs)`, `optional(gen)`, `map(gen, fn)`, `filter(gen, pred, maxTries?)`, `bind(gen, fn)`, `lazy(thunk)`, `recursive(base, extend, maxDepth?)`, `custom(drawFn)`, `sample(gen, seed?, size?)` |
 | Adversarial & dynamic values | `any(depth?)`, `remotePayload(depth?)` (validates untrusted `RemoteEvent` handlers), `adversarial(depth?)` |
-| Roblox datatypes | `vector2(lo?, hi?)`, `vector3(lo?, hi?)`, `color3()`, `udim()`, `udim2()`, `cframe(posBound?)`, `numberRange(lo?, hi?)`, `rect(bound?)`, `enum(Enum.SomeEnum)` |
+| Roblox datatypes | `vector2(xGen?, yGen?)`, `vector3(xGen?, yGen?, zGen?)`, `color3()`, `udim()`, `udim2()`, `cframe(posGen?)`, `numberRange(loGen?, hiGen?)`, `rect(x1Gen?, y1Gen?, x2Gen?, y2Gen?)` (component args are `Generator<number>` callbacks; `posGen` is `Generator<Vector3>`), `enum(Enum.SomeEnum)` |
 
 ---
 
@@ -327,6 +327,6 @@ sert.model("bounded counter", {
 | `sert.bytes.fromHex(hex)` | Decodes hex (ignoring whitespace and `_` separators) into a `buffer`. |
 | `sert.print(...)` / `sert.warn(...)` | Writes through `sert`'s active output sink. |
 | `sert.quiet(fn, ...)` | Runs `fn(...)` while discarding `sert.print` / `sert.warn` output. |
-| `sert.capture(fn, ...) -> { string }` | Captures `sert.print` / `sert.warn` lines emitted during `fn(...)` and returns them (`(lines, ...ret)`). |
+| `sert.capture(fn, ...) -> { string }` | Captures `sert.print` / `sert.warn` lines emitted during `fn(...)` and returns `lines: { string }`. |
 | `sert.run(opts?: sert.RunOptions) -> sert.Results` | Executes registered specs and returns `{ passed, failed, skipped, skippedByReason, zeroAssertionTests, tautologies, todo, total, clock, failures, seeds, mutants? }`. |
 | `sert.parseCliArgs(...: string) -> sert.RunOptions` | Parses standalone Luau runner flags (`--filter`, `--grep`, `--replay`, `-u`, `--strict-assertions`, `--bench`, and related switches) into `RunOptions`. |

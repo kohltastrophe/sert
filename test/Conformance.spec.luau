@@ -77,7 +77,8 @@ describe("sert.roblox.conformance harness behavior", function()
 			sert.eq(res.failed, 0)
 			if not sert.isRoblox then
 				sert.eq(res.skipped, 4)
-				sert.eq(res.skippedRoblox, 3)
+				sert.eq(res.skippedRoblox, 2)
+				sert.eq(res.skippedByReason.explicit, 2)
 			else
 				sert.eq(res.skipped, 1)
 			end

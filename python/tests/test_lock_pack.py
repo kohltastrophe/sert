@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import importlib.util
 from pathlib import Path
+import re
+import tomllib
 import unittest
 import zipfile
 
@@ -121,6 +123,24 @@ class LockAndPackTest(Case):
 
         (root / "rokit.toml").write_text('[tools]\nluau-lsp = "JohnnyMorganz/luau-lsp@1.71.2"\n', encoding="utf-8")
         self.assertEqual(lock.read_rokit_lsp_version(root), "1.71.2")
+
+    def test_release_versions_all_match_sert_version(self) -> None:
+        release = tomllib.loads((REPO / "sert.toml").read_text(encoding="utf-8"))["release"]
+        entries = release["versions"]
+        self.assertGreater(len(entries), 0)
+        for entry in entries:
+            rel = entry["file"]
+            text = (REPO / rel).read_text(encoding="utf-8")
+            if "key" in entry:
+                node = tomllib.loads(text)
+                for part in entry["key"].split("."):
+                    node = node[part]
+                self.assertEqual(node, VERSION, f"{rel}:{entry['key']}")
+            else:
+                matches = re.findall(entry["pattern"], text, flags=re.MULTILINE)
+                self.assertTrue(matches, f"pattern {entry['pattern']!r} did not match {rel}")
+                for m in matches:
+                    self.assertEqual(m, VERSION, f"{rel} ({entry['pattern']!r})")
 
 
 if __name__ == "__main__":

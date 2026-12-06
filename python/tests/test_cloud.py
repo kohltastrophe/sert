@@ -22,7 +22,7 @@ from unittest import mock
 
 import helpers  # noqa: F401
 from helpers import REPO
-from sert import cli, cloud, util
+from sert import cli, cloud, config, util
 from sert.util import SertError
 
 KEY = "test-key-1234567890"
@@ -336,6 +336,27 @@ class CloudServerTest(unittest.TestCase):
             self.assertEqual(code_gha_j, 1)
             self.assertNotIn("::error", out_gha_j)
             json.loads(out_gha_j)
+
+    def test_cloud_config_load_script_shards_and_jobs_end_to_end(self):
+        root = pathlib.Path(self.tmp.name)
+        (root / "test").mkdir(exist_ok=True)
+        (root / "test" / "cloud_entry.luau").write_text("return nil\n", encoding="utf-8")
+        (root / "sert.toml").write_text(
+            '[cloud]\n'
+            'universe = "100"\n'
+            'place = "200"\n'
+            'script = "test/cloud_entry.luau"\n'
+            'jobs = 2\n'
+            'shards = [{ name = "local", only = ["parity."] }, { name = "rest" }]\n',
+            encoding="utf-8",
+        )
+        cfg = config.load(root)
+        self.assertEqual(cfg.get("cloud.script"), "test/cloud_entry.luau")
+        self.assertEqual(cfg.get("cloud.jobs"), 2)
+        self.assertEqual(len(cfg.get("cloud.shards")), 2)
+        code, out, err = self.run_cloud(None, cfg.data["cloud"])
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(len(self.fake.scripts), 2)
 
 
 if __name__ == "__main__":

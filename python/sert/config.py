@@ -1,298 +1,203 @@
-"""sert.toml loading: `<root>/sert.toml` deep-merged with the optional, gitignored `<root>/sert.local.toml`."""
+"""Load and validate `sert.toml` (plus `sert.local.toml`), and locate project roots."""
 
 from __future__ import annotations
 
-import copy
+from dataclasses import dataclass
 import difflib
 import os
 from pathlib import Path
 import subprocess
 import tomllib
+from typing import Any
 
-from sert.util import SertError, command
+from .util import SertError
 
-CONFIG = "sert.toml"
-LOCAL = "sert.local.toml"
+CONFIG, LOCAL = "sert.toml", "sert.local.toml"
+_S, _B, _N, _L, _SL = "str", "bool", "num", "list", "str|list"
 
-
-def _git_toplevel(start: Path) -> Path | None:
-    try:
-        result = subprocess.run(
-            ["git", "-C", str(start), "rev-parse", "--show-toplevel"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=5,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    top = result.stdout.strip() if result.returncode == 0 else ""
-    return Path(top).resolve() if top else None
-
-
-def root_of(path: str | os.PathLike | None = None) -> Path:
-    where = Path(path or os.getcwd()).resolve()
-    start = where if where.is_dir() else where.parent
-    top = _git_toplevel(start)
-    for parent in (start, *start.parents):
-        if (parent / CONFIG).is_file():
-            return parent
-        if top is not None and parent == top:
-            break
-    return top if top is not None else where
-
-
-def find_root(explicit: str | os.PathLike | None = None) -> Path:
-    if explicit:
-        return Path(explicit).resolve()
-    if env := os.environ.get("SERT_ROOT"):
-        return Path(env).resolve()
-    return root_of(None)
-
-
-def merge(base: dict, over: dict) -> dict:
-    out = copy.deepcopy(base)
-    for key, value in over.items():
-        out[key] = (
-            merge(out[key], value)
-            if isinstance(value, dict) and isinstance(out.get(key), dict)
-            else copy.deepcopy(value)
-        )
-    return out
-
-
-def read_toml(path: Path) -> dict:
-    try:
-        return tomllib.loads(path.read_text(encoding="utf-8-sig"))
-    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as err:
-        raise SertError(f"{path}: {err}") from err
-
-
-class Config(dict):
-    def __init__(self, root: Path, data: dict, shared: dict, exists: bool):
-        super().__init__(data)
-        self.root, self.shared, self.exists = root, shared, exists
-
-    def get(self, dotted: str, default=None):
-        if dotted in self:
-            return dict.__getitem__(self, dotted)
-        node = self
-        for part in dotted.split("."):
-            if not isinstance(node, dict) or part not in node:
-                return default
-            node = node[part]
-        return node
-
-    def table(self, dotted: str) -> dict:
-        value = self.get(dotted, {})
-        if not isinstance(value, dict):
-            raise SertError(f"{CONFIG}: [{dotted}] must be a table")
-        return value
-
-    @property
-    def overrides(self) -> dict[str, Path]:
-        return {name: (self.root / str(value)).resolve() for name, value in self.table("override").items()}
-
-
-ANY = "any"
-STUDIO_KEYS = {
-    "out": str,
-    "project": str,
-    "mode": (list, str),
-    "specs": (list, str),
-    "runner": (list, str),
-    "config": (list, str),
-    "hooks": str,
-    "timeout": (int, float),
-    "launcher": str,
-    "list_command": (list, str),
-    "sides": (list, str),
-    "drift": [{"dir": str, "project": str, "tree": list}],
-    "run_level": str,
-    "device": str,
-    "clients": int,
-    "warm": bool,
-    "studio": str,
-    "bridge": str,
-    "capture": (bool, str),
-}
-GROUP_KEYS = {"name", "paths", "ignore", "platform", "defs", "definitions", "sourcemap", "solvers"}
-SCHEMA = {
-    "sert": {"version", "repo"},
-    "override": {"*": str},
-    "release": ANY,
-    "test": {
-        "entries": (list, str),
-        "specs": (list, str),
-        "setup": str,
-        "runner": str,
-        "codegen": bool,
-        "stage": str,
-        "jobs": int,
-        "globals": str,
-        "allow_focused": bool,
-        "timeout": (int, float),
-        "repeat": int,
-        "slowest": int,
-    },
-    "studio": {**STUDIO_KEYS, "suites": {"*": {**STUDIO_KEYS, "default": bool}}},
-    "cloud": {
-        "project": str,
-        "script": str,
-        "specs": (list, str),
-        "shards": list,
-        "shard_limit": (int, float),
-        "jobs": int,
-        "max_workers": int,
-        "timeout": (int, float),
-    },
-    "lint": {
-        "paths": (list, str),
-        "project": (str, bool),
-        "solvers": (list, str),
-        "ignore": (list, str),
-        "selene": bool,
-        "stylua": bool,
-        "stub": bool,
-        "extra": list,
-        "analyze": [GROUP_KEYS, dict],
-    },
-    "types": {"pass": (list, str), "fail": (list, str), "solvers": (list, str)},
-    "coverage": {
-        "file": str,
-        "include": (list, str),
-        "exclude": (list, str),
-        "min": (int, float),
-        "badge": (bool, str),
-    },
-    "mutate": {
-        "include": (list, str),
-        "exclude": (list, str),
-        "codegen": bool,
-        "cache": str,
-        "timeout": (int, float),
-        "min": (int, float),
-        "max_mutants": int,
-        "jobs": int,
-        "operators": (list, str),
-        "benign_calls": (list, str),
-        "cosmetic_props": (list, str),
-        "specs": {"*": str},
-    },
+SCHEMA: dict[str, Any] = {
+    "sert": {"version": _S, "repo": _S},
+    "test": {"entries": _L, "specs": _SL, "runner": _S, "stage": (_S, _B), "globals": (_S, _B), "codegen": _B, "jobs": _N, "timeout": _N, "entry_timeout": _N, "repeat": _N, "slowest": _N, "allow_focused": _B, "args": _L, "files": _SL, "setup": _S},
+    "lint": {"paths": _L, "project": (_S, _B), "solvers": _L, "definitions": _L, "ignore": _L, "stylua": _B, "selene": _B, "selene_paths": _L, "stub": _B, "extra": _L, "analyze": "table_list"},
+    "lint.analyze": {"name": _S, "paths": _L, "ignore": _L, "solvers": _L, "platform": _S, "defs": _B, "definitions": _L, "sourcemap": _B},
+    "types": {"pass": _SL, "fail": _SL, "solvers": _L, "definitions": _L, "sourcemap": _B, "ignore": _L, "defs": _B},
+    "coverage": {"include": _L, "exclude": _L, "min": _N, "file": _S, "badge": (_S, _B)},
+    "mutate": {"include": _L, "exclude": _L, "min": _N, "jobs": _N, "timeout": _N, "max_mutants": _N, "codegen": _B, "operators": _L, "cache": (_S, _B), "specs": "any_table", "benign_calls": _L, "cosmetic_properties": _L, "cosmetic_props": _L},
+    "studio": {"project": _S, "place": _S, "specs": _SL, "runner": _S, "config": _S, "out": _S, "sides": _L, "mode": _SL, "device": _S, "clients": _N, "warm": _B, "timeout": _N, "bridge": _S, "hooks": _S, "launcher": _S, "list_command": _L, "run_level": _S, "studio": _S, "capture": _B, "suite": _S, "suites": "named_tables", "drift": "table_list", "tags": _L, "exclude_tags": _L},
+    "studio.suite": {"default": _B, "mode": _SL, "sides": _L, "device": _S, "clients": _N, "specs": _SL, "project": _S, "place": _S, "runner": _S, "config": _S, "out": _S, "timeout": _N, "hooks": _S, "launcher": _S, "list_command": _L, "run_level": _S, "warm": _B, "studio": _S, "bridge": _S, "capture": _B, "drift": "table_list", "tags": _L, "exclude_tags": _L, "args": _L},
+    "studio.drift": {"dir": _S, "path": _S, "name": _S, "project": _S, "tree": _L, "ignore": _L, "specs": _SL},
+    "cloud": {"universe": (_S, _N), "place": (_S, _N), "api_key_env": _S, "script": _S, "specs": _SL, "project": _S, "place_file": _S, "shard_limit": _N, "max_workers": _N, "jobs": _N, "timeout": _N, "poll_interval": _N, "runner": _S, "config": _S, "shards": _L, "sides": _L, "out": _S},
+    "fuzz": {"budget": _N, "runs": _N, "seeds": _N, "corpus": _S, "specs": _SL, "include": _L, "exclude": _L, "jobs": _N, "codegen": _B, "save_regressions": _B},
+    "audit": {"strict": _B, "allow_unfuzzed_remotes": _B, "include": _L, "exclude": _L, "paths": _L},
+    "bench": {"baseline": _S, "threshold": _N, "specs": _SL, "fail_pct": _N},
+    "override": "any_table",
+    "release": "any_table",
 }
 
 
-def schema() -> dict:
-    return dict(SCHEMA)
+def merge(base: dict[str, Any], extra: dict[str, Any]) -> dict[str, Any]:
+    return {**base, **{k: (merge(base[k], v) if isinstance(v, dict) and isinstance(base.get(k), dict) else v) for k, v in extra.items()}}
 
 
-TYPE_NAMES = {
-    bool: "true or false",
-    str: "a string",
-    int: "an integer",
-    float: "a number",
-    list: "an array",
-    dict: "a table",
-}
+def _describe_value(val: Any) -> str:
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, str):
+        return f'the string "{val}"'
+    if isinstance(val, (int, float)):
+        return f"the number {val}"
+    return "an array" if isinstance(val, list) else ("a table" if isinstance(val, dict) else type(val).__name__)
 
 
-def _describe(value) -> str:
-    if isinstance(value, str):
-        return f'the string "{value}"'
-    if isinstance(value, bool):
-        return str(value).lower()
-    if isinstance(value, (int, float)):
-        return f"the number {value!r}"
-    return TYPE_NAMES.get(type(value), type(value).__name__)
+def _type_ok(spec: Any, val: Any) -> tuple[bool, str]:
+    checks = {
+        _S: (isinstance(val, str), "a string"),
+        _B: (isinstance(val, bool), "true or false"),
+        _N: (isinstance(val, (int, float)) and not isinstance(val, bool), "a number"),
+        _L: (isinstance(val, list), "an array"),
+        _SL: (isinstance(val, (str, list)), "an array or a string"),
+    }
+    if isinstance(spec, str) and spec in checks:
+        return checks[spec]
+    if isinstance(spec, tuple):
+        parts = [_type_ok(s, val) for s in spec]
+        return any(ok for ok, _ in parts), " or ".join(desc for _, desc in parts)
+    return True, ""
 
 
-def _has_type(value, types: tuple) -> bool:
-    return any(isinstance(value, kind) and not (kind in (int, float) and isinstance(value, bool)) for kind in types)
+def _suggest(name: str, valid: Any) -> str:
+    hit = difflib.get_close_matches(name, sorted(valid), n=1, cutoff=0.6)
+    return f" (did you mean `{hit[0]}`?)" if hit else ""
 
 
-def _check(node, value, where: str, problems: list[str]) -> None:
-    if node is None or node == ANY:
+def _validate_table(table: dict[str, Any], schema_key: str, prefix: str, problems: list[str]) -> None:
+    spec = SCHEMA.get(schema_key)
+    if not isinstance(spec, dict):
         return
-    if isinstance(node, (type, tuple)):
-        types = node if isinstance(node, tuple) else (node,)
-        if not _has_type(value, types):
-            table, _, key = where.rpartition(".")
-            wanted = " or ".join(TYPE_NAMES[kind] for kind in types if not (kind is int and float in types))
-            problems.append(f"[{table}].{key} must be {wanted}, not {_describe(value)}")
-        return
-    if isinstance(node, list):
-        if isinstance(value, dict) and dict in node:
-            _check(node[0], value, where, problems)
-            return
-        if not isinstance(value, list):
-            table, _, key = where.rpartition(".")
-            target = f"[{table}].{key}" if table else f"[{key}]"
-            kind = "a table" if dict in node else "a list of tables"
-            problems.append(f"{target} must be {kind}, not {_describe(value)}")
-            return
-        for index, item in enumerate(value, 1):
-            if isinstance(item, dict):
-                _check(node[0], item, f"{where} #{index}", problems)
-            else:
-                problems.append(f"[{where} #{index}] must be a table, not {_describe(item)}")
-        return
-    if not isinstance(value, dict):
-        table, _, key = where.rpartition(".")
-        target = f"[{table}].{key}" if table else f"[{key}]"
-        problems.append(f"{target} must be a table, not {_describe(value)}")
-        return
-    known = node if isinstance(node, (set, frozenset)) else set(node)
-    for key, child in value.items():
-        if key in known:
-            child_schema = node.get(key) if isinstance(node, dict) else None
-        elif "*" in known:
-            child_schema = node.get("*") if isinstance(node, dict) else None
-        else:
-            name = f"[{where}].{key}" if where else f"[{key}]"
-            close = difflib.get_close_matches(key, sorted(k for k in known if k != "*"), n=1, cutoff=0.6)
-            problems.append(
-                f"unknown {'key' if where else 'table'} {name}"
-                + (f" (did you mean `{close[0]}`?)" if close else "")
-            )
+    for key, val in table.items():
+        if key not in spec:
+            problems.append(f"unknown key {prefix}.{key}{_suggest(key, spec)}")
             continue
-        _check(child_schema, child, f"{where}.{key}" if where else key, problems)
+        expected = spec[key]
+        if expected == "any_table":
+            if not isinstance(val, dict):
+                problems.append(f"{prefix}.{key} must be a table, not {_describe_value(val)}")
+        elif expected == "named_tables":
+            if not isinstance(val, dict):
+                problems.append(f"{prefix}.{key} must be a table, not {_describe_value(val)}")
+            else:
+                sub = f"{schema_key}.{key[:-1]}" if key.endswith("s") else f"{schema_key}.{key}"
+                for sname, sval in val.items():
+                    _validate_table(sval, sub, f"[{schema_key}.{key}.{sname}]", problems) if isinstance(sval, dict) else problems.append(f"[{schema_key}.{key}.{sname}] must be a table, not {_describe_value(sval)}")
+        elif expected == "table_list":
+            if not isinstance(val, list):
+                problems.append(f"{prefix}.{key} must be an array, not {_describe_value(val)}")
+            else:
+                sub = f"{schema_key}.{key}"
+                for idx, item in enumerate(val, 1):
+                    _validate_table(item, sub, f"[{sub} #{idx}]", problems) if isinstance(item, dict) else problems.append(f"[{sub} #{idx}] must be a table, not {_describe_value(item)}")
+        else:
+            ok, want = _type_ok(expected, val)
+            if not ok:
+                problems.append(f"{prefix}.{key} must be {want}, not {_describe_value(val)}")
 
 
-def problems_in(data: dict, rules: dict | None = None) -> list[str]:
-    problems: list[str] = []
-    _check(rules if rules is not None else schema(), data, "", problems)
+def problems_in(data: dict[str, Any]) -> list[str]:
+    problems, top_tables = [], [k for k in SCHEMA if "." not in k]
+    for key, val in data.items():
+        if key not in top_tables:
+            problems.append(f"unknown table [{key}]{_suggest(key, top_tables)}")
+        elif not isinstance(val, dict):
+            problems.append(f"[{key}] must be a table, not {_describe_value(val)}")
+        else:
+            _validate_table(val, key, f"[{key}]", problems)
     return problems
 
 
-def validate(data: dict, path: Path) -> None:
-    if problems := problems_in(data):
-        raise SertError(f"{path.name}: " + "; ".join(problems))
+def _read_toml(path: Path, label: str) -> dict[str, Any]:
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as err:
+        raise SertError(f"{label}: {err}") from err
+    if probs := problems_in(data):
+        raise SertError("\n".join(f"{label}: {p}" for p in probs))
+    return data
 
 
-def load(root: str | os.PathLike | None = None, require: bool = False) -> Config:
-    root_path = find_root(root)
-    shared_path, local_path = root_path / CONFIG, root_path / LOCAL
-    exists = shared_path.is_file()
+@dataclass(frozen=True)
+class Config:
+    root: Path
+    data: dict[str, Any]
+    shared: dict[str, Any]
+    exists: bool
+
+    def __getitem__(self, key: str) -> Any:
+        return self.data[key]
+
+    def get(self, dotted: str, default: Any = None) -> Any:
+        cur: Any = self.data
+        for part in dotted.split("."):
+            if not isinstance(cur, dict) or part not in cur:
+                return default
+            cur = cur[part]
+        return cur
+
+    def table(self, key: str) -> dict[str, Any]:
+        return section_table(self.data, key)
+
+    @property
+    def overrides(self) -> dict[str, Path]:
+        raw = self.data.get("override") or {}
+        return {k: (self.root / str(v)).resolve() for k, v in raw.items() if isinstance(v, str)} if isinstance(raw, dict) else {}
+
+
+def root_of(start: Path | None = None) -> Path:
+    here = (start or Path.cwd()).resolve()
+    for d in (here, *here.parents):
+        if (d / CONFIG).is_file():
+            return d
+    try:
+        proc = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=here, capture_output=True, text=True, check=False)
+        if proc.returncode == 0 and proc.stdout.strip():
+            return Path(proc.stdout.strip()).resolve()
+    except OSError:
+        pass
+    return here
+
+
+def find_root(explicit: str | Path | None = None) -> Path:
+    if explicit is not None:
+        return Path(explicit).resolve()
+    return Path(env_root).resolve() if (env_root := os.environ.get("SERT_ROOT", "").strip()) else root_of()
+
+
+def command(sub: str = "") -> str:
+    return f"{'python3 tools/sert.py' if os.environ.get('SERT_ROOT') else 'sert'} {sub}".strip()
+
+
+def load(root: Path | None = None, *, require: bool = False) -> Config:
+    resolved = find_root(root)
+    cfg_path, local_path = resolved / CONFIG, resolved / LOCAL
+    exists = cfg_path.is_file()
     if require and not exists:
-        raise SertError(f"no {CONFIG} in {root_path} (run `{command('init')}`)")
-    shared = read_toml(shared_path) if exists else {}
-    local = read_toml(local_path) if local_path.is_file() else {}
-    validate(shared, shared_path)
-    validate(local, local_path)
-    return Config(root_path, merge(shared, local), shared, exists)
+        raise SertError(f"no {CONFIG} in {resolved} (run `{command('init')}`)")
+    shared = _read_toml(cfg_path, CONFIG) if exists else {}
+    local = _read_toml(local_path, LOCAL) if local_path.is_file() else {}
+    return Config(resolved, merge(shared, local), shared, exists)
 
 
-def from_args(args, require: bool = False) -> Config:
-    return load(getattr(args, "root", None), require=require)
-
-
-def section_table(cfg, section: str) -> dict:
-    """Return *section* as a dict from a `Config` or raw dict (or `{}` if missing/not a dict)."""
-    if hasattr(cfg, "table"):
-        val = cfg.table(section)
-        return val if isinstance(val, dict) else {}
+def section_table(cfg: Any, key: str) -> dict[str, Any]:
+    if isinstance(cfg, Config):
+        return cfg.table(key)
     if isinstance(cfg, dict):
-        val = cfg.get(section)
-        return val if isinstance(val, dict) else {}
+        val = cfg.get(key)
+        if val is None:
+            return {}
+        if not isinstance(val, dict):
+            raise SertError(f"[{key}] must be a table")
+        return val
     return {}
+
+
+def from_args(args: Any, *, require: bool = False) -> Config:
+    return load(getattr(args, "root", None), require=require)

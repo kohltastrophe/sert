@@ -1,7 +1,8 @@
-"""Shared CLI helpers: exit codes, errors, JSONC parsing, Rokit tool lookup, and path utilities."""
+"""Shared CLI helpers: exit codes, errors, JSONC parsing, Rokit lookup, locking, and path utilities."""
 
 from __future__ import annotations
 
+from contextlib import contextmanager, suppress
 import errno
 import inspect
 import json
@@ -15,11 +16,11 @@ import sys
 import tempfile
 import time
 
-OK = 0
-FAILED = 1
-INFRA = 2
-TIMEOUT = 3
-INTERRUPTED = 130
+OK, FAILED, INFRA, TIMEOUT, INTERRUPTED = 0, 1, 2, 3, 130
+GLOB_CHARS = frozenset("*?[")
+_JSONC_COMMENT_OR_STRING = re.compile(r'("(?:\\.|[^"\\])*")|//[^\r\n]*|/\*[\s\S]*?\*/')
+_JSONC_TRAILING_COMMA = re.compile(r'("(?:\\.|[^"\\])*")|,(\s*[}\]])')
+_LUAU_ESCAPES = {"\\": "\\\\", '"': '\\"', "\n": "\\n", "\r": "\\r", "\t": "\\t"}
 
 
 class SertError(Exception):
@@ -29,13 +30,11 @@ class SertError(Exception):
 
 
 def warn(message: str, *, err=None) -> None:
-    stream = sys.stderr if err is None else err
-    print(f"warning: {message}", file=stream, flush=True)
+    print(f"warning: {message}", file=sys.stderr if err is None else err, flush=True)
 
 
 def note(message: str, *, err=None) -> None:
-    stream = sys.stderr if err is None else err
-    print(message, file=stream, flush=True)
+    print(message, file=sys.stderr if err is None else err, flush=True)
 
 
 def is_ci() -> bool:
@@ -43,34 +42,14 @@ def is_ci() -> bool:
 
 
 def command(rest: str) -> str:
-    if os.environ.get("SERT_ROOT"):
-        return f"{os.environ.get('SERT_PYTHON') or 'python3'} tools/sert.py {rest}"
-    return f"sert {rest}"
-
-
-_JSONC_COMMENT_OR_STRING = re.compile(
-    r'("(?:\\.|[^"\\])*")|//[^\r\n]*|/\*[\s\S]*?\*/',
-)
-_JSONC_TRAILING_COMMA = re.compile(r'("(?:\\.|[^"\\])*")|,(\s*[}\]])')
+    return f"{os.environ.get('SERT_PYTHON') or 'python3'} tools/sert.py {rest}" if os.environ.get("SERT_ROOT") else f"sert {rest}"
 
 
 def strip_jsonc(text: str) -> str:
-    """Strip JSONC // line comments, /* */ block comments, and trailing commas while preserving strings."""
     if text.startswith("\ufeff"):
         text = text[1:]
-
-    def _replace_comment(match: re.Match[str]) -> str:
-        if match.group(1) is not None:
-            return match.group(1)
-        # Preserve newline count so JSONDecodeError line numbers match the original file.
-        newlines = match.group(0).count("\n")
-        return "\n" * newlines if newlines else " "
-
-    without_comments = _JSONC_COMMENT_OR_STRING.sub(_replace_comment, text)
-    return _JSONC_TRAILING_COMMA.sub(
-        lambda m: m.group(1) if m.group(1) is not None else m.group(2),
-        without_comments,
-    )
+    cleaned = _JSONC_COMMENT_OR_STRING.sub(lambda m: m.group(1) if m.group(1) is not None else ("\n" * nl if (nl := m.group(0).count("\n")) else " "), text)
+    return _JSONC_TRAILING_COMMA.sub(lambda m: m.group(1) if m.group(1) is not None else m.group(2), cleaned)
 
 
 strip_trailing_commas = strip_jsonc
@@ -96,7 +75,7 @@ def load_json_strict(path: str | Path):
 
 
 def sert_alias_key(aliases: dict) -> str | None:
-    return next((key for key in aliases if isinstance(key, str) and key.lower() == "sert"), None)
+    return next((k for k in aliases if isinstance(k, str) and k.lower() == "sert"), None)
 
 
 def sert_alias(root: Path):
@@ -106,93 +85,63 @@ def sert_alias(root: Path):
     return None if key is None else aliases[key]
 
 
-_LUAU_ESCAPES = {"\\": "\\\\", '"': '\\"', "\n": "\\n", "\r": "\\r", "\t": "\\t"}
-
-
 def luau_string(text: str) -> str:
     out = ['"']
-    for char in text:
-        code = ord(char)
-        if char in _LUAU_ESCAPES:
-            out.append(_LUAU_ESCAPES[char])
+    for ch in text:
+        code = ord(ch)
+        if ch in _LUAU_ESCAPES:
+            out.append(_LUAU_ESCAPES[ch])
         elif code < 0x20 or code == 0x7F:
             out.append(f"\\{code:03d}")
         elif code < 0x80:
-            out.append(char)
+            out.append(ch)
         else:
             out.append(f"\\u{{{0xFFFD if 0xD800 <= code <= 0xDFFF else code:X}}}")
     out.append('"')
     return "".join(out)
 
 
+def _existing_dirs(raw_paths: list[str]) -> list[str]:
+    return list(dict.fromkeys(e for r in raw_paths if os.path.isdir(e := os.path.expanduser(r))))
+
+
 def rokit_bin_dirs() -> list[str]:
-    dirs: list[str] = []
-    if rokit_root := os.environ.get("ROKIT_ROOT"):
-        candidate = os.path.join(os.path.expanduser(rokit_root), "bin")
-        if os.path.isdir(candidate):
-            dirs.append(candidate)
-    default_rokit = os.path.expanduser(os.path.join("~", ".rokit", "bin"))
-    if os.path.isdir(default_rokit) and default_rokit not in dirs:
-        dirs.append(default_rokit)
-    return dirs
+    return _existing_dirs([*([] if not (r := os.environ.get("ROKIT_ROOT")) else [os.path.join(r, "bin")]), os.path.join("~", ".rokit", "bin")])
 
 
 def tool_bin_dirs() -> list[str]:
-    dirs = rokit_bin_dirs()
-    candidates: list[str] = []
-    if aftman_home := os.environ.get("AFTMAN_HOME"):
-        candidates.append(os.path.join(os.path.expanduser(aftman_home), "bin"))
-    candidates.append(os.path.expanduser(os.path.join("~", ".aftman", "bin")))
-    if mise_data := os.environ.get("MISE_DATA_DIR"):
-        candidates.append(os.path.join(os.path.expanduser(mise_data), "shims"))
-    if xdg_data := os.environ.get("XDG_DATA_HOME"):
-        candidates.append(os.path.join(os.path.expanduser(xdg_data), "mise", "shims"))
-    candidates.append(os.path.expanduser(os.path.join("~", ".local", "share", "mise", "shims")))
-    for cand in candidates:
-        if os.path.isdir(cand) and cand not in dirs:
-            dirs.append(cand)
-    return dirs
+    return _existing_dirs([
+        *rokit_bin_dirs(),
+        *([os.path.join(v, "bin")] if (v := os.environ.get("AFTMAN_HOME")) else []),
+        os.path.join("~", ".aftman", "bin"),
+        *([os.path.join(v, "shims")] if (v := os.environ.get("MISE_DATA_DIR")) else []),
+        *([os.path.join(v, "mise", "shims")] if (v := os.environ.get("XDG_DATA_HOME")) else []),
+        os.path.join("~", ".local", "share", "mise", "shims"),
+    ])
 
 
 def tool_search_path() -> str:
-    parts = [p for p in [os.environ.get("PATH", ""), *tool_bin_dirs()] if p]
-    return os.pathsep.join(parts)
+    return os.pathsep.join(p for p in [os.environ.get("PATH", ""), *tool_bin_dirs()] if p)
 
 
 def which(name: str, root: Path | None = None) -> str | None:
     if root is not None:
         names = (f"{name}.exe", f"{name}.cmd", f"{name}.bat") if os.name == "nt" else (name, f"{name}.exe")
-        for candidate_name in names:
-            candidate = root / ".sert" / "bin" / candidate_name
-            if candidate.is_file() and os.access(candidate, os.X_OK):
-                return str(candidate)
-    search_path = tool_search_path() or None
-    if found := shutil.which(name, path=search_path):
-        return found
-    if name == "stylua":
-        return shutil.which("StyLua", path=search_path)
-    return None
+        for cname in names:
+            if (cand := root / ".sert" / "bin" / cname).is_file() and os.access(cand, os.X_OK):
+                return str(cand)
+    sp = tool_search_path() or None
+    return shutil.which(name, path=sp) or (shutil.which("StyLua", path=sp) if name == "stylua" else None)
 
 
 def need(name: str, root: Path | None = None) -> str:
     if found := which(name, root):
         return found
-    raise SertError(
-        f"{name} not found on PATH, ~/.rokit/bin, ~/.aftman/bin, or mise shims "
-        "(run `rokit install` to install tools from rokit.toml)"
-    )
+    raise SertError(f"{name} not found on PATH, ~/.rokit/bin, ~/.aftman/bin, or mise shims (run `rokit install` to install tools from rokit.toml)")
 
 
 def git(root: Path, *args: str, env: dict | None = None, check: bool = True, input: str | None = None) -> str:
-    result = subprocess.run(
-        ["git", "-C", str(root), *args],
-        capture_output=True,
-        encoding="utf-8",
-        errors="replace",
-        env=env,
-        input=input,
-        timeout=120,
-    )
+    result = subprocess.run(["git", "-C", str(root), *args], capture_output=True, encoding="utf-8", errors="replace", env=env, input=input, timeout=120)
     if check and result.returncode != 0:
         raise SertError(f"git {' '.join(args)} failed: {result.stderr.strip()}")
     return result.stdout.rstrip("\n")
@@ -215,11 +164,40 @@ def write_atomic(path: Path, data: bytes, mode: int | None = None) -> None:
             os.chmod(handle.name, mode)
         os.replace(handle.name, path)
     except BaseException:
-        try:
+        with suppress(OSError):
             os.unlink(handle.name)
-        except OSError:
-            pass
         raise
+
+
+@contextmanager
+def file_lock(path: Path, *, wait_msg: str | None = None):
+    """Advisory cross-process lock using `fcntl.flock` on POSIX (no-op fallback if unsupported)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
+    locked = False
+    try:
+        with suppress(ImportError, OSError):
+            import fcntl
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                if wait_msg:
+                    note(wait_msg)
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            locked = True
+        yield
+    finally:
+        if locked:
+            with suppress(ImportError, OSError):
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        with suppress(OSError):
+            os.close(fd)
+
+
+def add_format_args(parser, *, agent_help: str = "token-minimal output for AI agents") -> None:
+    parser.add_argument("--agent", action="store_true", help=agent_help)
+    parser.add_argument("--format", choices=("human", "agent", "json"), default=None, help="output format (default: human; or agent when SERT_AGENT=1)")
 
 
 def as_list(value) -> list:
@@ -244,16 +222,14 @@ class OutputClosed(KeyboardInterrupt):
 
 class Guarded:
     def __init__(self, stream):
-        self.stream = stream
-        self._silenced = False
+        self.stream, self._silenced = stream, False
 
     def write(self, text: str):
         try:
             return self._guard(self.stream.write, text)
         except UnicodeEncodeError:
-            encoding = getattr(self.stream, "encoding", None) or "utf-8"
-            safe = text.encode(encoding, errors="replace").decode(encoding, errors="replace")
-            return self._guard(self.stream.write, safe)
+            enc = getattr(self.stream, "encoding", None) or "utf-8"
+            return self._guard(self.stream.write, text.encode(enc, errors="replace").decode(enc, errors="replace"))
 
     def flush(self) -> None:
         self._guard(self.stream.flush)
@@ -279,31 +255,22 @@ def worst(codes) -> int:
     for code in (INTERRUPTED, INFRA, TIMEOUT, FAILED):
         if code in codes:
             return code
-    return max(codes or [OK])
+    return INFRA if any(c < 0 for c in codes) else max(codes or [OK])
 
 
 def build_place(root, project: str | Path, output: str | Path, *, quiet: bool = False) -> float | None:
     proj_path = Path(project) if Path(project).is_absolute() else (Path(root) / project)
     if not proj_path.is_file():
-        note(
-            f"Rojo project not found: {project} "
-            "(create default.project.json or set [studio].project / [cloud].project in sert.toml)"
-        )
+        note(f"Rojo project not found: {project} (create default.project.json or set [studio].project / [cloud].project in sert.toml)")
         return None
-    env = dict(os.environ, PATH=tool_search_path())
     if not quiet:
         print(f"rojo build {project} -> {output}", flush=True)
     started = time.monotonic()
     try:
-        rojo = need("rojo", Path(root))
         built = subprocess.run(
-            [rojo, "build", str(project), "--output", str(output)],
-            cwd=str(root),
-            env=env,
-            capture_output=quiet,
-            encoding="utf-8" if quiet else None,
-            errors="replace" if quiet else None,
-            timeout=300,
+            [need("rojo", Path(root)), "build", str(project), "--output", str(output)],
+            cwd=str(root), env=dict(os.environ, PATH=tool_search_path()),
+            capture_output=quiet, encoding="utf-8" if quiet else None, errors="replace" if quiet else None, timeout=300,
         )
     except (SertError, OSError, subprocess.TimeoutExpired) as err:
         note(f"cannot run rojo: {err}")
@@ -316,9 +283,6 @@ def build_place(root, project: str | Path, output: str | Path, *, quiet: bool = 
     return time.monotonic() - started
 
 
-GLOB_CHARS = frozenset("*?[")
-
-
 def has_glob(pattern: str) -> bool:
     return bool(GLOB_CHARS & set(pattern))
 
@@ -326,54 +290,28 @@ def has_glob(pattern: str) -> bool:
 def expand_globs(root: Path, patterns, files: bool = False, missing: list | None = None) -> list[Path]:
     found: dict[str, Path] = {}
     for pattern in map(str, as_list(patterns)):
-        pattern = pattern.replace("\\", "/")
-        matches = (
-            list(root.glob(pattern.rstrip("/")))
-            if has_glob(pattern)
-            else ([target] if (target := root / pattern).exists() else [])
-        )
+        pat = pattern.replace("\\", "/")
+        matches = list(root.glob(pat.rstrip("/"))) if has_glob(pat) else ([t] if (t := root / pat).exists() else [])
         if files:
-            matches = [path for path in matches if path.is_file()]
+            matches = [p for p in matches if p.is_file()]
         if not matches and missing is not None:
-            missing.append(pattern)
-        for path in matches:
-            found.setdefault(posix(path, root), path)
-    return [found[key] for key in sorted(found)]
-
-
-def _escape_data(text: str) -> str:
-    return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-
-
-def _escape_property(text: str) -> str:
-    return _escape_data(text).replace(":", "%3A").replace(",", "%2C")
+            missing.append(pat)
+        for p in matches:
+            found.setdefault(posix(p, root), p)
+    return [found[k] for k in sorted(found)]
 
 
 def on_github_actions() -> bool:
     return os.environ.get("GITHUB_ACTIONS", "").strip().lower() == "true"
 
 
-def annotate(
-    kind: str,
-    message: str,
-    file: str | None = None,
-    line: int | None = None,
-    title: str | None = None,
-    *,
-    out=None,
-) -> bool:
+def annotate(kind: str, message: str, file: str | None = None, line: int | None = None, title: str | None = None, *, out=None) -> bool:
     if not on_github_actions():
         return False
-    props = []
-    if file:
-        norm_file = str(file).replace("\\", "/")
-        props.append(f"file={_escape_property(norm_file)}")
-        if line:
-            props.append(f"line={int(line)}")
-    if title:
-        props.append(f"title={_escape_property(title)}")
-    stream = sys.stdout if out is None else out
-    print(f"::{kind}{' ' + ','.join(props) if props else ''}::{_escape_data(message)}", file=stream, flush=True)
+    esc = lambda s: s.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    esc_prop = lambda s: esc(s).replace(":", "%3A").replace(",", "%2C")
+    props = ([f"file={esc_prop(str(file).replace(chr(92), '/'))}", *([f"line={int(line)}"] if line else [])] if file else []) + ([f"title={esc_prop(title)}"] if title else [])
+    print(f"::{kind}{' ' + ','.join(props) if props else ''}::{esc(message)}", file=sys.stdout if out is None else out, flush=True)
     return True
 
 
@@ -390,52 +328,29 @@ def step_summary(markdown: str) -> bool:
 
 
 def accepts_kwarg(fn, name: str) -> bool:
-    """Return True if *fn* (unwrapping mock side_effect callables) accepts keyword *name* or **kwargs."""
-    target = fn
-    seen: set[int] = set()
+    target, seen = fn, set()
     while id(target) not in seen:
         seen.add(id(target))
-        side = getattr(target, "side_effect", None)
-        if callable(side):
+        if callable(side := getattr(target, "side_effect", None)):
             target = side
-            continue
-        break
+        else:
+            break
     try:
-        sig = inspect.signature(target)
+        return any(p.kind == inspect.Parameter.VAR_KEYWORD or p.name == name for p in inspect.signature(target).parameters.values())
     except (TypeError, ValueError):
         return False
-    return any(p.kind == inspect.Parameter.VAR_KEYWORD or p.name == name for p in sig.parameters.values())
 
 
 def supported_kwargs(fn, **candidates) -> dict:
-    """Return `{k: v}` for each non-`None` candidate keyword accepted by *fn*."""
-    return {name: value for name, value in candidates.items() if value is not None and accepts_kwarg(fn, name)}
+    return {k: v for k, v in candidates.items() if v is not None and accepts_kwarg(fn, k)}
 
 
-def annotate_test_failures(
-    tests: list[dict],
-    *,
-    title: str,
-    fallback_msg: str | None = None,
-    resolve_loc=None,
-    out=None,
-) -> None:
-    """Emit GitHub Actions error annotations for failed tests (or *fallback_msg* if none failed)."""
+def annotate_test_failures(tests: list[dict], *, title: str, fallback_msg: str | None = None, resolve_loc=None, out=None) -> None:
     if not on_github_actions():
         return
-    failed_tests = [t for t in tests if t.get("status") == "fail"]
-    for t in failed_tests:
-        if resolve_loc is not None:
-            loc_file, loc_line = resolve_loc(t)
-        else:
-            loc_file, loc_line = (t.get("file") or None), (t.get("line") or None)
-        annotate(
-            "error",
-            f"{t.get('name', '?')}: {t.get('message') or 'failed'}",
-            file=loc_file,
-            line=loc_line,
-            title=title,
-            out=out,
-        )
-    if fallback_msg and not failed_tests:
+    failed = [t for t in tests if t.get("status") == "fail"]
+    for t in failed:
+        lf, ll = resolve_loc(t) if resolve_loc is not None else (t.get("file") or None, t.get("line") or None)
+        annotate("error", f"{t.get('name', '?')}: {t.get('message') or 'failed'}", file=lf, line=ll, title=title, out=out)
+    if fallback_msg and not failed:
         annotate("error", fallback_msg, title=title, out=out)

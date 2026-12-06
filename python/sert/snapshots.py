@@ -2,121 +2,73 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
 from pathlib import Path
 import re
 
-from sert import coverage as coverage_mod
-from sert import ouro_ast
+from sert import coverage as coverage_mod, ouro_ast
 from sert.util import luau_string, posix, warn, write_atomic
 
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 _SPEC_SUFFIX_RE = re.compile(r"(?:\.spec)?\.luau?$|\.spec$", re.IGNORECASE)
+_SIMPLE_ESCAPES = {"a": b"\a", "b": b"\b", "f": b"\f", "n": b"\n", "r": b"\r", "t": b"\t", "v": b"\v", "\\": b"\\", '"': b'"', "'": b"'", "\n": b"\n"}
+_SNAP_TOK_RE = re.compile(
+    r"""--\[(=*)\[[\s\S]*?\]\1\]|--[^\n]*"""
+    r"""|(?P<STR>"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|\[(?P<EQ>=*)\[[\s\S]*?\](?P=EQ)\])"""
+    r"""|(?P<ID>[A-Za-z_][A-Za-z0-9_]*)|(?P<OP>[\[\]=])"""
+)
 
 
 def format_luau_snapshot_literal(actual: str) -> str:
-    """Serialize *actual* as a valid Luau string literal that round-trips losslessly.
-
-    Multi-line strings (and strings starting with ``\\n``) without ``\\r`` or
-    control characters use ``[=[\\n...]=]`` with the minimum ``k >= 0`` equal
-    signs so ``]={k}]`` cannot close prematurely, prepending ``\\n`` because
-    Luau's lexer discards a single leading newline immediately after ``[=[``.
-    """
-    if "\r" in actual or _CONTROL_RE.search(actual):
+    if "\r" in actual or "\n" not in actual or _CONTROL_RE.search(actual):
         return luau_string(actual)
-    if "\n" not in actual:
-        return luau_string(actual)
-
-    eq_count = 0
-    while True:
-        eqs = "=" * eq_count
-        closer = f"]{eqs}]"
-        # Adding closer[:-1] catches both internal `]={k}]` and trailing `]={k}`.
-        if closer not in (actual + closer[:-1]):
-            return f"[{eqs}[\n{actual}{closer}"
-        eq_count += 1
-
-
-_SIMPLE_ESCAPES = {
-    "a": "\a",
-    "b": "\b",
-    "f": "\f",
-    "n": "\n",
-    "r": "\r",
-    "t": "\t",
-    "v": "\v",
-    "\\": "\\",
-    '"': '"',
-    "'": "'",
-    "\n": "\n",
-}
-
-
-def _match_long_open(text: str, pos: int) -> int | None:
-    n = len(text)
-    if pos >= n or text[pos] != "[":
-        return None
-    j = pos + 1
-    while j < n and text[j] == "=":
-        j += 1
-    if j < n and text[j] == "[":
-        return j - pos - 1
-    return None
+    eq = 0
+    while f"]{'=' * eq}]" in (actual + f"]{'=' * eq}"):
+        eq += 1
+    return f"[{'=' * eq}[\n{actual}]{'=' * eq}]"
 
 
 def _unquote_luau_string(raw: str) -> str | None:
     if len(raw) < 2:
         return None
     if raw[0] == "[":
-        eq = _match_long_open(raw, 0)
-        if eq is None:
+        m = re.match(r"^\[(=*)\[", raw)
+        closer = f"]{m.group(1)}]" if m else ""
+        if not m or not raw.endswith(closer):
             return None
-        closer = "]" + ("=" * eq) + "]"
-        if not raw.endswith(closer):
-            return None
-        body = raw[eq + 2 : -len(closer)]
-        if body.startswith("\r\n"):
-            body = body[2:]
-        elif body.startswith("\n"):
-            body = body[1:]
+        body = raw[m.end() : -len(closer)]
+        body = body[2:] if body.startswith("\r\n") else (body[1:] if body.startswith("\n") else body)
         return body.replace("\r\n", "\n")
-    quote = raw[0]
-    if quote not in ('"', "'") or raw[-1] != quote:
+    if raw[0] not in ('"', "'") or raw[-1] != raw[0]:
         return None
-    out: list[str] = []
-    i = 1
-    end = len(raw) - 1
+    out, i, end = bytearray(), 1, len(raw) - 1
     while i < end:
-        ch = raw[i]
-        if ch != "\\":
-            out.append(ch)
-            i += 1
+        if raw[i] != "\\":
+            out.extend(raw[i].encode("utf-8")); i += 1
             continue
         i += 1
         if i >= end:
             return None
         esc = raw[i]
         if esc in _SIMPLE_ESCAPES:
-            out.append(_SIMPLE_ESCAPES[esc])
-            i += 1
+            out.extend(_SIMPLE_ESCAPES[esc]); i += 1
         elif esc == "\r":
-            out.append("\n")
-            i += 2 if i + 1 < end and raw[i + 1] == "\n" else 1
+            out.append(10); i += 2 if i + 1 < end and raw[i + 1] == "\n" else 1
         elif esc == "z":
             i += 1
             while i < end and raw[i] in " \t\r\n\f\v":
                 i += 1
         elif esc == "x" and i + 2 < end:
             try:
-                out.append(chr(int(raw[i + 1 : i + 3], 16)))
+                out.append(int(raw[i + 1 : i + 3], 16))
             except ValueError:
                 return None
             i += 3
         elif esc == "u" and i + 1 < end and raw[i + 1] == "{":
-            close = raw.find("}", i + 2, end)
-            if close == -1:
+            if (close := raw.find("}", i + 2, end)) == -1:
                 return None
             try:
-                out.append(chr(int(raw[i + 2 : close], 16)))
+                out.extend(chr(int(raw[i + 2 : close], 16)).encode("utf-8"))
             except ValueError:
                 return None
             i = close + 1
@@ -124,26 +76,20 @@ def _unquote_luau_string(raw: str) -> str | None:
             j = i
             while j < end and j < i + 3 and raw[j].isdigit():
                 j += 1
-            code = int(raw[i:j])
-            if code > 255:
+            if (code := int(raw[i:j])) > 255:
                 return None
-            out.append(chr(code))
-            i = j
+            out.append(code); i = j
         else:
-            out.append(esc)
-            i += 1
-    return "".join(out)
+            out.extend(esc.encode("utf-8")); i += 1
+    return out.decode("utf-8", errors="replace")
 
 
 def _decode_luau_string_token(raw: str) -> str:
-    decoded = _unquote_luau_string(raw)
-    return raw if decoded is None else decoded
+    return raw if (decoded := _unquote_luau_string(raw)) is None else decoded
 
 
 def _clean_path(raw: str) -> str:
-    text = str(raw).strip().replace("\\", "/")
-    while text.startswith(("@", "=")):
-        text = text[1:]
+    text = str(raw).strip().replace("\\", "/").lstrip("@=")
     for prefix in ("./", "../", ".sert/fuzz/overlay/", "stage/lexical/", "stage/files/", "stage/specs/", "self/lexical/", "self/files/"):
         while text.startswith(prefix):
             text = text[len(prefix) :]
@@ -154,386 +100,152 @@ def _resolve_root_file(root: Path, raw_file: str, *, glob_tail: bool = True) -> 
     cleaned = _clean_path(raw_file)
     if not cleaned:
         return None
-    root_resolved = root.resolve()
+    root_res = root.resolve()
 
-    def _safe(candidate: Path) -> Path | None:
+    def _safe(cand: Path) -> Path | None:
         try:
-            resolved = candidate.resolve()
+            r = cand.resolve()
         except OSError:
             return None
-        if not resolved.is_relative_to(root_resolved):
-            return None
-        return resolved if resolved.is_file() else None
+        return r if r.is_relative_to(root_res) and r.is_file() else None
 
-    raw_path = Path(cleaned)
-    if raw_path.is_absolute():
-        hit = _safe(raw_path)
-        if hit is not None:
+    if (raw_p := Path(cleaned)).is_absolute():
+        if hit := _safe(raw_p):
             return hit
         try:
-            cleaned = posix(raw_path.resolve(), root_resolved)
+            cleaned = posix(raw_p.resolve(), root_res)
         except ValueError:
             return None
-
-    normed = coverage_mod.norm(cleaned, root_resolved)
-    candidates = [normed] if normed else []
-    if cleaned and cleaned not in candidates:
-        candidates.append(cleaned)
-
-    for rel in candidates:
-        for variant in (
-            rel,
-            f"{rel}.luau",
-            f"{rel}.lua",
-            f"{rel}.spec.luau",
-            f"test/{rel}",
-            f"test/{rel}.luau",
-            f"test/{rel}.spec.luau",
-        ):
-            hit = _safe(root_resolved / variant)
-            if hit is not None:
+    normed = coverage_mod.norm(cleaned, root_res)
+    for rel in dict.fromkeys(x for x in (normed, cleaned) if x):
+        for var in (rel, f"{rel}.luau", f"{rel}.lua", f"{rel}.spec.luau", f"test/{rel}", f"test/{rel}.luau", f"test/{rel}.spec.luau"):
+            if hit := _safe(root_res / var):
                 return hit
-
     if glob_tail and normed:
         tail = normed.rsplit("/", 1)[-1]
-        for suffix in ("", ".luau", ".lua", ".spec.luau"):
-            pattern = f"**/{tail}{suffix}"
-            matches = [m for m in sorted(root_resolved.glob(pattern)) if ".sert/" not in posix(m, root_resolved)]
-            if len(matches) == 1 and (hit := _safe(matches[0])) is not None:
+        for suf in ("", ".luau", ".lua", ".spec.luau"):
+            matches = [m for m in sorted(root_res.glob(f"**/{tail}{suf}")) if ".sert/" not in posix(m, root_res)]
+            if len(matches) == 1 and (hit := _safe(matches[0])):
                 return hit
     return None
 
 
 def apply_inline_updates(root: Path, events: list[dict]) -> list[dict]:
-    """Patch ``inlineSnapshot(...)`` calls in source files from runner snapshot events.
-
-    Edits are deduplicated on ``(resolved_path, line, ordinal)`` and applied in
-    descending byte-offset order per file so earlier edits stay aligned.
-    """
-    root = Path(root)
-    grouped: dict[Path, dict[tuple[int, int], dict]] = {}
+    root, grouped = Path(root), {}
     for ev in events:
-        if not isinstance(ev, dict) or ev.get("kind") != "inline":
-            continue
-        raw_file = ev.get("file")
-        line = ev.get("line")
-        ordinal = ev.get("ordinal", 1)
-        if not isinstance(raw_file, str) or not isinstance(line, int) or not isinstance(ordinal, int):
-            continue
-        if line <= 0 or ordinal <= 0 or "actual" not in ev:
-            continue
-        target = _resolve_root_file(root, raw_file)
-        if target is None:
-            continue
-        grouped.setdefault(target, {})[(line, ordinal)] = ev
-
+        if isinstance(ev, dict) and ev.get("kind") == "inline" and "actual" in ev:
+            rf, ln, ord_n = ev.get("file"), ev.get("line"), ev.get("ordinal", 1)
+            if isinstance(rf, str) and isinstance(ln, int) and isinstance(ord_n, int) and ln > 0 and ord_n > 0 and (target := _resolve_root_file(root, rf)) is not None:
+                grouped.setdefault(target, {})[(ln, ord_n)] = ev
     if not grouped:
         return []
-
-    root_resolved = root.resolve()
-    paths_ordered = sorted(grouped)
-    sources_by_key: dict[str, str] = {}
-    raw_by_path: dict[Path, tuple[str, bytes, str]] = {}
+    root_res, paths_ordered, raw_by_path, sources_by_key = root.resolve(), sorted(grouped), {}, {}
     for path in paths_ordered:
-        rel_file = posix(path, root_resolved)
-        source = path.read_bytes().decode("utf-8", errors="replace")
-        raw_bytes = source.encode("utf-8")
-        raw_by_path[path] = (rel_file, raw_bytes, source)
-        sources_by_key[rel_file] = source
-
-    ast_by_key = ouro_ast.analyze_batch(sources_by_key)
-
-    records: list[dict] = []
+        rel = posix(path, root_res)
+        src = path.read_bytes().decode("utf-8", errors="replace")
+        raw_by_path[path], sources_by_key[rel] = (rel, src.encode("utf-8")), src
+    ast_by_key, records = ouro_ast.analyze_batch(sources_by_key), []
     for path in paths_ordered:
-        rel_file, raw_bytes, source = raw_by_path[path]
-        ast_data = ast_by_key[rel_file]
+        rel, raw_bytes = raw_by_path[path]
+        ast_data = ast_by_key[rel]
         if not ast_data.get("ok", True):
-            warn(f"snapshots: skipping inline update ({ouro_ast.format_diagnostics(rel_file, ast_data)})")
+            warn(f"snapshots: skipping inline update ({ouro_ast.format_diagnostics(rel, ast_data)})")
             continue
-
-        calls_by_line: dict[int, list[list[dict]]] = {}
+        calls_by_line: dict[int, list[dict]] = {}
         for call in ast_data.get("inlineSnapshots") or ():
             if isinstance(call, dict) and isinstance(call.get("line"), int) and isinstance(call.get("args"), list):
-                calls_by_line.setdefault(call["line"], []).append(call["args"])
-
+                calls_by_line.setdefault(call["line"], []).append(call)
         edits: list[tuple[int, int, bytes, dict]] = []
         for (line, ordinal), ev in grouped[path].items():
-            line_calls = calls_by_line.get(line)
-            if not line_calls or ordinal > len(line_calls):
+            lcalls = calls_by_line.get(line)
+            if not lcalls or ordinal > len(lcalls) or not (args := lcalls[ordinal - 1]["args"]):
                 continue
-            args = line_calls[ordinal - 1]
-            if not args:
-                continue
-
-            actual = str(ev["actual"])
-            previous = ev.get("previous")
-            literal = format_luau_snapshot_literal(actual)
-
+            actual, prev, lit = str(ev["actual"]), ev.get("previous"), format_luau_snapshot_literal(str(ev["actual"]))
             if len(args) == 1:
-                insert_at = int(args[0]["finish"])
-                span = (insert_at, insert_at)
-                replacement = f", {literal}".encode("utf-8")
+                s0, e0 = int(args[0]["start"]), int(args[0]["finish"])
+                span, repl = ((s0, e0), b"(" + raw_bytes[s0:e0] + f", {lit})".encode("utf-8")) if not lcalls[ordinal - 1].get("hasParens", True) else ((e0, e0), f", {lit}".encode("utf-8"))
                 action = "created"
             else:
-                arg2 = args[1]
-                arg2_start = int(arg2["start"])
-                arg2_end = int(arg2["finish"])
-                span = (arg2_start, arg2_end)
-                replacement = literal.encode("utf-8")
-                arg2_is_nil = bool(arg2.get("isNil", False))
-                action = "created" if previous is None or arg2_is_nil else "updated"
-
-            record = {
-                "kind": "inline",
-                "file": rel_file,
-                "line": line,
-                "key_or_ordinal": ordinal,
-                "previous": previous,
-                "actual": actual,
-                "action": action,
-            }
-            edits.append((span[0], span[1], replacement, record))
-
+                a2 = args[1]
+                span, repl, action = (int(a2["start"]), int(a2["finish"])), lit.encode("utf-8"), ("created" if prev is None or bool(a2.get("isNil", False)) else "updated")
+            edits.append((span[0], span[1], repl, {"kind": "inline", "file": rel, "line": line, "key_or_ordinal": ordinal, "previous": prev, "actual": actual, "action": action}))
         if not edits:
             continue
-
-        # Sort descending by (start, end) so earlier byte offsets remain untouched.
-        edits.sort(key=lambda item: (item[0], item[1]), reverse=True)
-        patched = raw_bytes
-        last_start = len(patched) + 1
-        for start, end, replacement, record in edits:
-            if end > last_start:
-                continue
-            patched = patched[:start] + replacement + patched[end:]
-            last_start = start
-            records.append(record)
-
+        patched, last_start = raw_bytes, len(raw_bytes) + 1
+        for start, end, repl, rec in sorted(edits, key=lambda it: (it[0], it[1]), reverse=True):
+            if end <= last_start:
+                patched, last_start = patched[:start] + repl + patched[end:], start
+                records.append(rec)
         if patched != raw_bytes:
             write_atomic(path, patched)
-
     records.sort(key=lambda r: (r["file"], r["line"], r["key_or_ordinal"]))
     return records
 
 
 def spec_stem(file_path: str, root: Path | None = None) -> str:
-    """Normalize a spec path to a safe, deterministic stem under ``test/__snapshots__/``."""
     cleaned = _clean_path(file_path)
     if root is not None:
-        resolved_root = Path(root).resolve()
-        try:
-            p = Path(cleaned)
-            if p.is_absolute():
-                cleaned = posix(p.resolve(), resolved_root)
-        except (OSError, ValueError):
-            pass
-    normed = coverage_mod.norm(cleaned, root) or cleaned
-    normed = _clean_path(normed)
+        with suppress(OSError, ValueError):
+            if (p := Path(cleaned)).is_absolute():
+                cleaned = posix(p.resolve(), Path(root).resolve())
+    normed = _clean_path(coverage_mod.norm(cleaned, root) or cleaned)
     for prefix in ("test/", "tests/"):
         if normed.startswith(prefix):
             normed = normed[len(prefix) :]
             break
-    normed = _SPEC_SUFFIX_RE.sub("", normed)
-    parts = [part for part in normed.split("/") if part and part not in (".", "..")]
+    parts = [pt for pt in _SPEC_SUFFIX_RE.sub("", normed).split("/") if pt and pt not in (".", "..")]
     return "/".join(parts) if parts else "default"
 
 
 def snapshot_path_for(root: Path, file_path: str) -> Path:
-    stem = spec_stem(file_path, root)
-    return Path(root) / "test" / "__snapshots__" / f"{stem}.snap"
-
-
-def _scan_snap_tokens(text: str) -> list[tuple[str, str]]:
-    """Minimal scanner for `.snap` files (`exports["k"] = <lit>` and legacy `snapshot "k" = <lit>`)."""
-    tokens: list[tuple[str, str]] = []
-    i = 0
-    n = len(text)
-    while i < n:
-        ch = text[i]
-        if ch in " \t\r\n\f\v":
-            i += 1
-            continue
-        if ch == "-" and i + 1 < n and text[i + 1] == "-":
-            eq = _match_long_open(text, i + 2)
-            if eq is not None:
-                closer = "]" + ("=" * eq) + "]"
-                end = text.find(closer, i + 2 + eq + 2)
-                i = n if end == -1 else end + len(closer)
-            else:
-                nl = text.find("\n", i + 2)
-                i = n if nl == -1 else nl + 1
-            continue
-        if ch in ('"', "'"):
-            j = i + 1
-            while j < n:
-                if text[j] == "\\":
-                    j += 2
-                elif text[j] == ch:
-                    j += 1
-                    break
-                else:
-                    j += 1
-            tokens.append(("STRING", text[i:j]))
-            i = j
-            continue
-        if ch == "[":
-            eq = _match_long_open(text, i)
-            if eq is not None:
-                closer = "]" + ("=" * eq) + "]"
-                end = text.find(closer, i + eq + 2)
-                j = n if end == -1 else end + len(closer)
-                tokens.append(("STRING", text[i:j]))
-                i = j
-                continue
-            tokens.append(("OP", "["))
-            i += 1
-            continue
-        if ch in ("]", "="):
-            tokens.append(("OP", ch))
-            i += 1
-            continue
-        if ch.isalpha() or ch == "_":
-            j = i + 1
-            while j < n and (text[j].isalnum() or text[j] == "_"):
-                j += 1
-            tokens.append(("IDENT", text[i:j]))
-            i = j
-            continue
-        i += 1
-    return tokens
+    return Path(root) / "test" / "__snapshots__" / f"{spec_stem(file_path, root)}.snap"
 
 
 def _parse_snap_file(path: Path) -> dict[str, str]:
-    text = path.read_bytes().decode("utf-8", errors="replace")
-    tokens = _scan_snap_tokens(text)
-    entries: dict[str, str] = {}
-    i = 0
-    n = len(tokens)
+    tokens = [(m.lastgroup, m.group(0)) for m in _SNAP_TOK_RE.finditer(path.read_bytes().decode("utf-8", errors="replace")) if m.lastgroup]
+    entries, i, n = {}, 0, len(tokens)
     while i < n:
-        kind, val = tokens[i]
-        # `exports["key"] = <literal>` or `snapshot "key" = <literal>`
-        if (
-            kind == "IDENT"
-            and val == "exports"
-            and i + 5 < n
-            and tokens[i + 1] == ("OP", "[")
-            and tokens[i + 2][0] == "STRING"
-            and tokens[i + 3] == ("OP", "]")
-            and tokens[i + 4] == ("OP", "=")
-            and tokens[i + 5][0] == "STRING"
-        ):
-            entries[_decode_luau_string_token(tokens[i + 2][1])] = _decode_luau_string_token(tokens[i + 5][1])
-            i += 6
-            continue
-        if (
-            kind == "IDENT"
-            and val == "snapshot"
-            and i + 3 < n
-            and tokens[i + 1][0] == "STRING"
-            and tokens[i + 2] == ("OP", "=")
-            and tokens[i + 3][0] == "STRING"
-        ):
-            entries[_decode_luau_string_token(tokens[i + 1][1])] = _decode_luau_string_token(tokens[i + 3][1])
-            i += 4
-            continue
-        i += 1
+        k, v = tokens[i]
+        if k == "ID" and v == "exports" and i + 5 < n and tokens[i + 1] == ("OP", "[") and tokens[i + 2][0] == "STR" and tokens[i + 3] == ("OP", "]") and tokens[i + 4] == ("OP", "=") and tokens[i + 5][0] == "STR":
+            entries[_decode_luau_string_token(tokens[i + 2][1])] = _decode_luau_string_token(tokens[i + 5][1]); i += 6
+        elif k == "ID" and v == "snapshot" and i + 3 < n and tokens[i + 1][0] == "STR" and tokens[i + 2] == ("OP", "=") and tokens[i + 3][0] == "STR":
+            entries[_decode_luau_string_token(tokens[i + 1][1])] = _decode_luau_string_token(tokens[i + 3][1]); i += 4
+        else:
+            i += 1
     return entries
 
 
 def _render_snap_file(entries: dict[str, str]) -> str:
-    lines = ["-- sert snapshot v1", ""]
-    for key in sorted(entries):
-        key_lit = luau_string(key)
-        val_lit = format_luau_snapshot_literal(entries[key])
-        lines.append(f"exports[{key_lit}] = {val_lit}")
-        lines.append("")
-    return "\n".join(lines).rstrip() + "\n"
+    return "\n".join(["-- sert snapshot v1", "", *(x for k in sorted(entries) for x in (f"exports[{luau_string(k)}] = {format_luau_snapshot_literal(entries[k])}", ""))]).rstrip() + "\n"
 
 
 def load_file_snapshots(root: Path) -> dict[str, dict[str, str]]:
-    """Load all ``test/__snapshots__/**/*.snap`` files keyed by spec stem."""
-    root = Path(root)
-    snap_root = root / "test" / "__snapshots__"
-    if not snap_root.is_dir():
-        return {}
-    result: dict[str, dict[str, str]] = {}
-    for snap_file in sorted(snap_root.rglob("*.snap")):
-        if not snap_file.is_file():
-            continue
-        rel = posix(snap_file, snap_root)
-        stem = rel[:-5] if rel.endswith(".snap") else rel
-        result[stem] = _parse_snap_file(snap_file)
-    return result
+    snap_root = Path(root) / "test" / "__snapshots__"
+    return {posix(sf, snap_root).removesuffix(".snap"): _parse_snap_file(sf) for sf in sorted(snap_root.rglob("*.snap")) if sf.is_file()} if snap_root.is_dir() else {}
 
 
-def apply_file_updates(
-    root: Path,
-    events: list[dict],
-    prune: set[tuple[str, str]] | None = None,
-) -> list[dict]:
-    """Create, update, or prune ``test/__snapshots__/<spec_stem>.snap`` entries."""
-    root = Path(root)
-    existing = load_file_snapshots(root)
-    updated: dict[str, dict[str, str]] = {stem: dict(entries) for stem, entries in existing.items()}
-    records: list[dict] = []
-    touched_stems: set[str] = set()
-
+def apply_file_updates(root: Path, events: list[dict], prune: set[tuple[str, str]] | None = None) -> list[dict]:
+    root, updated, records, touched = Path(root), {s: dict(e) for s, e in load_file_snapshots(root).items()}, [], set()
     for ev in events:
-        if not isinstance(ev, dict) or ev.get("kind") != "file":
-            continue
-        raw_file = ev.get("file")
-        key = ev.get("key")
-        if not isinstance(raw_file, str) or not isinstance(key, str) or "actual" not in ev:
-            continue
-        stem = spec_stem(raw_file, root)
-        bucket = updated.setdefault(stem, {})
-        actual = str(ev["actual"])
-        previous = bucket.get(key, ev.get("previous"))
-        action = "created" if key not in bucket and ev.get("previous") is None else "updated"
-        bucket[key] = actual
-        touched_stems.add(stem)
-        records.append(
-            {
-                "kind": "file",
-                "file": stem,
-                "line": ev.get("line", 0),
-                "key_or_ordinal": key,
-                "previous": previous,
-                "actual": actual,
-                "action": action,
-            }
-        )
-
+        if isinstance(ev, dict) and ev.get("kind") == "file" and "actual" in ev and isinstance(rf := ev.get("file"), str) and isinstance(key := ev.get("key"), str):
+            stem = spec_stem(rf, root)
+            bucket = updated.setdefault(stem, {})
+            actual, prev = str(ev["actual"]), bucket.get(key, ev.get("previous"))
+            action = "created" if key not in bucket and ev.get("previous") is None else "updated"
+            bucket[key] = actual; touched.add(stem)
+            records.append({"kind": "file", "file": stem, "line": ev.get("line", 0), "key_or_ordinal": key, "previous": prev, "actual": actual, "action": action})
     if prune:
-        normalized_prune: set[tuple[str, str]] = set()
-        for raw_spec, snap_key in prune:
-            normalized_prune.add((raw_spec, snap_key))
-            normalized_prune.add((spec_stem(raw_spec, root), snap_key))
+        norm_prune = {(s, k) for rs, k in prune for s in (rs, spec_stem(rs, root))}
         for stem in sorted(updated):
-            bucket = updated[stem]
-            for snap_key in sorted(list(bucket)):
-                if (stem, snap_key) in normalized_prune:
-                    prev_val = bucket.pop(snap_key)
-                    touched_stems.add(stem)
-                    records.append(
-                        {
-                            "kind": "file",
-                            "file": stem,
-                            "line": 0,
-                            "key_or_ordinal": snap_key,
-                            "previous": prev_val,
-                            "actual": None,
-                            "action": "pruned",
-                        }
-                    )
-
+            for sk in sorted(list(updated[stem])):
+                if (stem, sk) in norm_prune:
+                    prev_val = updated[stem].pop(sk); touched.add(stem)
+                    records.append({"kind": "file", "file": stem, "line": 0, "key_or_ordinal": sk, "previous": prev_val, "actual": None, "action": "pruned"})
     snap_root = root / "test" / "__snapshots__"
-    for stem in sorted(touched_stems):
-        snap_file = snap_root / f"{stem}.snap"
-        bucket = updated.get(stem, {})
+    for stem in sorted(touched):
+        sf, bucket = snap_root / f"{stem}.snap", updated.get(stem, {})
         if not bucket:
-            if snap_file.exists():
-                snap_file.unlink()
-            continue
-        write_atomic(snap_file, _render_snap_file(bucket).encode("utf-8"))
-
+            sf.unlink(missing_ok=True)
+        else:
+            write_atomic(sf, _render_snap_file(bucket).encode("utf-8"))
     return records

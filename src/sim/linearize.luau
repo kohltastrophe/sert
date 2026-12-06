@@ -16,29 +16,14 @@ export type Operation<Arg = any, Res = any> = {
 	extraRes: { any }?,
 	err: string?,
 }
-
 export type SequentialModel<State, Arg = any, Res = any> = {
 	init: () -> State,
 	step: (state: State, op: string, arg: Arg, res: Res) -> (boolean, State),
 	hash: ((state: State) -> string | number)?,
 	partition: ((op: Operation<Arg, Res>) -> string | number)?,
 }
-
-export type LinearizeResult = {
-	ok: boolean,
-	message: string?,
-	timeline: string?,
-	conflicts: { Operation<any, any> }?,
-}
-
-export type OperationHandle = {
-	proc: number | string,
-	op: string,
-	arg: any,
-	callAt: number,
-	seq: number,
-}
-
+export type LinearizeResult = { ok: boolean, message: string?, timeline: string?, conflicts: { Operation<any, any> }? }
+export type OperationHandle = { proc: number | string, op: string, arg: any, callAt: number, seq: number }
 export type Recorder = {
 	call: (self: Recorder, proc: number | string, op: string, arg: any) -> OperationHandle,
 	finish: (self: Recorder, handle: OperationHandle, res: any) -> Operation<any, any>,
@@ -46,100 +31,34 @@ export type Recorder = {
 	operations: (self: Recorder) -> { Operation<any, any> },
 }
 
-type IndexedOp = {
-	op: Operation<any, any>,
-	origIdx: number,
-}
-
-type Bitset = { number }
-
-type SolveResult = {
-	ok: boolean,
-	bestDepth: number,
-	blockedOp: Operation<any, any>?,
-	visitedCount: number,
-}
+type IndexedOp = { op: Operation<any, any>, origIdx: number }
+type SolveResult = { ok: boolean, bestDepth: number, blockedOp: Operation<any, any>?, visitedCount: number }
 
 local Linearize = {}
-
-local function isFiniteNumber(n: any): boolean return type(n) == "number" and n == n and math.abs(n) ~= math.huge end
-
-local function validateModel<State, Arg, Res>(model: SequentialModel<State, Arg, Res>)
-	if type(model) ~= "table" then error("Linearize: expected model table", util.outside()) end
-	if type(model.init) ~= "function" then error("Linearize: model.init must be a function", util.outside()) end
-	if type(model.step) ~= "function" then error("Linearize: model.step must be a function", util.outside()) end
-	if model.hash ~= nil and type(model.hash) ~= "function" then
-		error("Linearize: model.hash must be a function when provided", util.outside())
-	end
-	if model.partition ~= nil and type(model.partition) ~= "function" then
-		error("Linearize: model.partition must be a function when provided", util.outside())
-	end
+local BIT_MASKS = table.create(32, 0)
+for b = 1, 32 do
+	BIT_MASKS[b] = bit32.lshift(1, b - 1)
 end
 
-local function validateHistory(history: { Operation<any, any> })
-	if type(history) ~= "table" then error("Linearize: expected history array", util.outside()) end
-	for i, entry in history do
-		if type(entry) ~= "table" then error(`Linearize: history[{i}] must be an Operation table`, util.outside()) end
-		local pt = type(entry.proc)
-		if pt ~= "number" and pt ~= "string" then
-			error(`Linearize: history[{i}].proc must be a number or string`, util.outside())
-		end
-		if type(entry.op) ~= "string" or entry.op == "" then
-			error(`Linearize: history[{i}].op must be a non-empty string`, util.outside())
-		end
-		if not isFiniteNumber(entry.callAt) then
-			error(`Linearize: history[{i}].callAt must be a finite number`, util.outside())
-		end
-		if not isFiniteNumber(entry.retAt) then
-			error(`Linearize: history[{i}].retAt must be a finite number`, util.outside())
-		end
-		if entry.callAt > entry.retAt then
-			error(`Linearize: history[{i}] has callAt ({entry.callAt}) > retAt ({entry.retAt})`, util.outside())
-		end
-	end
+local function req(cond: boolean, msg: string)
+	if not cond then error(msg, util.outside()) end
+end
+local function isFinite(n: any): boolean return type(n) == "number" and n == n and math.abs(n) ~= math.huge end
+local function opOrder(a: Operation<any, any>, b: Operation<any, any>): boolean
+	if a.callAt ~= b.callAt then return a.callAt < b.callAt end
+	if a.retAt ~= b.retAt then return a.retAt < b.retAt end
+	return tostring(a.proc) < tostring(b.proc)
 end
 
-local function makeBitset(n: number): Bitset
-	local wordCount = math.max(1, math.ceil(n / 32))
-	return table.create(wordCount, 0)
-end
-
-local function bitsetHas(bs: Bitset, bitIndex: number): boolean
-	local zeroBased = bitIndex - 1
-	local wordIdx = bit32.rshift(zeroBased, 5) + 1
-	local bitMask = bit32.lshift(1, zeroBased % 32)
-	return bit32.btest(bs[wordIdx], bitMask)
-end
-
-local function bitsetSet(bs: Bitset, bitIndex: number)
-	local zeroBased = bitIndex - 1
-	local wordIdx = bit32.rshift(zeroBased, 5) + 1
-	local bitMask = bit32.lshift(1, zeroBased % 32)
-	bs[wordIdx] = bit32.bor(bs[wordIdx], bitMask)
-end
-
-local function bitsetClear(bs: Bitset, bitIndex: number)
-	local zeroBased = bitIndex - 1
-	local wordIdx = bit32.rshift(zeroBased, 5) + 1
-	local bitMask = bit32.lshift(1, zeroBased % 32)
-	bs[wordIdx] = bit32.band(bs[wordIdx], bit32.bnot(bitMask))
-end
-
-local function bitsetSig(bs: Bitset): string
-	if #bs == 1 then return string.format("%08x", bs[1]) end
-	local parts = table.create(#bs)
-	for i = 1, #bs do
-		parts[i] = string.format("%08x", bs[i])
-	end
-	return table.concat(parts)
-end
-
-local function computeStateKey<State>(model: SequentialModel<State, any, any>, state: State): string
+local function stateVisitKey<State>(model: SequentialModel<State, any, any>, state: State): any
 	if model.hash ~= nil then
 		local h = model.hash(state)
-		if type(h) == "number" then return `n:{string.format("%.17g", h :: number)}` end
+		if type(h) == "number" then return if h ~= h then "n:nan" elseif h == 0 then 0 else h end
 		return `s:{tostring(h)}`
 	end
+	local t = type(state)
+	if t == "number" then return if state ~= state then "n:nan" elseif state == 0 then 0 else state end
+	if t == "boolean" then return state end
 	return Spec.canonicalize(state)
 end
 
@@ -148,20 +67,17 @@ local function invokeStep<State>(
 	state: State,
 	op: Operation<any, any>
 ): (boolean, State)
-	local working = util.copy(state)
-	local okStep, nextState = model.step(working, op.op, util.copy(op.arg), util.copy(op.res))
-	if okStep then
-		if nextState == nil and type(working) == "table" then return true, working end
-		return true, nextState
-	end
+	local working = if type(state) == "table" then Spec.deepClone(state) else state
+	local arg = if type(op.arg) == "table" then Spec.deepClone(op.arg) else op.arg
+	local res = if type(op.res) == "table" then Spec.deepClone(op.res) else op.res
+	local okStep, nextState = model.step(working, op.op, arg, res)
+	if okStep then return true, if nextState == nil and type(working) == "table" then working else nextState end
 	return false, state
 end
 
---- Runs memoized Wing & Gong / Porcupine DFS on `ops`.
 local function solvePartition<State>(model: SequentialModel<State, any, any>, ops: { Operation<any, any> }): SolveResult
 	local n = #ops
 	if n == 0 then return { ok = true, bestDepth = 0, blockedOp = nil, visitedCount = 0 } end
-
 	local callSorted: { IndexedOp } = {}
 	for i = 1, n do
 		callSorted[i] = { op = ops[i], origIdx = i }
@@ -171,360 +87,328 @@ local function solvePartition<State>(model: SequentialModel<State, any, any>, op
 		if a.op.retAt ~= b.op.retAt then return a.op.retAt < b.op.retAt end
 		return a.origIdx < b.origIdx
 	end)
-
-	local retOrder: { number } = table.create(n, 0)
+	local callOps: { Operation<any, any> }, callAts: { number }, retOrder: { number } = {}, {}, {}
 	for i = 1, n do
-		retOrder[i] = i
+		local op = callSorted[i].op
+		callOps[i], callAts[i], retOrder[i] = op, op.callAt, i
 	end
 	table.sort(retOrder, function(ia: number, ib: number): boolean
-		local a = callSorted[ia].op
-		local b = callSorted[ib].op
+		local a, b = callOps[ia], callOps[ib]
 		if a.retAt ~= b.retAt then return a.retAt < b.retAt end
 		if a.callAt ~= b.callAt then return a.callAt < b.callAt end
 		return ia < ib
 	end)
 
-	local done = makeBitset(n)
-	local visited: { [string]: boolean } = {}
-	local visitedCount = 0
-	local bestDepth = -1
-	local blockedOp: Operation<any, any>? = nil
+	local visitedCount, bestDepth, blockedOp: Operation<any, any>? = 0, -1, nil
+	local initState = model.init()
+	local initKey, solved = stateVisitKey(model, initState), false
 
-	local function dfs(state: State, stateKey: string, depth: number, retCursor: number): boolean
-		if depth == n then
-			bestDepth = n
-			return true
-		end
-
-		local doneSig = bitsetSig(done)
-		local visitKey = `{doneSig}|{stateKey}`
-		if visited[visitKey] then return false end
-
-		local curRet = retCursor
-		while curRet <= n and bitsetHas(done, retOrder[curRet]) do
-			curRet += 1
-		end
-		local minRetAt = callSorted[retOrder[curRet]].op.retAt
-
-		if depth > bestDepth then
-			bestDepth = depth
-			-- Pick the earliest-returning undone candidate for failure diagnostics.
-			blockedOp = callSorted[retOrder[curRet]].op
-		end
-
-		for i = 1, n do
-			local item = callSorted[i].op
-			-- Any op with callAt > minRetAt has an undone strict real-time predecessor, as do all later callSorted ops.
-			if item.callAt > minRetAt then break end
-			if not bitsetHas(done, i) then
-				local okStep, nextState = invokeStep(model, state, item)
-				if okStep then
-					local nextKey = computeStateKey(model, nextState)
-					bitsetSet(done, i)
-					if dfs(nextState, nextKey, depth + 1, curRet) then return true end
-					bitsetClear(done, i)
+	if n <= 32 then
+		local visited: { [number]: { [any]: boolean } } = {}
+		local function dfs32(state: State, stateKey: any, mask: number, depth: number, retCur: number): boolean
+			if depth == n then
+				bestDepth = n
+				return true
+			end
+			local bucket = visited[mask]
+			if bucket ~= nil and bucket[stateKey] then return false end
+			while retCur <= n and bit32.btest(mask, BIT_MASKS[retOrder[retCur]]) do
+				retCur += 1
+			end
+			local minRetOp = callOps[retOrder[retCur]]
+			if depth > bestDepth then
+				bestDepth, blockedOp = depth, minRetOp
+			end
+			for i = 1, n do
+				if callAts[i] > minRetOp.retAt then break end
+				local bit = BIT_MASKS[i]
+				if not bit32.btest(mask, bit) then
+					local okStep, nextState = invokeStep(model, state, callOps[i])
+					if
+						okStep
+						and dfs32(nextState, stateVisitKey(model, nextState), bit32.bor(mask, bit), depth + 1, retCur)
+					then
+						return true
+					end
 				end
 			end
+			if bucket == nil then
+				bucket = {}
+				visited[mask] = bucket
+			end
+			bucket[stateKey] = true
+			visitedCount += 1
+			return false
 		end
-
-		visited[visitKey] = true
-		visitedCount += 1
-		return false
+		solved = dfs32(initState, initKey, 0, 0, 1)
+	else
+		local wc = math.ceil(n / 32)
+		local done, sigParts, visited: { [string]: { [any]: boolean } } = table.create(wc, 0), table.create(wc, ""), {}
+		local function hasBit(idx: number): boolean
+			local z = idx - 1
+			return bit32.btest(done[bit32.rshift(z, 5) + 1], BIT_MASKS[(z % 32) + 1])
+		end
+		local function dfsWide(state: State, stateKey: any, depth: number, retCur: number): boolean
+			if depth == n then
+				bestDepth = n
+				return true
+			end
+			for w = 1, wc do
+				sigParts[w] = string.format("%08x", done[w])
+			end
+			local sig = table.concat(sigParts)
+			local bucket = visited[sig]
+			if bucket ~= nil and bucket[stateKey] then return false end
+			while retCur <= n and hasBit(retOrder[retCur]) do
+				retCur += 1
+			end
+			local minRetOp = callOps[retOrder[retCur]]
+			if depth > bestDepth then
+				bestDepth, blockedOp = depth, minRetOp
+			end
+			for i = 1, n do
+				if callAts[i] > minRetOp.retAt then break end
+				if not hasBit(i) then
+					local okStep, nextState = invokeStep(model, state, callOps[i])
+					if okStep then
+						local z = i - 1
+						local wi, bm = bit32.rshift(z, 5) + 1, BIT_MASKS[(z % 32) + 1]
+						done[wi] = bit32.bor(done[wi], bm)
+						if dfsWide(nextState, stateVisitKey(model, nextState), depth + 1, retCur) then return true end
+						done[wi] = bit32.band(done[wi], bit32.bnot(bm))
+					end
+				end
+			end
+			if bucket == nil then
+				bucket = {}
+				visited[sig] = bucket
+			end
+			bucket[stateKey] = true
+			visitedCount += 1
+			return false
+		end
+		solved = dfsWide(initState, initKey, 0, 1)
 	end
-
-	local initState = model.init()
-	local initKey = computeStateKey(model, initState)
-	local solved = dfs(initState, initKey, 0, 1)
-	if solved then return { ok = true, bestDepth = n, blockedOp = nil, visitedCount = visitedCount } end
-
 	return {
-		ok = false,
-		bestDepth = math.max(0, bestDepth),
-		blockedOp = blockedOp,
+		ok = solved,
+		bestDepth = if solved then n else math.max(0, bestDepth),
+		blockedOp = if solved then nil else blockedOp,
 		visitedCount = visitedCount,
 	}
 end
 
---- Groups operations into consecutive quiescent real-time windows (no operation crosses a window boundary).
-local function splitQuiescentWindows(ops: { Operation<any, any> }): { { Operation<any, any> } }
+local function minimizeConflicts<State>(
+	model: SequentialModel<State, any, any>,
+	ops: { Operation<any, any> },
+	initSolve: SolveResult
+): ({ Operation<any, any> }, SolveResult)
 	local ordered = table.clone(ops)
-	table.sort(ordered, function(a: Operation<any, any>, b: Operation<any, any>): boolean
-		if a.callAt ~= b.callAt then return a.callAt < b.callAt end
-		if a.retAt ~= b.retAt then return a.retAt < b.retAt end
-		return tostring(a.proc) < tostring(b.proc)
-	end)
-
-	local windows: { { Operation<any, any> } } = {}
-	local current: { Operation<any, any> } = {}
-	local maxRet = -math.huge
+	table.sort(ordered, opOrder)
+	local windows: { { Operation<any, any> } }, curWin: { Operation<any, any> }, maxRet = {}, {}, -math.huge
 	for _, op in ordered do
-		if #current > 0 and op.callAt > maxRet then
-			table.insert(windows, current)
-			current = {}
-			maxRet = -math.huge
+		if #curWin > 0 and op.callAt > maxRet then
+			table.insert(windows, curWin)
+			curWin, maxRet = {}, -math.huge
 		end
-		table.insert(current, op)
+		table.insert(curWin, op)
 		if op.retAt > maxRet then maxRet = op.retAt end
 	end
-	if #current > 0 then table.insert(windows, current) end
-	return windows
-end
-
-local function flattenWindows(
-	windows: { { Operation<any, any> } },
-	upTo: number,
-	skipIndex: number?
-): { Operation<any, any> }
-	local out: { Operation<any, any> } = {}
-	for w = 1, upTo do
-		if w ~= skipIndex then
-			for _, op in windows[w] do
+	if #curWin > 0 then table.insert(windows, curWin) end
+	local function flatten(ws: { { Operation<any, any> } }, upTo: number): { Operation<any, any> }
+		local out: { Operation<any, any> } = {}
+		for w = 1, upTo do
+			for _, op in ws[w] do
 				table.insert(out, op)
 			end
 		end
+		return out
 	end
-	return out
-end
-
---- Extracts a minimal unlinearizable conflict set without breaking preceding concurrent producers.
-local function minimizeConflicts<State>(
-	model: SequentialModel<State, any, any>,
-	ops: { Operation<any, any> }
-): ({ Operation<any, any> }, SolveResult)
-	local windows = splitQuiescentWindows(ops)
-
-	-- 1. Binary search the earliest quiescent prefix that fails.
-	local lo, hi = 1, #windows
-	local failWin = #windows
-	while lo <= hi do
-		local mid = math.floor((lo + hi) / 2)
-		local prefixOps = flattenWindows(windows, mid)
-		local res = solvePartition(model, prefixOps)
-		if res.ok then
-			lo = mid + 1
-		else
-			failWin = mid
-			hi = mid - 1
+	local lo, hi, failWin, curSolve = 1, #windows, #windows, initSolve
+	if #windows > 1 then
+		while lo <= hi do
+			local mid = math.floor((lo + hi) / 2)
+			local res = solvePartition(model, flatten(windows, mid))
+			if res.ok then
+				lo = mid + 1
+			else
+				failWin, curSolve, hi = mid, res, mid - 1
+			end
 		end
 	end
-
-	-- 2. Drop strictly preceding independent quiescent windows when preceding prefix still passes.
-	local keptWindows: { { Operation<any, any> } } = {}
-	for i = 1, failWin do
-		keptWindows[i] = windows[i]
-	end
-	if #keptWindows > 1 then
-		local idx = 1
-		while idx < #keptWindows and #keptWindows > 2 do
-			local candWithout = table.clone(keptWindows)
-			table.remove(candWithout, idx)
-			local fullWithout = flattenWindows(candWithout, #candWithout)
-			local resFull = solvePartition(model, fullWithout)
-			if not resFull.ok then
-				local prefixWithout = flattenWindows(candWithout, #candWithout - 1)
-				if solvePartition(model, prefixWithout).ok then
-					keptWindows = candWithout
-					continue
-				end
-			end
+	local kept: { { Operation<any, any> } }, idx = table.move(windows, 1, failWin, 1, {}), 1
+	while idx < #kept and #kept > 2 do
+		local cand = table.clone(kept)
+		table.remove(cand, idx)
+		local rf = solvePartition(model, flatten(cand, #cand))
+		if not rf.ok and solvePartition(model, flatten(cand, #cand - 1)).ok then
+			kept, curSolve = cand, rf
+		else
 			idx += 1
 		end
 	end
-
-	local current = flattenWindows(keptWindows, #keptWindows)
-	local curSolve = solvePartition(model, current)
-
-	-- 3. Prune redundant individual operations within small working sets without orphaning concurrent producers.
-	local MAX_SINGLE_PRUNE_OPS = 24
-	if #current > 2 and #current <= MAX_SINGLE_PRUNE_OPS then
-		local changed = true
-		while changed and #current > 2 do
-			changed = false
-			local bestDropIdx: number? = nil
-			local bestDropSolve: SolveResult? = nil
-			local bestDropDepth = -1
-
-			for i = 1, #current do
-				local trial = table.clone(current)
-				table.remove(trial, i)
-				local trialSolve = solvePartition(model, trial)
-				if not trialSolve.ok then
-					local depthDrop = curSolve.bestDepth - trialSolve.bestDepth
-					-- Do not prune an operation whose removal collapses multiple other satisfied operations.
-					if depthDrop <= 1 and trialSolve.bestDepth > bestDropDepth then
-						bestDropIdx = i
-						bestDropSolve = trialSolve
-						bestDropDepth = trialSolve.bestDepth
+	local current, gran = flatten(kept, #kept), 2
+	while #current > 2 do
+		local len = #current
+		if gran > len then gran = len end
+		local chunk, shrunk, off = math.max(1, math.floor(len / gran)), false, 1
+		while off <= len do
+			local stopIdx = math.min(len, off + chunk - 1)
+			local rem = stopIdx - off + 1
+			if len - rem >= 2 then
+				local trial: { Operation<any, any> }, ti = table.create(len - rem) :: any, 0
+				for i = 1, len do
+					if i < off or i > stopIdx then
+						ti += 1
+						trial[ti] = current[i]
 					end
 				end
+				local ts = solvePartition(model, trial)
+				if not ts.ok and (curSolve.bestDepth - ts.bestDepth) <= rem then
+					current, curSolve, gran, shrunk = trial, ts, math.max(2, gran - 1), true
+					break
+				end
 			end
-
-			if bestDropIdx ~= nil and bestDropSolve ~= nil then
-				table.remove(current, bestDropIdx)
-				curSolve = bestDropSolve
-				changed = true
-			end
+			off = stopIdx + 1
+		end
+		if not shrunk then
+			if gran >= len then break end
+			gran = math.min(len, gran * 2)
 		end
 	end
-
-	table.sort(current, function(a: Operation<any, any>, b: Operation<any, any>): boolean
-		if a.callAt ~= b.callAt then return a.callAt < b.callAt end
-		if a.retAt ~= b.retAt then return a.retAt < b.retAt end
-		return tostring(a.proc) < tostring(b.proc)
-	end)
-
+	table.sort(current, opOrder)
 	return current, curSolve
 end
 
-local function formatNumberCompact(n: number): string
-	if n == math.floor(n) and math.abs(n) < 1e12 then return string.format("%d", n) end
-	return string.format("%.6g", n)
+local function fmtNum(n: number): string
+	return if n == math.floor(n) and math.abs(n) < 1e12 then string.format("%d", n) else string.format("%.6g", n)
 end
-
-local function formatOpSignature(op: Operation<any, any>): string
-	local argStr = if op.arg ~= nil then format.repr(op.arg, 2) else ""
-	local resStr = format.repr(op.res, 2)
-	return `{op.op}({argStr}) -> {resStr}`
-end
-
-local function formatIntervalBar(op: Operation<any, any>, minT: number, span: number, width: number): string
-	if span <= 0 then return "[==]" end
-	local slots = width - 2
-	local startCol = math.clamp(math.floor(((op.callAt - minT) / span) * slots) + 1, 1, slots)
-	local pad = string.rep(" ", startCol - 1)
-	if op.callAt == op.retAt then return `{pad}[]` end
-	local rawEnd = math.floor(((op.retAt - minT) / span) * slots) + 1
-	local endCol = math.clamp(math.max(startCol + 1, rawEnd), startCol + 1, width)
-	local len = endCol - startCol + 1
-	if len <= 2 then return `{pad}[]` end
-	return `{pad}[{string.rep("=", len - 2)}]`
+local function fmtSig(op: Operation<any, any>): string
+	return `{op.op}({if op.arg ~= nil then format.repr(op.arg, 2) else ""}) -> {format.repr(op.res, 2)}`
 end
 
 local function formatTimeline(
 	ops: { Operation<any, any> },
 	solve: SolveResult,
-	partitionLabel: string?,
-	totalPartitionOps: number
+	label: string?,
+	totalOps: number
 ): string
-	local BAR_WIDTH = 40
-	local sorted = table.clone(ops)
-	table.sort(sorted, function(a: Operation<any, any>, b: Operation<any, any>): boolean
-		if a.callAt ~= b.callAt then return a.callAt < b.callAt end
-		if a.retAt ~= b.retAt then return a.retAt < b.retAt end
-		return tostring(a.proc) < tostring(b.proc)
-	end)
-
-	local minT = math.huge
-	local maxT = -math.huge
-	local procWidth = 4
-	local sigWidth = 9
-	local rows: { { proc: string, sig: string, op: Operation<any, any> } } = {}
-
+	local W, sorted = 40, table.clone(ops)
+	table.sort(sorted, opOrder)
+	local minT, maxT, procW, sigW = math.huge, -math.huge, 4, 9
+	local rows: { { proc: string, sig: string, op: Operation<any, any> } } = table.create(#sorted) :: any
 	for i, op in sorted do
 		if op.callAt < minT then minT = op.callAt end
 		if op.retAt > maxT then maxT = op.retAt end
-		local procStr = tostring(op.proc)
-		local sigStr = formatOpSignature(op)
-		if #procStr > procWidth then procWidth = #procStr end
-		if #sigStr > sigWidth then sigWidth = #sigStr end
-		rows[i] = { proc = procStr, sig = sigStr, op = op }
+		local ps, ss = tostring(op.proc), fmtSig(op)
+		if #ps > procW then procW = #ps end
+		if #ss > sigW then sigW = #ss end
+		rows[i] = { proc = ps, sig = ss, op = op }
 	end
-
-	local span = maxT - minT
-	local lines: { string } = {}
-	local partPrefix = if partitionLabel ~= nil then `Partition {partitionLabel}: ` else ""
-	local blockedStr = if solve.blockedOp ~= nil
-		then `; blocked around {tostring(solve.blockedOp.proc)}: {formatOpSignature(solve.blockedOp)}`
-		else ""
-	table.insert(
-		lines,
-		`{partPrefix}not linearizable ({#sorted} minimal conflict(s) of {totalPartitionOps} op(s); max valid sequential prefix: {solve.bestDepth}/{#sorted}{blockedStr})`
-	)
-
-	local minLabel = formatNumberCompact(minT)
-	local maxLabel = formatNumberCompact(maxT)
-	local axisGap = math.max(1, BAR_WIDTH - #minLabel - #maxLabel - 2)
-	local axisHeader = `[{minLabel}{string.rep(" ", axisGap)}{maxLabel}]`
-	table.insert(lines, string.format(`%-{procWidth}s | %-{sigWidth}s | %s`, "proc", "operation", axisHeader))
-	table.insert(
-		lines,
-		`{string.rep("-", procWidth)}-+-{string.rep("-", sigWidth)}-+-{string.rep("-", math.max(BAR_WIDTH, #axisHeader))}`
-	)
-
-	for _, row in rows do
-		local bar = formatIntervalBar(row.op, minT, span, BAR_WIDTH)
-		local tRange = `({formatNumberCompact(row.op.callAt)}..{formatNumberCompact(row.op.retAt)})`
+	local span, minL, maxL = maxT - minT, fmtNum(minT), fmtNum(maxT)
+	local axis = `[{minL}{string.rep(" ", math.max(1, W - #minL - #maxL - 2))}{maxL}]`
+	local lines: { string } = {
+		`{if label ~= nil then `Partition {label}: ` else ""}not linearizable ({#sorted} minimal conflict(s) of {totalOps} op(s); max valid sequential prefix: {solve.bestDepth}/{#sorted}{if solve.blockedOp
+				~= nil
+			then `; blocked around {tostring(solve.blockedOp.proc)}: {fmtSig(solve.blockedOp)}`
+			else ""})`,
+		string.format(`%-{procW}s | %-{sigW}s | %s`, "proc", "operation", axis),
+		`{string.rep("-", procW)}-+-{string.rep("-", sigW)}-+-{string.rep("-", math.max(W, #axis))}`,
+	}
+	for _, r in rows do
+		local bar = "[==]"
+		if span > 0 then
+			local slots = W - 2
+			local sCol = math.clamp(math.floor(((r.op.callAt - minT) / span) * slots) + 1, 1, slots)
+			local pad = string.rep(" ", sCol - 1)
+			if r.op.callAt == r.op.retAt then
+				bar = `{pad}[]`
+			else
+				local len = math.clamp(
+					math.max(sCol + 1, math.floor(((r.op.retAt - minT) / span) * slots) + 1),
+					sCol + 1,
+					W
+				) - sCol + 1
+				bar = if len <= 2 then `{pad}[]` else `{pad}[{string.rep("=", len - 2)}]`
+			end
+		end
 		table.insert(
 			lines,
-			string.format(`%-{procWidth}s | %-{sigWidth}s | %-{BAR_WIDTH}s %s`, row.proc, row.sig, bar, tRange)
+			string.format(
+				`%-{procW}s | %-{sigW}s | %-{W}s (%s..%s)`,
+				r.proc,
+				r.sig,
+				bar,
+				fmtNum(r.op.callAt),
+				fmtNum(r.op.retAt)
+			)
 		)
 	end
-
 	return table.concat(lines, "\n")
 end
 
---- Checks whether `history` admits a valid linearization under sequential `model`.
 function Linearize.check<State, Arg, Res>(model: SequentialModel<State, Arg, Res>, history: { Operation<Arg, Res> }): LinearizeResult
-	validateModel(model)
-	validateHistory(history :: { Operation<any, any> })
-
+	req(type(model) == "table", "Linearize: expected model table")
+	req(type(model.init) == "function", "Linearize: model.init must be a function")
+	req(type(model.step) == "function", "Linearize: model.step must be a function")
+	req(model.hash == nil or type(model.hash) == "function", "Linearize: model.hash must be a function when provided")
+	req(
+		model.partition == nil or type(model.partition) == "function",
+		"Linearize: model.partition must be a function when provided"
+	)
+	req(type(history) == "table", "Linearize: expected history array")
+	for i, e in history :: { Operation<any, any> } do
+		req(type(e) == "table", `Linearize: history[{i}] must be an Operation table`)
+		req(
+			type(e.proc) == "number" or type(e.proc) == "string",
+			`Linearize: history[{i}].proc must be a number or string`
+		)
+		req(type(e.op) == "string" and e.op ~= "", `Linearize: history[{i}].op must be a non-empty string`)
+		req(isFinite(e.callAt) and isFinite(e.retAt), `Linearize: history[{i}] callAt/retAt must be finite numbers`)
+		req(e.callAt <= e.retAt, `Linearize: history[{i}] has callAt ({e.callAt}) > retAt ({e.retAt})`)
+	end
 	if #history == 0 then return { ok = true } end
 
-	type PartitionGroup = { key: string, label: string, ops: { Operation<any, any> } }
-	local groups: { PartitionGroup } = {}
-
+	local groups: { { label: string, ops: { Operation<any, any> } } } = {}
 	if model.partition ~= nil then
-		local byKey: { [string]: PartitionGroup } = {}
+		local byKey: { [string]: { label: string, ops: { Operation<any, any> } } } = {}
 		for _, op in history :: { Operation<any, any> } do
-			local rawKey = model.partition(op :: Operation<Arg, Res>)
-			local key = if type(rawKey) == "number"
-				then `n:{string.format("%.17g", rawKey :: number)}`
-				else `s:{tostring(rawKey)}`
+			local rk = model.partition(op :: Operation<Arg, Res>)
+			local key = if type(rk) == "number"
+				then (if rk ~= rk then "n:nan" elseif rk == 0 then "n:0" else string.format("n:%.17g", rk))
+				else `s:{tostring(rk)}`
 			local g = byKey[key]
 			if g == nil then
-				g = { key = key, label = format.repr(rawKey, 2), ops = {} }
+				g = { label = format.repr(rk, 2), ops = {} }
 				byKey[key] = g
 				table.insert(groups, g)
 			end
 			table.insert(g.ops, op)
 		end
 	else
-		groups[1] = { key = "__all__", label = "", ops = table.clone(history :: { Operation<any, any> }) }
+		groups[1] = { label = "", ops = table.clone(history :: { Operation<any, any> }) }
 	end
 
-	local allConflicts: { Operation<any, any> } = {}
-	local timelines: { string } = {}
-	local failLabels: { string } = {}
-
-	for _, group in groups do
-		local res = solvePartition(model, group.ops)
+	local allConflicts: { Operation<any, any> }, timelines: { string }, failLabels: { string } = {}, {}, {}
+	for _, grp in groups do
+		local res = solvePartition(model, grp.ops)
 		if not res.ok then
-			local conflicts, minSolve = minimizeConflicts(model, group.ops)
+			local conflicts, minSolve = minimizeConflicts(model, grp.ops, res)
 			for _, c in conflicts do
 				table.insert(allConflicts, c)
 			end
-			local label: string? = if model.partition ~= nil then group.label else nil
-			table.insert(timelines, formatTimeline(conflicts, minSolve, label, #group.ops))
-			if label ~= nil then table.insert(failLabels, label) end
+			local lbl: string? = if model.partition ~= nil then grp.label else nil
+			table.insert(timelines, formatTimeline(conflicts, minSolve, lbl, #grp.ops))
+			if lbl ~= nil then table.insert(failLabels, lbl) end
 		end
 	end
-
 	if #timelines == 0 then return { ok = true } end
-
-	local combinedTimeline = table.concat(timelines, "\n\n")
+	local combined = table.concat(timelines, "\n\n")
 	local header = if #failLabels > 0
 		then `History is not linearizable in partition(s) {table.concat(failLabels, ", ")}`
 		else "History is not linearizable under the sequential model"
-
-	return {
-		ok = false,
-		message = `{header}\n{combinedTimeline}`,
-		timeline = combinedTimeline,
-		conflicts = allConflicts,
-	}
+	return { ok = false, message = `{header}\n{combined}`, timeline = combined, conflicts = allConflicts }
 end
 
---- Asserts that `history` is linearizable under `model`, recording a `linearizable` assertion in `registry`.
 function Linearize.linearizable<State, Arg, Res>(
 	model: SequentialModel<State, Arg, Res>,
 	history: { Operation<Arg, Res> },
@@ -533,116 +417,86 @@ function Linearize.linearizable<State, Arg, Res>(
 	registry.recordAssertion("linearizable")
 	local res = Linearize.check(model, history)
 	if not res.ok then
-		local prefix = if msg ~= nil and msg ~= "" then `{msg}: ` else ""
-		error(`{prefix}{res.message or "History is not linearizable"}`, util.outside())
+		error(
+			`{if msg ~= nil and msg ~= "" then `{msg}: ` else ""}{res.message or "History is not linearizable"}`,
+			util.outside()
+		)
 	end
 	return res
 end
 
---- Returns a monotonic concurrency operation recorder backed by `clockFn` (or active `Env.now` / `os.clock`).
 function Linearize.recorder(clockFn: (() -> number)?): Recorder
-	if clockFn ~= nil and type(clockFn) ~= "function" then
-		error("Linearize.recorder: clockFn must be a function when provided", util.outside())
-	end
-
-	local recorded: { Operation<any, any> } = {}
-	local completedOrder: { [Operation<any, any>]: number } = {}
-	local finishedHandles: { [OperationHandle]: boolean } = {}
-	local seq = 0
-	local lastBase: number? = nil
-	local lastTs: number? = nil
-
-	local function readClock(): number
-		if clockFn ~= nil then return clockFn() end
-		local env = registry.activeEnv()
-		if env ~= nil and type((env :: any).now) == "number" then return (env :: any).now end
-		return os.clock()
-	end
-
-	local function nextTimestamp(): number
-		local raw = readClock()
-		if not isFiniteNumber(raw) then
-			error("Linearize.recorder: clock returned non-finite timestamp", util.outside())
-		end
+	req(clockFn == nil or type(clockFn) == "function", "Linearize.recorder: clockFn must be a function when provided")
+	local recorded: { Operation<any, any> }, completedOrder: { [Operation<any, any>]: number }, finished: { [OperationHandle]: boolean } =
+		{}, {}, {}
+	local seq, lastBase: number?, lastTs: number? = 0, nil, nil
+	local function nextTs(): number
+		local env = if clockFn == nil then registry.activeEnv() else nil
+		local raw = if clockFn ~= nil
+			then clockFn()
+			elseif env ~= nil and type((env :: any).now) == "number" then (env :: any).now
+			else os.clock()
+		req(isFinite(raw), "Linearize.recorder: clock returned non-finite timestamp")
 		seq += 1
 		if lastBase == nil or raw > lastBase then lastBase = raw end
 		local base = lastBase :: number
-		local step = math.max(1e-9, math.abs(base) * 1e-12)
-		local candidate = base + seq * step
-		if lastTs ~= nil and candidate <= lastTs then
-			local bump = math.max(1e-9, math.abs(lastTs) * 1e-12)
-			candidate = lastTs + bump
-		end
-		lastTs = candidate
-		return candidate
+		local cand = base + seq * math.max(1e-9, math.abs(base) * 1e-12)
+		if lastTs ~= nil and cand <= lastTs then cand = lastTs + math.max(1e-9, math.abs(lastTs) * 1e-12) end
+		lastTs = cand
+		return cand
 	end
-
 	local rec = {} :: Recorder
-
 	function rec:call(proc: number | string, op: string, arg: any): OperationHandle
-		local pt = type(proc)
-		if pt ~= "number" and pt ~= "string" then
-			error("Linearize.recorder:call: proc must be a number or string", util.outside())
-		end
-		if type(op) ~= "string" or op == "" then
-			error("Linearize.recorder:call: op must be a non-empty string", util.outside())
-		end
-		local callAt = nextTimestamp()
-		return {
-			proc = proc,
-			op = op,
-			arg = arg,
-			callAt = callAt,
-			seq = seq,
-		}
+		req(
+			type(proc) == "number" or type(proc) == "string",
+			"Linearize.recorder:call: proc must be a number or string"
+		)
+		req(type(op) == "string" and op ~= "", "Linearize.recorder:call: op must be a non-empty string")
+		return { proc = proc, op = op, arg = arg, callAt = nextTs(), seq = seq }
 	end
-
 	function rec:finish(handle: OperationHandle, res: any): Operation<any, any>
-		if type(handle) ~= "table" or type(handle.op) ~= "string" or not isFiniteNumber(handle.callAt) then
-			error("Linearize.recorder:finish: invalid OperationHandle", util.outside())
-		end
-		if finishedHandles[handle] then
-			error("Linearize.recorder:finish: handle was already finished", util.outside())
-		end
-		finishedHandles[handle] = true
-		local retAt = nextTimestamp()
+		req(
+			type(handle) == "table" and type(handle.op) == "string" and isFinite(handle.callAt),
+			"Linearize.recorder:finish: invalid OperationHandle"
+		)
+		req(not finished[handle], "Linearize.recorder:finish: handle was already finished")
+		finished[handle] = true
 		local entry: Operation<any, any> = {
 			proc = handle.proc,
 			op = handle.op,
 			arg = handle.arg,
 			res = res,
 			callAt = handle.callAt,
-			retAt = retAt,
+			retAt = nextTs(),
 		}
 		completedOrder[entry] = handle.seq
 		table.insert(recorded, entry)
 		return entry
 	end
-
 	function rec:wrap<R...>(proc: number | string, op: string, arg: any, fn: () -> R...): R...
-		if type(fn) ~= "function" then error("Linearize.recorder:wrap: expected function callback", util.outside()) end
+		req(type(fn) == "function", "Linearize.recorder:wrap: expected function callback")
 		local handle = rec:call(proc, op, arg)
 		local packed = table.pack(pcall(fn :: () -> ...any))
 		if not packed[1] then
-			local entry = rec:finish(handle, nil)
-			entry.err = format.errorText(packed[2])
+			rec:finish(handle, nil).err = format.errorText(packed[2])
 			error(packed[2], 0)
 		end
-		local resValue: any = if packed.n >= 2 then packed[2] else nil
-		local entry = rec:finish(handle, resValue)
+		local entry = rec:finish(handle, if packed.n >= 2 then packed[2] else nil)
 		if packed.n > 2 then entry.extraRes = { (table.unpack :: any)(packed, 3, packed.n) } end
 		return (table.unpack :: any)(packed, 2, packed.n)
 	end
-
 	function rec:operations(): { Operation<any, any> }
 		local copy = table.clone(recorded)
-		table.sort(copy, function(a: Operation<any, any>, b: Operation<any, any>): boolean
-			if a.callAt ~= b.callAt then return a.callAt < b.callAt end
-			return (completedOrder[a] or 0) < (completedOrder[b] or 0)
-		end)
+		table.sort(
+			copy,
+			function(a: Operation<any, any>, b: Operation<any, any>): boolean
+				return if a.callAt ~= b.callAt
+					then a.callAt < b.callAt
+					else (completedOrder[a] or 0) < (completedOrder[b] or 0)
+			end
+		)
 		return copy
 	end
-
 	return rec
 end
 

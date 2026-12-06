@@ -1,36 +1,18 @@
 --!strict
 -- Test runner (`core/runner`): target selection, LIFO hooks, error preservation, CI focus gate, yield pumping, sharding, and CLI parsing.
-
 local format = require("./format")
 local perf = require("./perf")
 local registry = require("./registry")
 local rng = require("./rng")
 local util = require("./util")
-
-local mutant = registry.mutant
-local output = registry.output
+local mutant, output, errorText = registry.mutant, registry.output, format.errorText
 
 export type Shard = registry.Shard
 export type RunOptions = registry.RunOptions
 export type Target = registry.Target
 export type SkippedByReason = registry.SkippedByReason
 export type TautologyRecord = registry.TautologyRecord
-
-local IS_ROBLOX = (game :: any) ~= nil
-local DEFAULT_TIMEOUT = 30
-local DEFAULT_SEED_BASE = 0x5EED
-local YIELDED = "test yielded and was never resumed"
-
-type Test = registry.Test
-type BenchEntry = registry.BenchEntry
-type BenchContext = registry.BenchContext
-type AssertionTracker = registry.AssertionTracker
-type Hooks = registry.Hooks
-type HookFn = registry.HookFn
-type TestContext = registry.TestContext
-
 export type Failure = string
-
 export type Results = {
 	passed: number,
 	failed: number,
@@ -50,108 +32,78 @@ export type Results = {
 	seeds: { [string]: number },
 	mutants: { { id: number, killed: boolean } }?,
 }
+type Test = registry.Test
+type BenchContext = registry.BenchContext
+type Hooks = registry.Hooks
+type HookFn = registry.HookFn
+type TestContext = registry.TestContext
+type Outcome = any
 
-local errorText = format.errorText
-
-local SHARD_KEY = "__SERT_SHARD"
-local shardInfo = {}
+local IS_ROBLOX, DEFAULT_TIMEOUT, DEFAULT_SEED_BASE = (game :: any) ~= nil, 30, 0x5EED
+local YIELDED, SHARD_KEY = "test yielded and was never resumed", "__SERT_SHARD"
+local EMPTY_TAUTS: { TautologyRecord } = {}
 local shardOverride: { value: Shard? }? = nil
+local shardInfo = {}
 
 function shardInfo.get(): Shard?
 	local info = if shardOverride ~= nil then shardOverride.value else rawget(mutant._sharedG, SHARD_KEY)
 	return if type(info) == "table" and type(info.name) == "string" then info :: Shard else nil
 end
-
 function shardInfo.set(info: Shard?, clear: boolean?)
 	shardOverride = if info ~= nil or clear then { value = info } else nil
 end
-
 local function prefixed(name: string, prefixes: { string }): boolean
-	for _, prefix in prefixes do
-		if string.sub(name, 1, #prefix) == prefix then return true end
+	for _, p in prefixes do
+		if string.sub(name, 1, #p) == p then return true end
 	end
 	return false
 end
-
 function shardInfo.selects(name: string, info: Shard?): boolean
-	local active = info or shardInfo.get()
-	if active == nil then
-		return true
-	elseif active.only ~= nil and not prefixed(name, active.only) then
-		return false
-	elseif active.except ~= nil and prefixed(name, active.except) then
-		return false
-	end
-	return true
+	local a = info or shardInfo.get()
+	return a == nil or ((a.only == nil or prefixed(name, a.only)) and (a.except == nil or not prefixed(name, a.except)))
 end
 
 local runner = { shard = shardInfo }
-
-local function appendError(existing: string?, extra: string?): string?
-	if extra == nil or extra == "" then return existing end
-	if existing == nil or existing == "" then return extra end
-	return `{existing}\n   teardown also failed — {extra}`
+local function appendErr(a: string?, b: string?): string?
+	return if b == nil or b == "" then a elseif a == nil or a == "" then b else `{a}\n   teardown also failed — {b}`
 end
-
-local function isTruthyEnv(val: any): boolean
-	if val == true or val == 1 then return true end
-	if type(val) == "string" then
-		local lower = string.lower(val)
-		return lower ~= "" and lower ~= "0" and lower ~= "false" and lower ~= "no"
-	end
-	return false
+local function isTruthy(v: any): boolean
+	if v == true or v == 1 then return true end
+	if type(v) ~= "string" then return false end
+	local l = string.lower(v)
+	return l ~= "" and l ~= "0" and l ~= "false" and l ~= "no"
 end
-
 local function detectCi(opts: RunOptions): boolean
 	if opts.ci ~= nil then return opts.ci == true end
-	local sharedCi = rawget(mutant._sharedG, "__SERT_CI")
-	if sharedCi ~= nil then return isTruthyEnv(sharedCi) end
-	local osTbl: any = os
-	local getenv = if type(osTbl) == "table" then rawget(osTbl, "getenv") else nil
+	local sc = rawget(mutant._sharedG, "__SERT_CI")
+	if sc ~= nil then return isTruthy(sc) end
+	local getenv = if type(os) == "table" then rawget(os :: any, "getenv") else nil
 	if type(getenv) == "function" then
-		local getenvFn = getenv :: (string) -> string?
-		local ok, val = pcall(getenvFn, "CI")
-		if ok and isTruthyEnv(val) then return true end
+		local ok, val = pcall(getenv :: (string) -> string?, "CI")
+		if ok and isTruthy(val) then return true end
 	end
 	return false
 end
-
 local function resolveTimeout(opts: RunOptions): number return opts.testTimeout or opts.timeout or DEFAULT_TIMEOUT end
-
-local function attachTrace(err: any, thread: thread?): string
+local function attachTrace(err: any, th: thread?): string
 	local msg = errorText(err)
-	if thread == nil then return msg end
-	local loc = string.match(msg, "^(.-:%d+):")
-	local tb = util.cleanTraceback(debug.traceback(thread), loc)
-	if tb == "" then return msg end
-	return `{msg}\n   stack:\n{tb}`
+	if th == nil then return msg end
+	local tb = util.cleanTraceback(debug.traceback(th), string.match(msg, "^(.-:%d+):"))
+	return if tb == "" then msg else `{msg}\n   stack:\n{tb}`
 end
 
 local function invoke(fn: () -> (), timeout: number): (boolean, any)
-	local curState = registry.state
-	local saved = table.clone(curState)
-	local depth = registry.isolateDepth
-	local activeMut = mutant.get()
-	local activeSlotId = mutant._slot.id
-	local activeHits = mutant._slot.hits
-	local sinkDepth = output.depth()
-
+	local curState, stateDepth, depth = registry.state, registry.stateDepth(), registry.isolateDepth
+	local saved, activeMut, activeSlotId, activeHits, sinkDepth =
+		table.clone(curState), mutant.get(), mutant._slot.id, mutant._slot.hits, output.depth()
 	local function restore()
-		local nowState = registry.state
-		local outerDeferred = saved.deferred or saved.loaded
-		if outerDeferred ~= nil then
-			if nowState.loaded ~= nil and nowState.loaded ~= saved.loaded and nowState.loaded ~= outerDeferred then
-				table.move(nowState.loaded, 1, #nowState.loaded, #outerDeferred + 1, outerDeferred)
-			end
-			if
-				nowState.deferred ~= nil
-				and nowState.deferred ~= saved.deferred
-				and nowState.deferred ~= outerDeferred
-			then
-				table.move(nowState.deferred, 1, #nowState.deferred, #outerDeferred + 1, outerDeferred)
+		local nowState, outerDef = registry.state, saved.deferred or saved.loaded
+		for _, src in { nowState.loaded, nowState.deferred } :: { { HookFn }? } do
+			if outerDef ~= nil and src ~= nil and src ~= saved.loaded and src ~= saved.deferred and src ~= outerDef then
+				table.move(src, 1, #src, #outerDef + 1, outerDef)
 			end
 		end
-		registry.replaceState(saved)
+		registry.restoreState(curState, saved, stateDepth)
 		registry.isolateDepth = depth
 		if activeSlotId < 0 then
 			mutant.setTrace(true, activeHits)
@@ -160,255 +112,183 @@ local function invoke(fn: () -> (), timeout: number): (boolean, any)
 		end
 		output.trim(sinkDepth)
 	end
-
-	if not IS_ROBLOX then
-		local thread = coroutine.create(fn)
-		local ok, err = coroutine.resume(thread)
-		if not ok then
-			local traced = attachTrace(err, thread)
-			restore()
-			return false, traced
-		end
-		if coroutine.status(thread) ~= "dead" then
-			local driver = registry.getYieldDriver()
-			if driver ~= nil then
-				local callOk, drvOk, drvErr = pcall(driver, thread, timeout)
-				if not callOk then
-					local traced = attachTrace(drvOk, thread)
-					pcall(coroutine.close, thread)
-					restore()
-					return false, traced
-				end
-				if coroutine.status(thread) ~= "dead" then
-					local baseMsg = if drvErr ~= nil then errorText(drvErr) else `test timed out after {timeout} s`
-					local tb = util.cleanTraceback(debug.traceback(thread))
-					pcall(coroutine.close, thread)
-					restore()
-					return false, if tb ~= "" then `{baseMsg}\n   stack:\n{tb}` else baseMsg
-				end
-				if not drvOk then
-					local traced = attachTrace(drvErr, thread)
-					restore()
-					return false, traced
-				end
-				return true, drvErr
-			end
-			pcall(coroutine.close, thread)
-			restore()
-			return false, YIELDED
-		end
-		return true, nil
+	local function fail(msg: string, th: thread?, close: boolean?): (boolean, any)
+		if close and th ~= nil then pcall(coroutine.close, th) end
+		restore()
+		return false, msg
 	end
-
+	if not IS_ROBLOX then
+		local th = coroutine.create(fn)
+		local ok, err = coroutine.resume(th)
+		if not ok then return fail(attachTrace(err, th)) end
+		if coroutine.status(th) == "dead" then return true, nil end
+		local driver = registry.getYieldDriver()
+		if driver == nil then return fail(YIELDED, th, true) end
+		local callOk, drvOk, drvErr = pcall(driver, th, timeout)
+		if not callOk then return fail(attachTrace(drvOk, th), th, true) end
+		if coroutine.status(th) ~= "dead" then
+			local base, tb =
+				if drvErr ~= nil then errorText(drvErr) else `test timed out after {timeout} s`,
+				util.cleanTraceback(debug.traceback(th))
+			return fail(if tb ~= "" then `{base}\n   stack:\n{tb}` else base, th, true)
+		end
+		if not drvOk then return fail(attachTrace(drvErr, th)) end
+		return true, drvErr
+	end
 	local done, ok, err = false, false, nil
-	local thread = task.spawn(function()
+	local th = task.spawn(function()
 		ok, err = xpcall(fn, function(e: any) return attachTrace(e, coroutine.running()) end)
 		done = true
 	end)
 	if not done then
-		local deadline = os.clock() + timeout
-		while not done and os.clock() < deadline do
+		local dl = os.clock() + timeout
+		while not done and os.clock() < dl do
 			task.wait()
 		end
 		if not done then
-			local tb = util.cleanTraceback(debug.traceback(thread))
-			task.cancel(thread)
-			restore()
-			local baseMsg = `test timed out after {timeout} s`
-			return false, if tb ~= "" then `{baseMsg}\n   stack:\n{tb}` else baseMsg
+			local tb = util.cleanTraceback(debug.traceback(th))
+			task.cancel(th)
+			return fail(`test timed out after {timeout} s{if tb ~= "" then `\n   stack:\n{tb}` else ""}`)
 		end
 	end
 	if not ok then restore() end
 	return ok, err
 end
 
--- Drains `list` in strict LIFO order, preserving every raised error.
 local function drain(list: { HookFn }, timeout: number): string?
 	local failure: string? = nil
 	while #list > 0 do
-		local fn = table.remove(list) :: HookFn
-		local ok, err = invoke(fn, timeout)
-		if not ok then failure = appendError(failure, `defer: {errorText(err)}`) end
+		local ok, err = invoke(table.remove(list) :: HookFn, timeout)
+		if not ok then failure = appendErr(failure, `defer: {errorText(err)}`) end
 	end
 	return failure
 end
 
-local EMPTY_TAUTOLOGIES: { TautologyRecord } = {}
-
-local function encodeDiffPayload(diff: { expected: any, actual: any }?): { expected: any, actual: any }?
+local function encodeDiff(diff: { expected: any, actual: any }?): { expected: any, actual: any }?
 	if diff == nil then return nil end
-	local okVal, payload = pcall(
-		function()
-			return {
-				expected = format.jsonValue(diff.expected),
-				actual = format.jsonValue(diff.actual),
-			}
-		end
+	local okV, p = pcall(
+		function() return { expected = format.jsonValue(diff.expected), actual = format.jsonValue(diff.actual) } end
 	)
-	if not okVal or type(payload) ~= "table" then return nil end
-	local okJson, encoded = pcall(format.json, payload)
-	if okJson and type(encoded) == "string" and #encoded <= 4096 then return payload end
-	return nil
+	if not okV or type(p) ~= "table" then return nil end
+	local okJ, enc = pcall(format.json, p)
+	return if okJ and type(enc) == "string" and #enc <= 4096 then p else nil
 end
 
-local function runTest(
-	test: Test,
-	chain: { Hooks },
-	opts: RunOptions
-): (string?, string?, number?, { [string]: number }, boolean, { TautologyRecord }, {
-	expected: any,
-	actual: any,
-}?)
-	local state = registry.state
-	local timeout = test.timeout or resolveTimeout(opts)
-	local outerDeferred, outerSeeds = state.deferred, state.inlineSeeds
-	local pendingDefer: { HookFn }, inlineSeeds: { [string]: number } = {}, {}
-	state.deferred, state.inlineSeeds = pendingDefer, inlineSeeds
-	local endEnvScope = registry.beginEnvScope()
-
+local function runTest(test: Test, chain: { Hooks }, opts: RunOptions): Outcome
+	local state, timeout = registry.state, test.timeout or resolveTimeout(opts)
+	local outerDef, outerSeeds, pending: { HookFn }, inlineSeeds: { [string]: number } =
+		state.deferred, state.inlineSeeds, {}, {}
+	state.deferred, state.inlineSeeds = pending, inlineSeeds
+	local endEnv = registry.beginEnvScope()
 	local ctx: TestContext = {
 		name = test.name,
 		file = test.file,
 		target = test.target,
-		defer = function(_self: TestContext, fn: () -> ())
+		defer = function(_s: TestContext, fn: () -> ())
 			registry.checkFn("ctx:defer", nil, fn, nil)
-			table.insert(pendingDefer, fn)
+			pending[#pending + 1] = fn
 		end,
 	}
-
-	local failure: string?, detail: string?, seed: number? = nil, nil, nil
-	local enteredScopes = 0
-	for scopeIdx = 1, #chain do
-		local hooks = chain[scopeIdx]
-		local scopeOk = true
-		for _, hook in hooks.before do
+	local failure: string?, detail: string?, seed: number?, entered = nil, nil, nil, 0
+	for s = 1, #chain do
+		for _, hook in chain[s].before do
 			local ok, err = invoke(hook, timeout)
 			if not ok then
 				failure = `beforeEach: {errorText(err)}`
-				scopeOk = false
 				break
 			end
 		end
-		if not scopeOk then break end
-		enteredScopes = scopeIdx
+		if failure ~= nil then break end
+		entered = s
 	end
-
-	local tracker: AssertionTracker? = nil
-	local zeroAssertion = false
+	local tracker: any, zeroAssertion = nil, false
 	if failure == nil then
 		registry.beginTestAssertions()
-		local property = test.prop
-		if property ~= nil then
-			local result: registry.PropExecResult? = nil
-			local runOptions = table.clone(opts)
-			local seeded = if opts.seeds ~= nil then opts.seeds[test.name] else nil
-			if seeded ~= nil and runOptions.replay == nil then runOptions.replay = seeded end
+		if test.prop ~= nil then
+			local res: any, ro = nil, table.clone(opts)
+			if opts.seeds ~= nil and opts.seeds[test.name] ~= nil and ro.replay == nil then
+				ro.replay = opts.seeds[test.name]
+			end
 			local ok, err = invoke(
 				function()
-					result = property.exec(
-						runOptions,
-						(opts.mutant ~= nil or opts.mutants ~= nil) or registry.isolateDepth == 0
-					)
+					res = test.prop.exec(ro, opts.mutant ~= nil or opts.mutants ~= nil or registry.isolateDepth == 0)
 				end,
 				timeout
 			)
 			tracker = registry.endTestAssertions()
 			if not ok then
 				failure = errorText(err)
-			elseif result ~= nil and not result.ok then
-				failure = result.report or result.message or "property failed"
-				seed = result.seed
-			elseif result ~= nil then
-				local noun = if result.exhaustive then "program" else "case"
-				detail = `{result.cases} {noun}{if result.cases == 1 then "" else "s"}`
+			elseif res ~= nil and not res.ok then
+				failure, seed = res.report or res.message or "property failed", res.seed
+			elseif res ~= nil then
+				detail =
+					`{res.cases} {if res.exhaustive then "program" else "case"}{if res.cases == 1 then "" else "s"}`
 			end
 		else
 			local ok, err = invoke(function() test.fn(ctx) end, timeout)
 			tracker = registry.endTestAssertions()
 			if not ok then failure = errorText(err) end
 		end
-
 		if failure == nil and tracker ~= nil and tracker.count == 0 and test.smoke ~= true and test.prop == nil then
 			zeroAssertion = true
 			if opts.strictAssertions == true then
 				failure = "test executed 0 assertions (add an assertion or mark { smoke = true })"
 			end
 		end
-
 		local postHook = registry.getPostTestHook()
 		if postHook ~= nil and opts.sweep ~= false then
-			local postOk, postErr = invoke(function() postHook(ctx) end, timeout)
-			if not postOk then failure = appendError(failure, `postTest: {errorText(postErr)}`) end
+			local ok, err = invoke(function() postHook(ctx) end, timeout)
+			if not ok then failure = appendErr(failure, `postTest: {errorText(err)}`) end
 		end
 	end
-
-	failure = appendError(failure, drain(pendingDefer, timeout))
-
-	-- Run `afterEach` in strict LIFO order (`child` before `parent`, reverse registration within each scope),
-	-- skipping scopes whose `beforeEach` threw.
-	for scopeIdx = enteredScopes, 1, -1 do
-		local afterList = chain[scopeIdx].after
-		for hookIdx = #afterList, 1, -1 do
-			local ok, err = invoke(afterList[hookIdx], timeout)
-			if not ok then failure = appendError(failure, `afterEach: {errorText(err)}`) end
+	failure = appendErr(failure, drain(pending, timeout))
+	for s = entered, 1, -1 do
+		local afterList = chain[s].after
+		for h = #afterList, 1, -1 do
+			local ok, err = invoke(afterList[h], timeout)
+			if not ok then failure = appendErr(failure, `afterEach: {errorText(err)}`) end
 		end
 	end
-
-	failure = appendError(failure, drain(pendingDefer, timeout))
-
-	state.deferred, state.inlineSeeds = outerDeferred, outerSeeds
-	endEnvScope()
-	local tautologies = if tracker ~= nil and #tracker.tautologies > 0 then tracker.tautologies else EMPTY_TAUTOLOGIES
-	local diffPayload = if failure ~= nil and tracker ~= nil then encodeDiffPayload(tracker.lastFailureDiff) else nil
-	return failure, detail, seed, inlineSeeds, zeroAssertion, tautologies, diffPayload
+	failure, state.deferred, state.inlineSeeds = appendErr(failure, drain(pending, timeout)), outerDef, outerSeeds
+	endEnv()
+	return {
+		failure = failure,
+		detail = detail,
+		seed = seed,
+		inlineSeeds = inlineSeeds,
+		zeroAssertion = zeroAssertion,
+		tautologies = if tracker ~= nil and #tracker.tautologies > 0 then tracker.tautologies else EMPTY_TAUTS,
+		diff = if failure ~= nil and tracker ~= nil then encodeDiff(tracker.lastFailureDiff) else nil,
+	}
 end
 
-type Outcome = {
-	test: Test,
-	index: number,
-	failure: string?,
-	detail: string?,
-	seed: number?,
-	inlineSeeds: { [string]: number },
-	zeroAssertion: boolean,
-	tautologies: { TautologyRecord },
-	ms: number,
-	traceCsv: string?,
-	flaky: boolean?,
-	attempts: number?,
-	firstFailure: string?,
-	diff: { expected: any, actual: any }?,
-}
-
-local function mergeHits(dst: { [number]: boolean }, src: { [number]: boolean }?)
-	if src == nil then return end
-	for k in next, src do
-		dst[k] = true
-	end
-end
-
-local function formatTraceCsv(
-	loadHits: { [number]: boolean }?,
+local function traceCsv(
 	chain: { Hooks },
-	scopeHits: { [Hooks]: { [number]: boolean } },
-	testHits: { [number]: boolean }?
+	sHits: { [Hooks]: { [number]: boolean } },
+	tHits: { [number]: boolean }?
 ): string
-	local merged: { [number]: boolean } = {}
-	mergeHits(merged, loadHits)
-	for _, hooks in chain do
-		mergeHits(merged, scopeHits[hooks])
+	local m: { [number]: boolean }, nums: { number } = {}, {}
+	local function add(src: { [number]: boolean }?)
+		if src ~= nil then
+			for k in next, src do
+				m[k] = true
+			end
+		end
 	end
-	mergeHits(merged, testHits)
-	local keyNums: { number } = {}
-	for k in next, merged do
-		table.insert(keyNums, k)
+	add(mutant.traceLoadHits)
+	for _, h in chain do
+		add(sHits[h])
 	end
-	table.sort(keyNums)
-	local keyStrs = table.create(#keyNums)
-	for i, k in keyNums do
-		keyStrs[i] = tostring(k)
+	add(tHits)
+	for k in next, m do
+		nums[#nums + 1] = k
 	end
-	return table.concat(keyStrs, ",")
+	table.sort(nums)
+	local s = table.create(#nums)
+	for i, k in nums do
+		s[i] = tostring(k)
+	end
+	return table.concat(s, ",")
 end
 
 local function execute(
@@ -418,106 +298,85 @@ local function execute(
 	withLast: boolean,
 	report: (Outcome) -> boolean,
 	pass: ((Test, string) -> ())?,
-	chainByIndex: { [number]: { Hooks } }?
-): { string }
+	chainByIdx: { [number]: { Hooks } }?
+): ({ string }, number)
 	local state = registry.state
-	local tests = state.tests
-	local globals = if chainByIndex == nil then registry.globalChain() else nil
-	local chains: { [number]: { Hooks } } = {}
-	local first: { [Hooks]: number }, last: { [Hooks]: number } = {}, {}
-	local lastOfFile: { [string]: number } = {}
-	for position, index in order do
-		if plan == nil or plan[index] == "run" then
-			local test = tests[index]
-			local chain: { Hooks } = if chainByIndex ~= nil
-				then chainByIndex[index]
-				else registry.chainOf(test, globals :: { Hooks })
-			chains[position] = chain
-			for _, hooks in chain do
-				first[hooks] = first[hooks] or position
-				last[hooks] = position
+	local tests, globals = state.tests, if chainByIdx == nil then registry.globalChain() else nil
+	local chains: { [number]: { Hooks } }, first: { [Hooks]: number }, last: { [Hooks]: number }, lastFile: { [string]: number } =
+		{}, {}, {}, {}
+	for pos, idx in order do
+		if plan == nil or plan[idx] == "run" then
+			local t = tests[idx]
+			local ch: { Hooks } = if chainByIdx ~= nil
+				then chainByIdx[idx]
+				else registry.chainOf(t, globals :: { Hooks })
+			chains[pos] = ch
+			for _, h in ch do
+				first[h], last[h] = first[h] or pos, pos
 			end
-			if withLast then lastOfFile[test.file] = position end
+			if withLast then lastFile[t.file] = pos end
 		end
 	end
-
-	local timeout = resolveTimeout(opts)
-	local started: { Hooks }, finished: { [Hooks]: boolean } = {}, {}
-	local beforeAllErr: { [Hooks]: string }, deferred: { [Hooks]: { HookFn } } = {}, {}
-	local tracing = opts.traceMutants == true
-	local scopeHits: { [Hooks]: { [number]: boolean } } = {}
-
-	local function enter(hooks: Hooks)
-		table.insert(started, hooks)
+	local timeout, tracing = resolveTimeout(opts), opts.traceMutants == true
+	local started: { Hooks }, done: { [Hooks]: boolean }, baErr: { [Hooks]: string }, defs: { [Hooks]: { HookFn } }, sHits: { [Hooks]: { [number]: boolean } } =
+		{}, {}, {}, {}, {}
+	local function enter(h: Hooks)
 		local list: { HookFn } = {}
-		deferred[hooks], state.deferred = list, list
+		started[#started + 1], defs[h], state.deferred = h, list, list
 		if tracing then
-			local sHits: { [number]: boolean } = {}
-			scopeHits[hooks] = sHits
-			mutant.setTrace(true, sHits)
+			sHits[h] = {}
+			mutant.setTrace(true, sHits[h])
 		end
-		for _, hook in hooks.beforeAll do
+		for _, hook in h.beforeAll do
 			local ok, err = invoke(hook, timeout)
 			if not ok then
-				beforeAllErr[hooks] = `beforeAll: {errorText(err)}`
+				baErr[h] = `beforeAll: {errorText(err)}`
 				break
 			end
 		end
 		if tracing then mutant.setTrace(true, nil) end
 		state.deferred = nil
 	end
-
-	local function leave(hooks: Hooks): string?
-		if finished[hooks] then return nil end
-		finished[hooks] = true
-		local list = deferred[hooks] :: { HookFn }
-		local errAcc: string? = nil
+	local function leave(h: Hooks): string?
+		if done[h] or defs[h] == nil then return nil end
+		done[h] = true
+		local list, acc: string? = defs[h] :: { HookFn }, nil
 		if tracing then mutant.setTrace(true, nil) end
-		-- Skip `afterAll` if `beforeAll` for this scope threw; still drain any `defer`/spy cleanups registered before the throw.
-		if beforeAllErr[hooks] == nil then
+		if baErr[h] == nil then
 			state.deferred = list
-			for hookIdx = #hooks.afterAll, 1, -1 do
-				local ok, err = invoke(hooks.afterAll[hookIdx], timeout)
-				if not ok then errAcc = appendError(errAcc, `afterAll: {errorText(err)}`) end
+			for i = #h.afterAll, 1, -1 do
+				local ok, err = invoke(h.afterAll[i], timeout)
+				if not ok then acc = appendErr(acc, `afterAll: {errorText(err)}`) end
 			end
 			state.deferred = nil
 		end
-		errAcc = appendError(errAcc, drain(list, timeout))
-		return errAcc
+		return appendErr(acc, drain(list, timeout))
 	end
-
-	for position, index in order do
-		local test = tests[index]
-		local chain = chains[position]
+	local maxRetries = if opts.mutant == nil
+			and opts.mutants == nil
+			and type(opts.retry) == "number"
+			and opts.retry > 0
+		then math.floor(opts.retry)
+		else 0
+	local skippedByStop = 0
+	for pos, idx in order do
+		local test, chain = tests[idx], chains[pos]
 		if chain == nil then
-			if pass ~= nil and plan ~= nil then pass(test, plan[index]) end
+			if pass ~= nil and plan ~= nil then pass(test, plan[idx]) end
 			continue
 		end
-		for _, hooks in chain do
-			if first[hooks] == position then enter(hooks) end
-		end
 		local failure: string? = nil
-		for _, hooks in chain do
-			if beforeAllErr[hooks] ~= nil then
-				failure = beforeAllErr[hooks]
+		for _, h in chain do
+			if first[h] == pos then enter(h) end
+			if baErr[h] ~= nil then
+				failure = baErr[h]
 				break
 			end
 		end
-		local clock = os.clock()
-		local detail: string?, seed: number?, inlineSeeds: { [string]: number } = nil, nil, {}
-		local zeroAssertion = false
-		local tautologies: { TautologyRecord } = EMPTY_TAUTOLOGIES
-		local diff: { expected: any, actual: any }? = nil
-		local flaky = false
-		local attempts = 1
-		local firstFailure: string? = nil
-		local testHits: { [number]: boolean }? = nil
-		local maxRetries = if opts.mutant == nil
-				and opts.mutants == nil
-				and type(opts.retry) == "number"
-				and opts.retry > 0
-			then math.floor(opts.retry)
-			else 0
+		local clock, o: Outcome, testHits: { [number]: boolean }? =
+			os.clock(),
+			{ inlineSeeds = {}, zeroAssertion = false, tautologies = EMPTY_TAUTS, flaky = false, attempts = 1 },
+			nil
 		if failure == nil then
 			if tracing then
 				testHits = {}
@@ -527,113 +386,73 @@ local function execute(
 				name = test.name,
 				file = test.file,
 				target = test.target,
-				last = withLast and lastOfFile[test.file] == position,
+				last = withLast and lastFile[test.file] == pos,
 			}
-			failure, detail, seed, inlineSeeds, zeroAssertion, tautologies, diff = runTest(test, chain, opts)
-			if failure ~= nil and maxRetries > 0 then
-				firstFailure = failure
+			o = runTest(test, chain, opts)
+			o.flaky, o.attempts = false, 1
+			if o.failure ~= nil and maxRetries > 0 then
+				local firstFail = o.failure
 				for _ = 1, maxRetries do
-					attempts += 1
-					local rFail, rDetail, rSeed, rSeeds, rZero, rTauts, rDiff = runTest(test, chain, opts)
-					failure, detail, seed, inlineSeeds, zeroAssertion, tautologies, diff =
-						rFail, rDetail, rSeed, rSeeds, rZero, rTauts, rDiff
-					if failure == nil then
-						flaky = true
-						break
-					end
+					local nO = runTest(test, chain, opts)
+					nO.attempts, nO.firstFailure, nO.flaky, o = o.attempts + 1, firstFail, nO.failure == nil, nO
+					if o.failure == nil then break end
 				end
 			end
 			state.running = nil
 			if tracing then mutant.setTrace(true, nil) end
+		else
+			o.failure = failure
 		end
-		local traceCsv = if tracing then formatTraceCsv(mutant.traceLoadHits, chain, scopeHits, testHits) else nil
+		o.test, o.index, o.ms = test, idx, math.round((os.clock() - clock) * 1000)
+		if tracing then o.traceCsv = traceCsv(chain, sHits, testHits) end
 		for c = #chain, 1, -1 do
-			local hooks = chain[c]
-			if last[hooks] == position then
-				local afterErr = leave(hooks)
-				failure = appendError(failure, afterErr)
-			end
+			if last[chain[c]] == pos then o.failure = appendErr(o.failure, leave(chain[c])) end
 		end
-		if
-			report({
-				test = test,
-				index = index,
-				failure = failure,
-				detail = detail,
-				seed = seed,
-				inlineSeeds = inlineSeeds,
-				zeroAssertion = zeroAssertion,
-				tautologies = tautologies,
-				ms = math.round((os.clock() - clock) * 1000),
-				traceCsv = traceCsv,
-				flaky = flaky,
-				attempts = attempts,
-				firstFailure = firstFailure,
-				diff = diff,
-			})
-		then
-			if pass ~= nil and plan ~= nil then
-				for rest = position + 1, #order do
-					local nextIdx = order[rest]
-					if chains[rest] == nil then pass(tests[nextIdx], plan[nextIdx]) end
+		if report(o) then
+			for rest = pos + 1, #order do
+				if chains[rest] ~= nil then
+					skippedByStop += 1
+				elseif pass ~= nil and plan ~= nil then
+					pass(tests[order[rest]], plan[order[rest]])
 				end
 			end
 			break
 		end
 	end
-
 	local leftovers = {}
-	for index = #started, 1, -1 do
-		local afterErr = leave(started[index])
-		if afterErr ~= nil then table.insert(leftovers, afterErr) end
+	for i = #started, 1, -1 do
+		local e = leave(started[i])
+		if e ~= nil then leftovers[#leftovers + 1] = e end
 	end
-	return leftovers
-end
-
-local function toNameSet(list: { string }): { [string]: boolean }
-	local set: { [string]: boolean } = {}
-	for _, name in list do
-		set[name] = true
-	end
-	return set
+	return leftovers, skippedByStop
 end
 
 local function countStep(plan: { string }, step: string): number
-	local total = 0
-	for _, each in plan do
-		if each == step then
-			total += 1
+	local n = 0
+	for _, s in plan do
+		if s == step then
+			n += 1
 		end
 	end
-	return total
+	return n
 end
 
 local function enterMutant(opts: RunOptions): (boolean, () -> ())
-	local state = registry.state
-	local batch = opts.mutants
-	local isTrace = opts.traceMutants == true
-	local ownsMutant = opts.mutant ~= nil or batch ~= nil or isTrace
-	local outerMutant: number? = mutant.get()
-	local outerSlotId = mutant._slot.id
-	local outerHits = mutant._slot.hits
-	local outerLoadHits = mutant.traceLoadHits
-	local parsed = mutant.parsed
-	if parsed ~= nil and parsed.id == opts.mutant then
-		outerMutant, mutant.parsed = parsed.outer, nil
+	local state, batch, isTrace = registry.state, opts.mutants, opts.traceMutants == true
+	local owns = opts.mutant ~= nil or batch ~= nil or isTrace
+	local oMut, oSlot, oHits, oLoad = mutant.get(), mutant._slot.id, mutant._slot.hits, mutant.traceLoadHits
+	if mutant.parsed ~= nil and mutant.parsed.id == opts.mutant then
+		oMut, mutant.parsed = mutant.parsed.outer, nil
 	end
-	local parsedTrace = mutant.parsedTrace
-	if isTrace and parsedTrace ~= nil then
-		outerMutant = parsedTrace.outerMutant
-		outerSlotId = parsedTrace.outerSlotId
-		outerHits = parsedTrace.outerHits
-		outerLoadHits = parsedTrace.outerLoadHits
-		mutant.parsedTrace = nil
+	if isTrace and mutant.parsedTrace ~= nil then
+		local pt = mutant.parsedTrace
+		oMut, oSlot, oHits, oLoad, mutant.parsedTrace =
+			pt.outerMutant, pt.outerSlotId, pt.outerHits, pt.outerLoadHits, nil
 	end
-	local mutantRun = opts.mutant ~= nil or batch ~= nil or (registry.isolateDepth == 0 and mutant.get() ~= nil)
-	if mutantRun and opts.failFast == nil then opts.failFast = true end
+	local mutRun = opts.mutant ~= nil or batch ~= nil or (registry.isolateDepth == 0 and mutant.get() ~= nil)
+	if mutRun and opts.failFast == nil then opts.failFast = true end
 	if isTrace then
-		opts.quiet = true
-		if mutant.traceLoadHits == nil then mutant.traceLoadHits = {} end
+		opts.quiet, mutant.traceLoadHits = true, mutant.traceLoadHits or {}
 		mutant.setTrace(true, mutant.traceLoadHits)
 	elseif batch ~= nil then
 		opts.quiet = true
@@ -641,391 +460,301 @@ local function enterMutant(opts: RunOptions): (boolean, () -> ())
 	elseif opts.mutant ~= nil then
 		mutant.set(opts.mutant)
 	end
-	local outerOptions = state.options
-	return mutantRun,
+	local outerOpts = state.options
+	return mutRun,
 		function()
-			registry.state.options = outerOptions
-			if ownsMutant then
-				mutant.traceLoadHits = outerLoadHits
-				if outerSlotId < 0 then
-					mutant.setTrace(true, outerHits)
+			registry.state.options = outerOpts
+			if owns then
+				mutant.traceLoadHits = oLoad
+				if oSlot < 0 then
+					mutant.setTrace(true, oHits)
 				else
-					mutant.set(outerMutant)
+					mutant.set(oMut)
 				end
 			end
 		end
 end
 
 local function parseFileFilter(opts: RunOptions)
+	local raw: { string } = if opts.files ~= nil then table.clone(opts.files) else {}
 	if type(opts.filter) == "string" and string.sub(opts.filter, 1, 6) == "@file=" then
-		local fileList: { string } = if opts.files ~= nil then table.clone(opts.files) else {}
 		for part in string.gmatch(string.sub(opts.filter, 7), "[^,]+") do
-			local trimmed = string.match(part, "^%s*(.-)%s*$")
-			if trimmed ~= nil and trimmed ~= "" then table.insert(fileList, trimmed) end
+			local t = string.match(part, "^%s*(.-)%s*$")
+			if t ~= nil and t ~= "" then raw[#raw + 1] = t end
 		end
-		opts.files, opts.filter = fileList, nil
+		opts.filter = nil
 	end
-	if opts.file ~= nil then
-		local fileList: { string } = if opts.files ~= nil then table.clone(opts.files) else {}
-		table.insert(fileList, opts.file)
-		opts.files = fileList
+	if opts.file ~= nil then raw[#raw + 1] = opts.file end
+	if #raw == 0 then return end
+	local dedup: { string }, seen: { [string]: boolean } = {}, {}
+	for _, entry in raw do
+		local k = string.lower(registry.normalizeSpecFile(entry))
+		if not seen[k] then
+			seen[k], dedup[#dedup + 1] = true, entry
+		end
 	end
+	opts.files = dedup
 end
 
-local function matchesPatternOrSubstring(name: string, lowerName: string, query: string, lowerQuery: string): boolean
-	if string.find(lowerName, lowerQuery, 1, true) ~= nil then return true end
-	local ok, found = pcall(function() return string.find(name, query) end)
+local function matchPat(name: string, ln: string, q: string, lq: string): boolean
+	if string.find(ln, lq, 1, true) ~= nil then return true end
+	local ok, found = pcall(function() return string.find(name, q) end)
 	return ok and found ~= nil
 end
-
-local function fileMatches(testFile: string, wantedFiles: { string }): boolean
-	local normTest = string.lower(testFile)
-	local baseTest = string.match(normTest, "[^/]+$") or normTest
-	for _, wanted in wantedFiles do
-		if normTest == wanted or baseTest == wanted or string.sub(normTest, -#wanted - 1) == "/" .. wanted then
+local function anyMatch(list: { { string } }, name: string, ln: string, plain: boolean): boolean
+	for _, p in list do
+		if plain then
+			if string.find(ln, p[1], 1, true) ~= nil then return true end
+		elseif matchPat(name, ln, p[1], p[2]) then
 			return true
 		end
 	end
 	return false
 end
+local function toPairs(single: string?, list: { string }?): { { string } }?
+	local src: { string }? = if list ~= nil and #list > 0 then list elseif single ~= nil then { single } else nil
+	if src == nil then return nil end
+	local out: { { string } } = {}
+	for _, s in src do
+		out[#out + 1] = { s, string.lower(s) }
+	end
+	if list ~= nil and #list > 0 and single ~= nil then out[#out + 1] = { single, string.lower(single) } end
+	return out
+end
 
-local function selector(opts: RunOptions): (Shard?, (Test) -> boolean, (name: string, file: string) -> boolean)
-	local filters = if opts.filters ~= nil and #opts.filters > 0 then opts.filters else nil
+local function selector(opts: RunOptions): (Shard?, boolean, (Test) -> boolean, (string, string) -> boolean)
 	local lowerFilter = if opts.filter ~= nil then string.lower(opts.filter) else nil
-	local grep = opts.grep
-	local lowerGrep = if grep ~= nil then string.lower(grep) else nil
-	local greps = if opts.greps ~= nil and #opts.greps > 0 then opts.greps else nil
-	local lowerFilters: { string }? = nil
-	if filters ~= nil then
-		local lowered = {}
-		for _, text in filters do
-			table.insert(lowered, string.lower(text))
+	local grepList, excludeList = toPairs(opts.grep, opts.greps), toPairs(opts.exclude, opts.excludes)
+	local excludeExact = if opts.excludes ~= nil and #opts.excludes > 0 then util.toSet(opts.excludes) else nil
+	local lowerFilters: { { string } }? = nil
+	if opts.filters ~= nil and #opts.filters > 0 then
+		lowerFilters = {}
+		for _, t in opts.filters do
+			(lowerFilters :: { { string } })[#(lowerFilters :: { { string } }) + 1] = { string.lower(t) }
 		end
-		lowerFilters = lowered
 	end
-	local named = if opts.names ~= nil then toNameSet(opts.names) else nil
-	local excludeExact = if opts.excludes ~= nil and #opts.excludes > 0 then toNameSet(opts.excludes) else nil
-	local excludeQuery = opts.exclude
-	local lowerExclude = if excludeQuery ~= nil then string.lower(excludeQuery) else nil
-
-	local wantedFiles: { string }? = nil
-	if opts.files ~= nil and #opts.files > 0 then
-		local list: { string } = {}
-		for _, f in opts.files do
-			table.insert(list, string.lower(registry.normalizeSpecFile(f)))
-		end
-		wantedFiles = list
-	end
-
-	local explicit = opts.filter ~= nil
-		or grep ~= nil
-		or greps ~= nil
-		or filters ~= nil
-		or opts.names ~= nil
-		or wantedFiles ~= nil
+	local wantedFiles, named =
+		registry.normalizeWantedFiles(opts.files), if opts.names ~= nil then util.toSet(opts.names) else nil
+	local explicit = lowerFilter ~= nil or grepList ~= nil or lowerFilters ~= nil or named ~= nil or wantedFiles ~= nil
 	local shard: Shard? = if type(opts.shard) == "table"
 		then opts.shard
 		elseif opts.shard == true or (opts.shard == nil and not explicit) then shardInfo.get()
 		else nil
 
-	local function matchesEntry(name: string, file: string): boolean
+	local function matches(name: string, file: string): boolean
 		if shard ~= nil and not shardInfo.selects(name, shard) then return false end
-		local lowerName = string.lower(name)
-		if lowerFilter ~= nil and string.find(lowerName, lowerFilter, 1, true) == nil then return false end
+		local ln = string.lower(name)
 		if
-			grep ~= nil
-			and lowerGrep ~= nil
-			and greps == nil
-			and not matchesPatternOrSubstring(name, lowerName, grep, lowerGrep)
+			(lowerFilter ~= nil and string.find(ln, lowerFilter, 1, true) == nil)
+			or (grepList ~= nil and not anyMatch(grepList, name, ln, false))
+			or (lowerFilters ~= nil and not anyMatch(lowerFilters, name, ln, true))
+			or (named ~= nil and not named[name])
+			or (excludeExact ~= nil and excludeExact[name])
+			or (excludeList ~= nil and anyMatch(excludeList, name, ln, false))
 		then
 			return false
 		end
-		if greps ~= nil then
-			local anyGrep = false
-			for _, pat in greps do
-				if matchesPatternOrSubstring(name, lowerName, pat, string.lower(pat)) then
-					anyGrep = true
-					break
-				end
-			end
-			if not anyGrep then return false end
-		end
-		if lowerFilters ~= nil then
-			local any = false
-			for _, text in lowerFilters do
-				if string.find(lowerName, text, 1, true) ~= nil then
-					any = true
-					break
-				end
-			end
-			if not any then return false end
-		end
-		if named ~= nil and not named[name] then return false end
-		if excludeExact ~= nil then
-			if excludeExact[name] then return false end
-			local exactMap: { [any]: boolean } = excludeExact :: any
-			for ex in next, exactMap do
-				if type(ex) == "string" and matchesPatternOrSubstring(name, lowerName, ex, string.lower(ex)) then
-					return false
-				end
-			end
-		end
-		if
-			excludeQuery ~= nil
-			and lowerExclude ~= nil
-			and matchesPatternOrSubstring(name, lowerName, excludeQuery, lowerExclude)
-		then
-			return false
-		end
-		return wantedFiles == nil or fileMatches(file, wantedFiles)
+		return registry.fileMatches(file, wantedFiles)
 	end
-
-	local function selected(test: Test): boolean return matchesEntry(test.name, test.file) end
-	return shard, selected, matchesEntry
+	return shard, explicit, function(t: Test) return matches(t.name, t.file) end, matches
 end
 
 local function selectionText(opts: RunOptions, shard: Shard?, shuffleSeed: number?): string
-	local selection = {}
-	if opts.filter ~= nil then table.insert(selection, `filter "{opts.filter}"`) end
+	local sel = {}
+	local function add(s: string) sel[#sel + 1] = s end
+	if opts.filter ~= nil then add(`filter "{opts.filter}"`) end
 	if opts.grep ~= nil then
-		table.insert(selection, `grep "{opts.grep}"`)
+		add(`grep "{opts.grep}"`)
 	elseif opts.greps ~= nil and #opts.greps > 0 then
-		table.insert(selection, `grep "{table.concat(opts.greps, '" | "')}"`)
+		add(`grep "{table.concat(opts.greps, '" | "')}"`)
 	end
-	if opts.filters ~= nil and #opts.filters > 0 then
-		table.insert(selection, `filters "{table.concat(opts.filters, '" | "')}"`)
-	end
-	if opts.names ~= nil then table.insert(selection, `{#opts.names} named`) end
+	if opts.filters ~= nil and #opts.filters > 0 then add(`filters "{table.concat(opts.filters, '" | "')}"`) end
+	if opts.names ~= nil then add(`{#opts.names} named`) end
 	if opts.exclude ~= nil then
-		table.insert(selection, `exclude "{opts.exclude}"`)
+		add(`exclude "{opts.exclude}"`)
 	elseif opts.excludes ~= nil and #opts.excludes > 0 then
-		table.insert(selection, `{#opts.excludes} excluded`)
+		add(`{#opts.excludes} excluded`)
 	end
-	if opts.files ~= nil and #opts.files > 0 then table.insert(selection, `files {table.concat(opts.files, ", ")}`) end
-	if shard ~= nil then table.insert(selection, `shard {shard.name} ({shard.index}/{shard.count})`) end
-	if shuffleSeed ~= nil then table.insert(selection, `shuffle seed {shuffleSeed}`) end
-	if type(opts.retry) == "number" and opts.retry > 0 then
-		table.insert(selection, `retry {math.floor(opts.retry)}`)
-	end
+	if opts.files ~= nil and #opts.files > 0 then add(`files {table.concat(opts.files, ", ")}`) end
+	if shard ~= nil then add(`shard {shard.name} ({shard.index}/{shard.count})`) end
+	if shuffleSeed ~= nil then add(`shuffle seed {shuffleSeed}`) end
+	if type(opts.retry) == "number" and opts.retry > 0 then add(`retry {math.floor(opts.retry)}`) end
 	if opts.exhaustive then
-		table.insert(selection, `exhaustive · budget {opts.budget or 600} s`)
+		add(`exhaustive · budget {opts.budget or 600} s`)
 	elseif opts.replay ~= nil then
-		table.insert(selection, `replay {tostring(opts.replay)}`)
+		add(`replay {tostring(opts.replay)}`)
 	elseif opts.seeds ~= nil and next(opts.seeds) ~= nil then
-		local seeded = 0
+		local n = 0
 		for _ in next, opts.seeds do
-			seeded += 1
+			n += 1
 		end
-		table.insert(selection, `{seeded} seeded`)
+		add(`{n} seeded`)
 	else
-		if opts.seed ~= nil then table.insert(selection, `seed {opts.seed}`) end
-		if opts.runs ~= nil then table.insert(selection, `{opts.runs} runs`) end
+		if opts.seed ~= nil then add(`seed {opts.seed}`) end
+		if opts.runs ~= nil then add(`{opts.runs} runs`) end
 	end
-	return if #selection > 0 then " · " .. table.concat(selection, " · ") else ""
+	return if #sel > 0 then " · " .. table.concat(sel, " · ") else ""
 end
 
 local function targetSetOf(opts: RunOptions): ({ [string]: boolean }?, boolean)
-	if opts.targets ~= nil then
-		local allowed: { [string]: boolean } = {}
-		for _, t in opts.targets do
-			allowed[t] = true
-		end
-		if opts.allTargets == true then allowed.portable = true end
-		return allowed, true
-	end
-	return nil, false
+	if opts.targets == nil then return nil, false end
+	local allowed: { [string]: boolean } = util.toSet(opts.targets :: any)
+	if opts.allTargets == true then allowed.portable = true end
+	return allowed, true
 end
 
 local function planTests(opts: RunOptions, selected: (Test) -> boolean, shard: Shard?): ({ string }, boolean, boolean)
-	local state = registry.state
-	local activeSide = state.side
-	local modShard = shard ~= nil and shard.only == nil and shard.except == nil and shard.count > 1
-	local shardMatched = 0
-	local explicitTargets, hasExplicitTargets = targetSetOf(opts)
-	local plan: { string }, properties, focusedRan = {}, false, false
-
-	for index, test in state.tests do
-		local mode = test.mode
-		local unfocused = state.focusing and not test.focused
-		local sampled = opts.exhaustive == true and (test.prop == nil or test.prop.exhaustive == nil)
-
+	local state, modShard, matched =
+		registry.state, shard ~= nil and shard.only == nil and shard.except == nil and shard.count > 1, 0
+	local expTargets, hasExp = targetSetOf(opts)
+	local plan: { string }, props, focused = {}, false, false
+	for idx, t in state.tests do
 		if
-			(activeSide ~= nil and test.side ~= nil and test.side ~= activeSide)
-			or (hasExplicitTargets and explicitTargets ~= nil and not explicitTargets[test.target])
+			(state.side ~= nil and t.side ~= nil and t.side ~= state.side)
+			or (hasExp and expTargets ~= nil and not expTargets[t.target])
 		then
-			plan[index] = "ignore"
-		elseif unfocused or not selected(test) then
-			plan[index] = "out"
-		elseif modShard and shard ~= nil and ((shardMatched % shard.count) + 1 ~= shard.index) then
-			shardMatched += 1
-			plan[index] = "ignore"
+			plan[idx] = "ignore"
+		elseif (state.focusing and not t.focused) or not selected(t) then
+			plan[idx] = "out"
+		elseif modShard and shard ~= nil and ((matched % shard.count) + 1 ~= shard.index) then
+			matched, plan[idx] = matched + 1, "ignore"
 		else
 			if modShard then
-				shardMatched += 1
+				matched += 1
 			end
-			local headlessRobloxSkip = not hasExplicitTargets
-				and not IS_ROBLOX
-				and opts.allTargets ~= true
-				and test.target ~= "portable"
-			if headlessRobloxSkip or sampled or mode == "skip" then
-				plan[index] = "skip"
+			local hSkip = not hasExp and not IS_ROBLOX and opts.allTargets ~= true and t.target ~= "portable"
+			if
+				hSkip
+				or (opts.exhaustive == true and (t.prop == nil or t.prop.exhaustive == nil))
+				or t.mode == "skip"
+			then
+				plan[idx] = "skip"
 			else
-				plan[index] = "run"
-				properties = properties or test.prop ~= nil
-				if test.focused then focusedRan = true end
+				plan[idx], props, focused = "run", props or t.prop ~= nil, focused or t.focused
 			end
 		end
 	end
-	return plan, properties, focusedRan
+	return plan, props, focused
 end
 
-local function runOrder(opts: RunOptions, mutantRun: boolean): ({ number }, number?)
-	local tests = registry.state.tests
-	if opts.mutant ~= nil and opts.mutantTests ~= nil then
-		local allowed = opts.mutantTests[opts.mutant]
-		if allowed ~= nil then
-			local order: { number } = {}
-			local seen: { [number]: boolean } = {}
-			for _, index in allowed do
-				if tests[index] ~= nil and not seen[index] then
-					seen[index] = true
-					table.insert(order, index)
-				end
-			end
-			for index = 1, #tests do
-				if not seen[index] then table.insert(order, index) end
-			end
-			return order, nil
+local function shuffleScoped(tests: { Test }, seed: number): { number }
+	local root: any, state = { children = {}, map = {} }, registry.state
+	local function descend(cur: any, key: any): any
+		if cur.map[key] == nil then
+			local c = { children = {}, map = {} }
+			cur.map[key], cur.children[#cur.children + 1] = c, c
+		end
+		return cur.map[key]
+	end
+	for idx, t in tests do
+		local cur, fk = root, if t.side ~= nil then `{t.side}/{t.file}` else t.file
+		if state.fileHooks[fk] ~= nil then cur = descend(cur, fk) end
+		for _, s in t.scopes do
+			cur = descend(cur, s)
+		end
+		cur.children[#cur.children + 1] = { testIdx = idx }
+	end
+	local stream, out: { number } = rng.new(seed), {}
+	local function visit(node: any)
+		if node.testIdx ~= nil then
+			out[#out + 1] = node.testIdx
+			return
+		end
+		stream:shuffle(node.children)
+		for _, child in node.children do
+			visit(child)
 		end
 	end
-	local order: { number } = {}
-	if opts.failFast and mutantRun then
-		local slow: { number } = {}
-		for index, test in tests do
-			table.insert(if test.prop ~= nil then slow else order, index)
+	visit(root)
+	return out
+end
+
+local function runOrder(opts: RunOptions, mutRun: boolean): ({ number }, number?)
+	local tests = registry.state.tests
+	if opts.mutant ~= nil and opts.mutantTests ~= nil and opts.mutantTests[opts.mutant] ~= nil then
+		local order: { number }, seen: { [number]: boolean } = {}, {}
+		for _, idx in opts.mutantTests[opts.mutant] do
+			if tests[idx] ~= nil and not seen[idx] then
+				seen[idx], order[#order + 1] = true, idx
+			end
 		end
-		table.move(slow, 1, #slow, #order + 1, order)
+		for idx = 1, #tests do
+			if not seen[idx] then order[#order + 1] = idx end
+		end
 		return order, nil
 	end
-	for index = 1, #tests do
-		order[index] = index
-	end
-	local shuffleSeed: number? = nil
-	if opts.shuffle == true and not mutantRun and opts.mutants == nil then
-		shuffleSeed = if opts.seed ~= nil then opts.seed else os.time()
-		rng.new(shuffleSeed :: number):shuffle(order)
-	end
-	return order, shuffleSeed
-end
-
-local function listTests(plan: { string }, results: Results, emit: (string) -> ())
-	local listed = 0
-	for index, test in registry.state.tests do
-		if plan[index] ~= "out" and plan[index] ~= "ignore" then
-			emit(`[sert-list] {test.file}|{test.name}|{test.target}`)
-			listed += 1
+	if opts.failFast and mutRun then
+		local order: { number }, slow: { number } = {}, {}
+		for idx, t in tests do
+			local dst = if t.prop ~= nil then slow else order
+			dst[#dst + 1] = idx
 		end
+		return table.move(slow, 1, #slow, #order + 1, order), nil
 	end
-	emit(`[sert-list] end {listed}`)
-	results.skipped, results.total = listed, listed
-	emit(`[sert-done] {format.json(results)}`)
+	if opts.shuffle == true and not mutRun and opts.mutants == nil then
+		local s = opts.seed or os.time()
+		return shuffleScoped(tests, s), s
+	end
+	local order: { number } = table.create(#tests) :: any
+	for idx = 1, #tests do
+		order[idx] = idx
+	end
+	return order, nil
 end
 
 local function runBatch(batch: { number }, order: { number }, plan: { string }, opts: RunOptions, results: Results)
-	local tests = registry.state.tests
-	local globals = registry.globalChain()
-	local runnable: { number } = {}
-	local runnableSet: { [number]: boolean } = {}
-	local chainByIndex: { [number]: { Hooks } } = {}
-	for _, index in order do
-		if plan[index] == "run" then
-			table.insert(runnable, index)
-			runnableSet[index] = true
-			chainByIndex[index] = registry.chainOf(tests[index], globals)
+	local tests, globals = registry.state.tests, registry.globalChain()
+	local runnable: { number }, runSet: { [number]: boolean }, chainByIdx: { [number]: { Hooks } } = {}, {}, {}
+	for _, idx in order do
+		if plan[idx] == "run" then
+			runnable[#runnable + 1], runSet[idx], chainByIdx[idx] = idx, true, registry.chainOf(tests[idx], globals)
 		end
 	end
-	local mutantTests = opts.mutantTests
-	local hasUntraced = false
-	for _, id in batch do
-		if mutantTests == nil or mutantTests[id] == nil then
-			hasUntraced = true
-			break
-		end
-	end
-	local testMs: { [number]: number } = {}
-	local untracedSorted = false
+	local mTests, testMs: { [number]: number }, sorted = opts.mutantTests, {}, false
 	local verdicts, lastKiller: number?, fastKillers: { number } = {}, nil, {}
-	local inFast: { [number]: boolean } = {}
 	results.total = 0
-	for batchIdx, id in batch do
+	for bIdx, id in batch do
 		mutant.set(id)
-		local allowed = if mutantTests ~= nil then mutantTests[id] else nil
-		local sequence: { number }
-		if allowed ~= nil then
-			local allowedSet: { [number]: boolean } = {}
-			for _, idx in allowed do
-				if runnableSet[idx] then allowedSet[idx] = true end
+		local allowed = if mTests ~= nil then mTests[id] else nil
+		if allowed == nil and not sorted and bIdx > 1 and next(testMs) ~= nil then
+			table.sort(runnable, function(a, b) return (testMs[a] or math.huge) < (testMs[b] or math.huge) end)
+			sorted = true
+		end
+		local seq: { number }, added: { [number]: boolean } = {}, {}
+		local allowSet: { [number]: boolean }? = if allowed ~= nil then util.toSet(allowed) else nil
+		local function push(idx: number)
+			if runSet[idx] and (allowSet == nil or allowSet[idx]) and not added[idx] then
+				added[idx], seq[#seq + 1] = true, idx
 			end
-			sequence = table.create(#allowed) :: { number }
-			local added: { [number]: boolean } = {}
-			if lastKiller ~= nil and allowedSet[lastKiller] then
-				table.insert(sequence, lastKiller)
-				added[lastKiller] = true
-			end
-			for _, idx in fastKillers do
-				if allowedSet[idx] and not added[idx] then
-					table.insert(sequence, idx)
-					added[idx] = true
-				end
-			end
-			for _, idx in allowed do
-				if allowedSet[idx] and not added[idx] then
-					table.insert(sequence, idx)
-					added[idx] = true
-				end
-			end
-		else
-			if hasUntraced and not untracedSorted and batchIdx > 1 and next(testMs) ~= nil then
-				table.sort(
-					runnable,
-					function(a: number, b: number): boolean return (testMs[a] or math.huge) < (testMs[b] or math.huge) end
-				)
-				untracedSorted = true
-			end
-			sequence = table.create(#runnable) :: { number }
-			if lastKiller ~= nil then table.insert(sequence, lastKiller) end
-			for _, index in fastKillers do
-				if index ~= lastKiller then table.insert(sequence, index) end
-			end
-			for _, index in runnable do
-				if index ~= lastKiller and not inFast[index] then table.insert(sequence, index) end
-			end
+		end
+		if lastKiller ~= nil then push(lastKiller) end
+		for _, idx in fastKillers do
+			push(idx)
+		end
+		for _, idx in allowed or runnable do
+			push(idx)
 		end
 		local killed = false
-		local leftovers = execute(sequence, nil, opts, false, function(outcome: Outcome): boolean
+		local leftovers = execute(seq, nil, opts, false, function(o: Outcome): boolean
 			results.total += 1
-			if outcome.failure == nil then
-				results.passed += 1
-				testMs[outcome.index] = outcome.ms
+			if o.failure == nil then
+				results.passed, testMs[o.index] = results.passed + 1, o.ms
 				return false
 			end
-			results.failed += 1
-			killed, lastKiller = true, outcome.index
-			if outcome.ms <= 100 then
-				local existing = table.find(fastKillers, outcome.index)
-				if existing ~= nil then
-					table.remove(fastKillers, existing)
+			results.failed, killed, lastKiller = results.failed + 1, true, o.index
+			if o.ms <= 100 then
+				local ex = table.find(fastKillers, o.index)
+				if ex ~= nil then
+					table.remove(fastKillers, ex)
 				elseif #fastKillers >= 8 then
-					local evicted = table.remove(fastKillers)
-					if evicted ~= nil then inFast[evicted] = nil end
+					table.remove(fastKillers)
 				end
-				table.insert(fastKillers, 1, outcome.index)
-				inFast[outcome.index] = true
+				table.insert(fastKillers, 1, o.index)
 			end
 			return true
-		end, nil, chainByIndex)
+		end, nil, chainByIdx)
 		killed = killed or #leftovers > 0
-		table.insert(verdicts, { id = id, killed = killed })
+		verdicts[#verdicts + 1] = { id = id, killed = killed }
 		output.printFlush(`[sert-mutant] {id}={if killed then "KILLED" else "SURVIVED"}`)
 	end
 	results.mutants = verdicts
@@ -1036,383 +765,287 @@ local function runSelection(
 	plan: { string },
 	opts: RunOptions,
 	results: Results,
-	timings: { { name: string, file: string, ms: number } }?,
+	timings: { any }?,
 	out: (...any) -> (),
 	shout: (...any) -> (),
-	emitMarker: (string) -> ()
+	emit: (string) -> ()
 )
-	local function marker(test: Test, status: string, ms: number, failure: string?, outcome: Outcome?)
-		if opts.markers then
-			local payload: { [string]: any } = {
-				name = test.name,
-				file = test.file,
-				target = test.target,
-				status = status,
-				ms = ms,
-				err = failure,
-				error = failure,
-			}
-			if outcome ~= nil then
-				if outcome.flaky == true then
-					payload.flaky = true
-					payload.attempts = outcome.attempts
-					payload.firstError = outcome.firstFailure
-				end
-				if outcome.diff ~= nil then
-					payload.expected = outcome.diff.expected
-					payload.actual = outcome.diff.actual
+	local function marker(t: Test, status: string, ms: number, fail: string?, o: Outcome?)
+		if not opts.markers then return end
+		local p: { [string]: any } =
+			{ name = t.name, file = t.file, target = t.target, status = status, ms = ms, err = fail, error = fail }
+		if o ~= nil and o.flaky == true then
+			p.flaky, p.attempts, p.firstError = true, o.attempts, o.firstFailure
+		end
+		if o ~= nil and o.diff ~= nil then
+			p.expected, p.actual = o.diff.expected, o.diff.actual
+		end
+		emit(`[sert-test] {format.json(p)}`)
+	end
+	local seenZero: { [string]: boolean } = {}
+	local maxAtt = 1 + (if type(opts.retry) == "number" and opts.retry > 0 then math.floor(opts.retry) else 0)
+	local repeats, runCount = math.max(1, opts.repeatCount or 1), countStep(plan, "run")
+	if repeats > 1 then
+		results.total += runCount * (repeats - 1)
+	end
+	local function onPass(t: Test, step: string)
+		if step == "ignore" then return end
+		results.skipped += 1
+		if step ~= "skip" then return end
+		local reason = registry.skipReason(t)
+		if
+			reason ~= "explicit"
+			and not IS_ROBLOX
+			and opts.allTargets ~= true
+			and opts.targets == nil
+			and opts.exhaustive ~= true
+		then
+			results.skippedRoblox, results.skippedRtest = results.skippedRoblox + 1, results.skippedRtest + 1
+		end
+		local sbr: { [string]: number } = results.skippedByReason :: any
+		sbr[reason] += 1
+		if t.mode == "skip" and not opts.exhaustive then out(`🟡 {t.name}`) end
+		marker(t, "skip", 0)
+	end
+	for iter = 1, repeats do
+		local sfx, stopped = if repeats > 1 then ` (iter {iter}/{repeats})` else "", false
+		local leftovers, skippedStop = execute(order, plan, opts, iter == repeats, function(o: Outcome): boolean
+			local t, fail = o.test :: Test, o.failure :: string?
+			if timings ~= nil then timings[#timings + 1] = { name = t.name .. sfx, file = t.file, ms = o.ms } end
+			if o.zeroAssertion and not seenZero[t.name] then
+				seenZero[t.name], results.zeroAssertionTests[#results.zeroAssertionTests + 1] = true, t.name
+			end
+			if iter == 1 then
+				for _, taut in o.tautologies do
+					results.tautologies[#results.tautologies + 1] = taut
 				end
 			end
-			emitMarker(`[sert-test] {format.json(payload)}`)
-		end
-	end
-
-	local seenZeroAssertion: { [string]: boolean } = {}
-	local maxAttempts = 1 + (if type(opts.retry) == "number" and opts.retry > 0 then math.floor(opts.retry) else 0)
-	local repeats = math.max(1, opts.repeatCount or 1)
-	for iteration = 1, repeats do
-		local iterSuffix = if repeats > 1 then ` (iter {iteration}/{repeats})` else ""
-		local stoppedEarly = false
-		local leftovers = execute(
-			order,
-			plan,
-			opts,
-			iteration == repeats,
-			function(outcome: Outcome): boolean
-				local test, failure = outcome.test, outcome.failure
-				if timings ~= nil then
-					table.insert(timings, { name = test.name .. iterSuffix, file = test.file, ms = outcome.ms })
-				end
-				if outcome.zeroAssertion and not seenZeroAssertion[test.name] then
-					seenZeroAssertion[test.name] = true
-					table.insert(results.zeroAssertionTests, test.name)
-				end
-				if iteration == 1 and #outcome.tautologies > 0 then
-					for _, taut in outcome.tautologies do
-						table.insert(results.tautologies, taut)
+			if opts.traceMutants == true and o.traceCsv ~= nil then
+				output.print(`[sert-trace] {o.index}|{o.ms}|{o.traceCsv}|{t.file}|{t.name}`)
+			end
+			if fail == nil then
+				results.passed += 1
+				if o.flaky == true then
+					results.flaky, results.flakyTests[#results.flakyTests + 1] = results.flaky + 1, t.name
+					out(`⚠️ FLAKY {t.name}{sfx} · passed on attempt {o.attempts}/{maxAtt} · {o.ms} ms`)
+					marker(t, "flaky", o.ms, nil, o)
+				else
+					if not opts.compact then
+						out(`✅ {t.name}{sfx} · {o.ms} ms{if o.detail then " · " .. o.detail else ""}`)
 					end
-				end
-				if opts.traceMutants == true and outcome.traceCsv ~= nil then
-					output.print(`[sert-trace] {outcome.index}|{outcome.ms}|{outcome.traceCsv}|{test.file}|{test.name}`)
-				end
-				if failure ~= nil then
-					for key, seed in next, outcome.inlineSeeds do
-						results.seeds[key] = seed
-						emitMarker(`[sert-seed] {key}|{seed}`)
-					end
-				end
-				if failure == nil then
-					results.passed += 1
-					if outcome.flaky == true then
-						results.flaky += 1
-						table.insert(results.flakyTests, test.name)
-						out(
-							`⚠️ FLAKY {test.name}{iterSuffix} · passed on attempt {outcome.attempts}/{maxAttempts} · {outcome.ms} ms`
-						)
-						marker(test, "flaky", outcome.ms, nil, outcome)
-					else
-						if not opts.compact then
-							out(
-								`✅ {test.name}{iterSuffix} · {outcome.ms} ms{if outcome.detail
-									then " · " .. outcome.detail
-									else ""}`
-							)
-						end
-						marker(test, "pass", outcome.ms, nil, outcome)
-					end
-					return false
-				end
-				results.failed += 1
-				table.insert(results.failures, `{test.name}{iterSuffix}: {failure}`)
-				shout(`❌ {test.name}{iterSuffix} · {outcome.ms} ms\n   ⚠️ {failure}`)
-				if test.prop == nil then
-					local cmd = opts.command or "python3 tools/sert.py run"
-					out(string.format("     replay: %s --filter %q", cmd, test.name))
-				end
-				if outcome.seed ~= nil then
-					results.seeds[test.name] = outcome.seed
-					emitMarker(`[sert-seed] {test.name}|{outcome.seed}`)
-				end
-				marker(test, "fail", outcome.ms, failure, outcome)
-				if opts.failFast == true then
-					stoppedEarly = true
-					return true
+					marker(t, "pass", o.ms, nil, o)
 				end
 				return false
-			end,
-			if iteration == 1
-				then function(test: Test, step: string)
-					if step == "ignore" then return end
-					results.skipped += 1
-					if step == "skip" then
-						if test.target ~= "portable" and not IS_ROBLOX and opts.allTargets ~= true then
-							results.skippedRoblox += 1
-							results.skippedRtest += 1
-						end
-						local reason = registry.skipReason(test)
-						if reason == "explicit" then
-							results.skippedByReason.explicit += 1
-						elseif reason == "server" then
-							results.skippedByReason.server += 1
-						elseif reason == "client" then
-							results.skippedByReason.client += 1
-						else
-							results.skippedByReason.roblox += 1
-						end
-						if test.mode == "skip" and not opts.exhaustive then out(`🟡 {test.name}`) end
-						marker(test, "skip", 0)
-					end
-				end
-				else nil
-		)
-
-		for _, afterErr in leftovers do
-			results.failed += 1
-			table.insert(results.failures, afterErr)
-			shout(`❌ {afterErr}`)
+			end
+			for k, s in next, o.inlineSeeds do
+				results.seeds[k] = s
+				emit(`[sert-seed] {k}|{s}`)
+			end
+			results.failed, results.failures[#results.failures + 1] = results.failed + 1, `{t.name}{sfx}: {fail}`
+			shout(`❌ {t.name}{sfx} · {o.ms} ms\n   ⚠️ {fail}`)
+			if t.prop == nil then
+				out(string.format("     replay: %s --filter %q", opts.command or "python3 tools/sert.py run", t.name))
+			end
+			if o.seed ~= nil then
+				results.seeds[t.name] = o.seed
+				emit(`[sert-seed] {t.name}|{o.seed}`)
+			end
+			marker(t, "fail", o.ms, fail, o)
+			stopped = opts.failFast == true
+			return stopped
+		end, if iter == 1 then onPass else nil)
+		results.skipped += skippedStop
+		for _, err in leftovers do
+			results.failed, results.total, results.failures[#results.failures + 1] =
+				results.failed + 1, results.total + 1, err
+			shout(`❌ {err}`)
 		end
-		if stoppedEarly then break end
+		if stopped then
+			results.skipped += runCount * (repeats - iter)
+			break
+		end
 	end
 end
 
 local function percentile(sorted: { number }, p: number): number
 	local n = #sorted
-	if n == 0 then return 0 end
-	if n == 1 then return sorted[1] end
+	if n <= 1 then return sorted[1] or 0 end
 	local pos = 1 + (n - 1) * p
-	local lo = math.floor(pos)
-	local hi = math.ceil(pos)
-	local frac = pos - lo
-	return sorted[lo] + (sorted[hi] - sorted[lo]) * frac
+	local lo, hi = math.floor(pos), math.ceil(pos)
+	return sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo)
 end
 
 local function runBenchmarks(
 	opts: RunOptions,
-	matchesEntry: (name: string, file: string) -> boolean,
+	matches: (string, string) -> boolean,
 	results: Results,
 	out: (...any) -> (),
 	shout: (...any) -> ()
 )
-	local state = registry.state
-	local activeSide = state.side
-	local explicitTargets, hasExplicitTargets = targetSetOf(opts)
-	local timeout = resolveTimeout(opts)
-
-	for _, entry in state.benchmarks do
-		local unfocused = state.benchFocusing and not entry.focused
+	local state, timeout = registry.state, resolveTimeout(opts)
+	local expTargets, hasExp = targetSetOf(opts)
+	for _, e in state.benchmarks do
 		if
-			(activeSide ~= nil and entry.side ~= nil and entry.side ~= activeSide)
-			or (hasExplicitTargets and explicitTargets ~= nil and not explicitTargets[entry.target])
-			or unfocused
-			or not matchesEntry(entry.name, entry.file)
+			(state.side ~= nil and e.side ~= nil and e.side ~= state.side)
+			or (hasExp and expTargets ~= nil and not expTargets[e.target])
+			or (state.benchFocusing and not e.focused)
+			or not matches(e.name, e.file)
 		then
 			continue
 		end
-		local headlessSkip = not hasExplicitTargets
-			and not IS_ROBLOX
-			and opts.allTargets ~= true
-			and entry.target ~= "portable"
-		if entry.mode == "skip" or headlessSkip then
-			if entry.mode == "skip" then out(`🟡 bench · {entry.name}`) end
+		if
+			e.mode == "skip" or (not hasExp and not IS_ROBLOX and opts.allTargets ~= true and e.target ~= "portable")
+		then
+			if e.mode == "skip" then out(`🟡 bench · {e.name}`) end
 			continue
 		end
-
-		local bOpts = entry.options
-		local warmupCount = if bOpts ~= nil and bOpts.warmup ~= nil then bOpts.warmup else 2
-		local sampleCount = if bOpts ~= nil and bOpts.samples ~= nil then bOpts.samples else 11
-		local fixedIters: number? = if bOpts ~= nil then bOpts.iterations else nil
-		local bytesPerIter = if bOpts ~= nil and bOpts.bytes ~= nil then bOpts.bytes else 0
-
-		local runningTimer = false
-		local timerStart = 0
-		local elapsedSec = 0
-		local iterSamples: { number }? = nil
-		local iterChosen = 1
-		local iterAllocKb = 0
-		local iterCalled = false
-
-		local benchCtx: BenchContext = {
-			bytes = function(_self: BenchContext, n: number)
-				if type(n) == "number" and n >= 0 and n == n then bytesPerIter = n end
-			end,
-			stopTimer = function(_self: BenchContext)
-				if runningTimer then
-					elapsedSec += os.clock() - timerStart
-					runningTimer = false
+		local bo = e.options or {}
+		local warm, sCnt, fixed, bpi = bo.warmup or 2, bo.samples or 11, bo.iterations, bo.bytes or 0
+		local runT, tStart, elap, iSamp: { number }?, iCh, iAlc, iCalled = false, 0, 0, nil, 1, 0, false
+		local function measure(iters: number, body: () -> ()): { number }
+			local samp = table.create(sCnt, 0)
+			for s = 1, sCnt do
+				elap, runT, tStart = 0, true, os.clock()
+				body()
+				if runT then
+					elap, runT = elap + os.clock() - tStart, false
 				end
-			end,
-			startTimer = function(_self: BenchContext)
-				if not runningTimer then
-					timerStart = os.clock()
-					runningTimer = true
-				end
-			end,
-			iter = function(_self: BenchContext, loopBody: () -> ())
-				if type(loopBody) ~= "function" then error(`bench("{entry.name}"): b:iter expects a function`, 2) end
-				if iterCalled then error(`bench("{entry.name}"): b:iter can only be called once`, 2) end
-				iterCalled = true
-				for _ = 1, warmupCount do
-					loopBody()
-				end
-				local chosen = fixedIters
-				if chosen == nil then
-					local probe = 1
-					while probe < 100000 do
-						local t0 = os.clock()
-						for _ = 1, probe do
-							loopBody()
-						end
-						if os.clock() - t0 >= 0.002 then break end
-						probe *= 2
+				samp[s] = math.max(0, (elap / iters) * 1e9)
+			end
+			return samp
+		end
+		local function runLoop(loopFn: () -> ())
+			for _ = 1, warm do
+				loopFn()
+			end
+			local ch = fixed
+			if ch == nil then
+				local p = 1
+				while p < 100000 do
+					local t0 = os.clock()
+					for _ = 1, p do
+						loopFn()
 					end
-					chosen = probe
+					if os.clock() - t0 >= 0.002 then break end
+					p *= 2
 				end
-				local iters = math.max(1, math.floor(chosen :: number))
-				local samples = table.create(sampleCount, 0)
-				for s = 1, sampleCount do
-					elapsedSec = 0
-					runningTimer = true
-					timerStart = os.clock()
-					for _ = 1, iters do
-						loopBody()
-					end
-					if runningTimer then
-						elapsedSec += os.clock() - timerStart
-						runningTimer = false
-					end
-					samples[s] = math.max(0, (elapsedSec / iters) * 1e9)
+				ch = p
+			end
+			local iters = math.max(1, math.floor(ch :: number))
+			local samp = measure(iters, function()
+				for _ = 1, iters do
+					loopFn()
 				end
-				iterAllocKb = perf.allocs(loopBody, 0, math.min(iters, 64))
-				iterChosen = iters
-				iterSamples = samples
+			end)
+			iAlc, iCh, iSamp = perf.allocs(loopFn, 0, math.min(iters, 64)), iters, samp
+		end
+		local bCtx: BenchContext = {
+			bytes = function(_s, n)
+				if type(n) == "number" and n >= 0 and n == n then bpi = n end
+			end,
+			stopTimer = function(_s)
+				if runT then
+					elap, runT = elap + os.clock() - tStart, false
+				end
+			end,
+			startTimer = function(_s)
+				if not runT then
+					tStart, runT = os.clock(), true
+				end
+			end,
+			iter = function(_s, loopFn)
+				if type(loopFn) ~= "function" then error(`bench("{e.name}"): b:iter expects a function`, 2) end
+				if iCalled then error(`bench("{e.name}"): b:iter can only be called once`, 2) end
+				iCalled = true
+				runLoop(loopFn)
 			end,
 		}
-
-		local outerDeferred = state.deferred
-		local pendingDefer: { HookFn } = {}
-		state.deferred = pendingDefer
-		state.running = {
-			name = entry.name,
-			file = entry.file,
-			target = entry.target,
-			last = false,
-		}
-		local ok, err = invoke(function() entry.fn(benchCtx) end, entry.options and entry.options.timeout or timeout)
-		if ok and not iterCalled then
-			local samples = table.create(sampleCount, 0)
-			for s = 1, sampleCount do
-				elapsedSec = 0
-				runningTimer = true
-				timerStart = os.clock()
-				local sOk, sErr = invoke(
-					function() entry.fn(benchCtx) end,
-					entry.options and entry.options.timeout or timeout
-				)
-				if runningTimer then
-					elapsedSec += os.clock() - timerStart
-					runningTimer = false
-				end
-				if not sOk then
-					ok, err = false, sErr
-					break
-				end
-				samples[s] = math.max(0, elapsedSec * 1e9)
-			end
-			if ok then
-				iterAllocKb = perf.allocs(function() entry.fn(benchCtx) end, 0, math.min(sampleCount, 16))
-				iterSamples = samples
-			end
+		local outerDef, pending: { HookFn }, bTo = state.deferred, {}, bo.timeout or timeout
+		state.deferred, state.running = pending, { name = e.name, file = e.file, target = e.target, last = false }
+		local ok, err = invoke(function() e.fn(bCtx) end, bTo)
+		if ok and not iCalled then
+			ok, err = invoke(function()
+				runLoop(function() e.fn(bCtx) end)
+			end, bTo)
 		end
 		state.running = nil
-		local deferErr = drain(pendingDefer, timeout)
-		state.deferred = outerDeferred
-
-		if not ok or deferErr ~= nil then
-			local errMsg = appendError(if not ok then errorText(err) else nil, deferErr) or "benchmark failed"
-			results.failed += 1
-			table.insert(results.failures, `bench {entry.name}: {errMsg}`)
-			shout(`❌ bench · {entry.name}\n   ⚠️ {errMsg}`)
+		local dErr = drain(pending, timeout)
+		state.deferred = outerDef
+		if not ok or dErr ~= nil then
+			local msg = appendErr(if not ok then errorText(err) else nil, dErr) or "benchmark failed"
+			results.failed, results.total, results.failures[#results.failures + 1] =
+				results.failed + 1, results.total + 1, `bench {e.name}: {msg}`
+			shout(`❌ bench · {e.name}\n   ⚠️ {msg}`)
 			continue
 		end
-
-		local samples = iterSamples :: { number }
-		table.sort(samples)
-		local medianNs = percentile(samples, 0.5)
-		local iqrNs = math.max(0, percentile(samples, 0.75) - percentile(samples, 0.25))
-		local opsPerSec = if medianNs > 0 then 1e9 / medianNs else 0
-		local payload: { [string]: any } = {
-			name = entry.name,
-			file = entry.file,
-			iterations = iterChosen,
-			samples = #samples,
-			medianNs = medianNs,
-			iqrNs = iqrNs,
-			opsPerSec = opsPerSec,
-			allocKb = iterAllocKb,
-		}
-		if bytesPerIter > 0 then payload.bytes = bytesPerIter end
-		output.marker(`[sert-x:bench] {format.json(payload)}`)
+		local samp = iSamp :: { number }
+		table.sort(samp)
+		local med = percentile(samp, 0.5)
+		local iqr, ops = math.max(0, percentile(samp, 0.75) - percentile(samp, 0.25)), if med > 0 then 1e9 / med else 0
+		output.marker(`[sert-x:bench] {format.json({
+			name = e.name,
+			file = e.file,
+			iterations = iCh,
+			samples = #samp,
+			medianNs = med,
+			iqrNs = iqr,
+			opsPerSec = ops,
+			allocKb = iAlc,
+			bytes = if bpi > 0 then bpi else nil,
+		})}`)
 		out(
 			string.format(
 				"⚡ bench · %s · %d iters · %.1f ns/op · %.0f ops/s · %.3f KB/op",
-				entry.name,
-				iterChosen,
-				medianNs,
-				opsPerSec,
-				iterAllocKb
+				e.name :: string,
+				iCh,
+				med,
+				ops,
+				iAlc
 			)
 		)
 	end
 end
 
 function runner.holdLoaded(): (timeout: number?) -> string?
-	local state = registry.state
-	local held = state.loaded
-	state.loaded = {}
+	local held = registry.state.loaded
+	registry.state.loaded = {}
 	return function(timeout: number?): string? return drain(held, timeout or DEFAULT_TIMEOUT) end
 end
 
 local function filterHint(filter: string?, tests: { Test }): string
 	if type(filter) ~= "string" then return "" end
-	local lower = string.lower(filter)
-	local fileLike = string.find(filter, "|", 1, true) ~= nil or string.find(lower, ".spec", 1, true) ~= nil
-	if not fileLike then
-		local normalized = string.lower(registry.normalizeSpecFile(filter))
-		for _, test in tests do
-			if string.lower(test.file) == normalized then
-				fileLike = true
+	local fl = string.find(filter, "|", 1, true) ~= nil or string.find(string.lower(filter), ".spec", 1, true) ~= nil
+	if not fl then
+		local norm = string.lower(registry.normalizeSpecFile(filter))
+		for _, t in tests do
+			if string.lower(t.file) == norm then
+				fl = true
 				break
 			end
 		end
 	end
-	if not fileLike then return "" end
-	return " (note: --filter matches test names; use --file <Spec> to filter by spec file)"
+	return if fl then " (note: --filter matches test names; use --file <Spec> to filter by spec file)" else ""
 end
 
---- Runs registered tests under isolated per-call `RunOptions` and returns `Results`.
 function runner.run(options: RunOptions?): Results
 	local state = registry.state
 	if state.running ~= nil then error("sert.run: cannot invoke runner inside a running test", 2) end
-
-	local opts: RunOptions = if options ~= nil then table.clone(options) else {}
-	local tests = state.tests
-	local mutantRun, finish = enterMutant(opts)
+	local opts: RunOptions, tests = if options ~= nil then table.clone(options) else {}, state.tests
+	local mutRun, finish = enterMutant(opts)
 	parseFileFilter(opts)
-	local isQuiet = opts.quiet == true or opts.silent == true
-	local out: (...any) -> () = if isQuiet then function() end else output.print
-	local shout: (...any) -> () = if isQuiet then function() end else output.warn
-	local emitMarker: (string) -> () = if opts.silent == true
-		then function(_line: string) end
+	local isQuiet, noop: (...any) -> () = opts.quiet == true or opts.silent == true, function() end
+	local out: (...any) -> (), shout: (...any) -> () =
+		if isQuiet then noop else output.print, if isQuiet then noop else output.warn
+	local emit: (string) -> () = if opts.silent == true
+		then function() end
 		elseif opts.markers == true then output.marker
-		elseif not isQuiet then function(line: string) out(line) end
-		else function(_line: string) end
-
+		elseif not isQuiet then function(l: string) out(l) end
+		else function() end
 	local results: Results = {
 		passed = 0,
 		failed = 0,
 		flaky = 0,
 		flakyTests = format.array({}),
-		shuffleSeed = nil,
 		skipped = 0,
 		skippedRoblox = 0,
 		skippedRtest = 0,
@@ -1425,70 +1058,67 @@ function runner.run(options: RunOptions?): Results
 		failures = format.array({}),
 		seeds = {},
 	}
-
+	local function failSuite(msg: string)
+		results.failed, results.total, results.failures[#results.failures + 1] =
+			results.failed + 1, results.total + 1, msg
+		shout(`❌ {msg}`)
+	end
 	local function settle()
-		local deferErr = drain(registry.state.loaded, resolveTimeout(opts))
-		if deferErr ~= nil then
-			results.failed += 1
-			table.insert(results.failures, deferErr)
-			shout(`❌ {deferErr}`)
-		end
+		local dErr = drain(registry.state.loaded, resolveTimeout(opts))
+		if dErr ~= nil then failSuite(dErr) end
 		finish()
 	end
-
-	local function abort(message: string): Results
-		results.failed += 1
-		table.insert(results.failures, message)
-		shout(`❌ {message}`)
+	local function abort(msg: string): Results
+		failSuite(msg)
 		settle()
-		emitMarker(`[sert-done] {format.json(results)}`)
-		if opts.raise ~= false then error(message, 0) end
+		emit(`[sert-done] {format.json(results)}`)
+		if opts.raise ~= false then error(msg, 0) end
 		return results
 	end
-
-	local shard, selected, matchesEntry = selector(opts)
-	local plan, properties, focusedRan = planTests(opts, selected, shard)
-	if opts.mutant ~= nil and opts.mutantTests ~= nil then
-		local allowed = opts.mutantTests[opts.mutant]
-		if allowed ~= nil then
-			local allowedSet: { [number]: boolean } = {}
-			for _, idx in allowed do
-				allowedSet[idx] = true
-			end
-			for idx = 1, #plan do
-				if plan[idx] == "run" and not allowedSet[idx] then plan[idx] = "out" end
-			end
+	local shard, explicitSel, selected, matches = selector(opts)
+	local plan, props, focusedRan = planTests(opts, selected, shard)
+	if opts.mutant ~= nil and opts.mutantTests ~= nil and opts.mutantTests[opts.mutant] ~= nil then
+		local allowed = util.toSet(opts.mutantTests[opts.mutant])
+		for idx = 1, #plan do
+			if plan[idx] == "run" and not allowed[idx] then plan[idx] = "out" end
 		end
 	end
 	if opts.list then
-		listTests(plan, results, emitMarker)
+		local listed = 0
+		for i, t in tests do
+			if plan[i] ~= "out" and plan[i] ~= "ignore" then
+				listed += 1
+				emit(`[sert-list] {t.file}|{t.name}|{t.target}`)
+			end
+		end
+		results.skipped, results.total = listed, listed
+		emit(`[sert-list] end {listed}`)
+		emit(`[sert-done] {format.json(results)}`)
 		finish()
 		return results
 	end
-
 	local isSharded = (shard ~= nil and (shard.count or 1) > 1) or (opts :: any)._specSharded == true
-	local onlyBenchmarks = #tests == 0 and opts.bench == true and #state.benchmarks > 0
-	if #tests == 0 and not onlyBenchmarks then
+	local onlyBench = #tests == 0 and opts.bench == true and #state.benchmarks > 0
+	if #tests == 0 and not onlyBench then
 		if isSharded then
-			emitMarker(`[sert-done] {format.json(results)}`)
+			emit(`[sert-done] {format.json(results)}`)
 			finish()
 			return results
 		end
 		return abort("sert.run: no tests registered")
 	end
-
-	local order, shuffleSeed = runOrder(opts, mutantRun)
+	local order, shuffleSeed = runOrder(opts, mutRun)
 	results.shuffleSeed = shuffleSeed
-	local selection = selectionText(opts, shard, shuffleSeed)
-	local runtime = if IS_ROBLOX then "Roblox" else "Luau CLI"
-	local focusTag = if state.focusing or (opts.bench == true and state.benchFocusing) then " · FOCUS" else ""
-	out(`sert · {#tests} {if #tests == 1 then "test" else "tests"} · {runtime}{focusTag}{selection}`)
-
+	local sel = selectionText(opts, shard, shuffleSeed)
+	local fTag = if state.focusing or (opts.bench == true and state.benchFocusing) then " · FOCUS" else ""
+	out(
+		`sert · {#tests} {if #tests == 1 then "test" else "tests"} · {if IS_ROBLOX then "Roblox" else "Luau CLI"}{fTag}{sel}`
+	)
 	results.total -= countStep(plan, "ignore")
-	if properties and not opts.exhaustive then emitMarker(`[sert-seed] run {opts.seed or DEFAULT_SEED_BASE}`) end
-	if shuffleSeed ~= nil then emitMarker(`[sert-seed] shuffle {shuffleSeed}`) end
+	if props and not opts.exhaustive then emit(`[sert-seed] run {opts.seed or DEFAULT_SEED_BASE}`) end
+	if shuffleSeed ~= nil then emit(`[sert-seed] shuffle {shuffleSeed}`) end
 	if
-		not onlyBenchmarks
+		not onlyBench
 		and opts.requireTests
 		and not isSharded
 		and results.total > 0
@@ -1497,320 +1127,234 @@ function runner.run(options: RunOptions?): Results
 	then
 		results.skipped = results.total
 		local hint = filterHint(opts.filter or opts.grep or (if opts.greps ~= nil then opts.greps[1] else nil), tests)
-		return abort(`sert.run: requireTests: selection{selection} matched none of the {results.total} tests{hint}`)
+		return abort(`sert.run: requireTests: selection{sel} matched none of the {results.total} tests{hint}`)
 	end
-
 	state.options = opts
-	local startClock = os.clock()
+	local t0 = os.clock()
 	if opts.mutants ~= nil then
 		runBatch(opts.mutants, order, plan, opts, results)
-		results.clock = os.clock() - startClock
+		results.clock = os.clock() - t0
 		settle()
 		return results
 	end
-
-	local timings: { { name: string, file: string, ms: number } }? = if opts.slowest ~= nil
-			and opts.slowest > 0
-		then {}
-		else nil
-	if not onlyBenchmarks then runSelection(order, plan, opts, results, timings, out, shout, emitMarker) end
-	if opts.bench == true and #state.benchmarks > 0 then runBenchmarks(opts, matchesEntry, results, out, shout) end
-
-	-- Enforce CI `.focus` gate when any focused test ran (or unfiltered suite is focused) under CI without `allowFocused`.
-	local hasExplicitSel = opts.filter ~= nil
-		or opts.grep ~= nil
-		or (opts.greps ~= nil and #opts.greps > 0)
-		or (opts.filters ~= nil and #opts.filters > 0)
-		or opts.names ~= nil
-		or (opts.files ~= nil and #opts.files > 0)
-	if
-		(focusedRan or ((state.focusing or (opts.bench == true and state.benchFocusing)) and not hasExplicitSel))
-		and detectCi(opts)
-		and opts.allowFocused ~= true
-	then
-		local ciMsg = "focused test (.focus) ran while CI is enabled (pass --allow-focused to override)"
-		results.failed += 1
-		table.insert(results.failures, ciMsg)
-		shout(`❌ {ciMsg}`)
+	local timings: { any }? = if opts.slowest ~= nil and opts.slowest > 0 then {} else nil
+	if not onlyBench then runSelection(order, plan, opts, results, timings, out, shout, emit) end
+	if opts.bench == true and #state.benchmarks > 0 then runBenchmarks(opts, matches, results, out, shout) end
+	local anyFocus = focusedRan
+		or ((state.focusing or (opts.bench == true and state.benchFocusing)) and not explicitSel)
+	if anyFocus and detectCi(opts) and opts.allowFocused ~= true then
+		failSuite("focused test (.focus) ran while CI is enabled (pass --allow-focused to override)")
 	end
-
-	results.clock = os.clock() - startClock
+	results.clock = os.clock() - t0
 	settle()
-
 	if opts.slowest ~= nil and opts.slowest > 0 and timings ~= nil and #timings > 0 then
-		table.sort(
-			timings,
-			function(
-				a: { name: string, file: string, ms: number },
-				b: { name: string, file: string, ms: number }
-			): boolean
-				return a.ms > b.ms
-			end
-		)
+		table.sort(timings, function(a: any, b: any) return a.ms > b.ms end)
 		local take = math.min(#timings, opts.slowest)
 		out(`\nslowest {take} {if take == 1 then "test" else "tests"}:`)
 		for i = 1, take do
-			local item = timings[i]
-			out(`  {item.ms} ms · {item.name} ({item.file})`)
+			out(`  {timings[i].ms} ms · {timings[i].name} ({timings[i].file})`)
 		end
 	end
-
-	local unselected = countStep(plan, "out")
-	local notSelected = if unselected > 0 then ` · {unselected} not selected` else ""
+	local unsel = countStep(plan, "out")
+	local notSel = if unsel > 0 then ` · {unsel} not selected` else ""
 	local flakyNote = if results.flaky > 0 then ` ({results.flaky} flaky)` else ""
-	local robloxNote = if results.skippedRoblox > 0
+	local rbxNote = if results.skippedRoblox > 0
 		then ` ({results.skippedRoblox} roblox — run 'python3 tools/sert.py studio' to execute engine tests)`
 		else ""
 	out(
-		`\n{results.passed} passed{flakyNote} · {results.failed} failed · {results.skipped - unselected} skipped{robloxNote}{notSelected}`
-			.. ` · {math.round(results.clock * 1000)} ms`
+		`\n{results.passed} passed{flakyNote} · {results.failed} failed · {results.skipped - unsel} skipped{rbxNote}{notSel} · {math.round(
+			results.clock * 1000
+		)} ms`
 	)
 	if results.failed > 0 and shuffleSeed ~= nil then
-		local cmd = opts.command or "python3 tools/sert.py run"
-		out(`   shuffle seed: {shuffleSeed} (replay: {cmd} --shuffle --seed {shuffleSeed})`)
+		out(
+			`   shuffle seed: {shuffleSeed} (replay: {opts.command or "python3 tools/sert.py run"} --shuffle --seed {shuffleSeed})`
+		)
 	end
-	emitMarker(`[sert-done] {format.json(results)}`)
-
+	emit(`[sert-done] {format.json(results)}`)
 	if results.failed > 0 and opts.raise ~= false then error(`{results.failed} of {results.total} tests failed`, 0) end
 	return results
 end
 
-local KNOWN_FLAGS = "--filter, --grep/-g, --exclude, --file, --seed, --shuffle, --replay, --runs, --retry, --budget, "
-	.. "--test-timeout, --repeat, --slowest, --exhaustive, --list, --markers, --quiet, --silent, --compact, --ci, "
-	.. "--allow-focused, --all, --no-sweep, -x/--fail-fast, --mutant, --mutants, --trace-mutants, --shard, "
-	.. "--update-snapshots/-u, --strict-assertions, --bench"
-
-local NUMERIC_FLAGS: { [string]: string } = {
-	seed = "seed",
-	retry = "retry",
-	runs = "runs",
-	budget = "budget",
-	["test-timeout"] = "testTimeout",
-	["repeat"] = "repeatCount",
-	slowest = "slowest",
-}
-
-local SWITCH_FLAGS: { [string]: string } = {
-	list = "list",
-	shuffle = "shuffle",
-	exhaustive = "exhaustive",
-	markers = "markers",
-	quiet = "quiet",
-	silent = "quiet",
-	compact = "compact",
-	ci = "ci",
-	["allow-focused"] = "allowFocused",
-	all = "allTargets",
-	["update-snapshots"] = "updateSnapshots",
-	["strict-assertions"] = "strictAssertions",
-	["trace-mutants"] = "traceMutants",
-	bench = "bench",
-}
-
-local function failCli(message: string): never error(`sert.parseCliArgs: {message}`, 0) end
+local KNOWN_FLAGS =
+	"--filter, --grep/-g, --exclude, --file, --seed, --shuffle, --replay, --runs, --retry, --budget, --test-timeout, --repeat, --slowest, --exhaustive, --list, --markers, --quiet, --silent, --compact, --ci, --allow-focused, --all, --no-sweep, -x/--fail-fast, --mutant, --mutants, --trace-mutants, --shard, --update-snapshots/-u, --strict-assertions, --bench"
+local SHORT_FLAGS: { [string]: string } = { ["-x"] = "--fail-fast", ["-u"] = "--update-snapshots", ["-g"] = "--grep" }
+local NUM_FLAGS: { [string]: { string } }, SWITCH_FLAGS: { [string]: string } = {}, {}
+for _, p in
+	string.split(
+		"seed:seed:seed retry:retry:nnint runs:runs:posint budget:budget:pos test-timeout:testTimeout:pos repeat:repeatCount:posint slowest:slowest:posint",
+		" "
+	)
+do
+	local f, k, t = string.match(p, "^([^:]+):([^:]+):(.+)$")
+	if f ~= nil then NUM_FLAGS[f] = { k :: string, t :: string } end
+end
+for _, p in
+	string.split(
+		"list=list shuffle=shuffle exhaustive=exhaustive markers=markers quiet=quiet silent=quiet compact=compact ci=ci allow-focused=allowFocused all=allTargets update-snapshots=updateSnapshots strict-assertions=strictAssertions trace-mutants=traceMutants bench=bench",
+		" "
+	)
+do
+	local f, k = string.match(p, "^([^=]+)=(.+)$")
+	if f ~= nil then SWITCH_FLAGS[f] = k :: string end
+end
+local function failCli(msg: string): never error(`sert.parseCliArgs: {msg}`, 0) end
 
 local function parseMutantItems(ids: string, flag: string, rawVal: string): ({ number }, { [number]: { number } }?)
-	if
-		ids == ""
-		or string.sub(ids, 1, 1) == ","
-		or string.sub(ids, -1) == ","
-		or string.find(ids, ",,", 1, true) ~= nil
-	then
-		failCli(`--{flag} expects {if flag == "mutant" then "a mutant id" else "mutant ids"}, got "{rawVal}"`)
+	local exp = if flag == "mutant" then "a mutant id" else "mutant ids"
+	if ids == "" or string.find("," .. ids .. ",", ",,", 1, true) ~= nil then
+		failCli(`--{flag} expects {exp}, got "{rawVal}"`)
 	end
-	local list: { number } = {}
-	local testsMap: { [number]: { number } }? = nil
-	local pos = 1
-	while pos <= #ids do
-		local comma = string.find(ids, ",", pos, true)
-		local item = if comma ~= nil then string.sub(ids, pos, comma - 1) else string.sub(ids, pos)
-		pos = if comma ~= nil then comma + 1 else #ids + 1
+	local list: { number }, tMap: { [number]: { number } }? = {}, nil
+	for _, item in string.split(ids, ",") do
 		local idStr, tail = string.match(item, "^(%d+)(.*)$")
 		local idNum = if idStr ~= nil then tonumber(idStr) else nil
-		if idNum == nil or tail == nil then
-			failCli(`--{flag} expects {if flag == "mutant" then "a mutant id" else "mutant ids"}, got "{rawVal}"`)
-		end
-		table.insert(list, idNum :: number)
-		local tailStr = tail :: string
-		if tailStr ~= "" then
-			local idxBody = if string.sub(tailStr, 1, 1) == "@" then string.sub(tailStr, 2) else ""
+		if idNum == nil or tail == nil then failCli(`--{flag} expects {exp}, got "{rawVal}"`) end
+		list[#list + 1] = idNum :: number
+		if tail ~= "" then
+			local body = if string.sub(tail :: string, 1, 1) == "@" then string.sub(tail :: string, 2) else ""
 			if
-				idxBody == ""
-				or string.match(idxBody, "^[%d+]+$") == nil
-				or string.sub(idxBody, 1, 1) == "+"
-				or string.sub(idxBody, -1) == "+"
-				or string.find(idxBody, "++", 1, true) ~= nil
+				body == ""
+				or string.match(body, "^[%d+]+$") == nil
+				or string.find("+" .. body .. "+", "++", 1, true) ~= nil
 			then
 				failCli(`--{flag} expects valid @idx+idx test indices, got "{rawVal}"`)
 			end
-			if testsMap == nil then testsMap = {} end
-			local idxs: { number } = {}
-			for digits in string.gmatch(idxBody, "%d+") do
-				table.insert(idxs, tonumber(digits) :: number)
+			local m, idxs: { number } = tMap or {}, {}
+			tMap, m[idNum :: number] = m, idxs
+			for d in string.gmatch(body, "%d+") do
+				idxs[#idxs + 1] = tonumber(d) :: number
 			end
-			(testsMap :: { [number]: { number } })[idNum :: number] = idxs
 		end
 	end
 	if flag == "mutant" and #list ~= 1 then failCli(`--{flag} expects a mutant id, got "{rawVal}"`) end
-	return list, testsMap
+	return list, tMap
 end
 
---- Parses CLI arguments (`...` or `{ ... }`) into `RunOptions`.
 function runner.parseCliArgs(...: any): RunOptions
 	local first = select(1, ...)
 	local raw: { any } = if select("#", ...) == 1 and type(first) == "table" then first else { ... }
-	local opts: { [string]: any } = {}
-	local i = 1
-	if type(raw[1]) == "string" and not string.match(raw[1], "^[@%-]") and string.match(raw[1], "%.luau?$") ~= nil then
-		i = 2
-	end
-	local mutantFilter: string? = nil
-	local function setFilter(filter: string)
+	local opts: { [string]: any }, mutFilter: string? = {}, nil
+	local i = if type(raw[1]) == "string"
+			and not string.match(raw[1], "^[@%-]")
+			and string.match(raw[1], "%.luau?$") ~= nil
+		then 2
+		else 1
+	local function setFilter(f: string)
 		if opts.filter ~= nil then
-			failCli(`one filter only, got "{opts.filter}" and "{filter}" (quote a filter with spaces)`)
+			failCli(`one filter only, got "{opts.filter}" and "{f}" (quote a filter with spaces)`)
 		end
-		opts.filter = filter
+		opts.filter = f
 	end
-	local function appendMulti(singleKey: string, multiKey: string, val: string)
-		if opts[multiKey] ~= nil then
-			table.insert(opts[multiKey], val)
-		elseif opts[singleKey] == nil then
-			opts[singleKey] = val
+	local function addMulti(sk: string, mk: string, val: string)
+		if opts[mk] ~= nil then
+			opts[mk][#opts[mk] + 1] = val
+		elseif opts[sk] == nil then
+			opts[sk] = val
 		else
-			opts[multiKey] = { opts[singleKey], val }
-			opts[singleKey] = nil
+			opts[mk], opts[sk] = { opts[sk], val }, nil
 		end
 	end
 	while i <= #raw do
 		local arg = raw[i]
 		i += 1
-		if type(arg) ~= "string" then
-			continue
-		elseif arg == "-x" then
-			opts.failFast = true
-			continue
-		elseif arg == "-u" then
-			opts.updateSnapshots = true
-			continue
-		elseif arg == "-g" then
-			local nextArg = raw[i]
-			if type(nextArg) ~= "string" then failCli("-g expects a pattern value") end
-			i += 1
-			appendMulti("grep", "greps", nextArg)
-			continue
-		elseif string.sub(arg, 1, 1) ~= "-" then
+		if type(arg) ~= "string" then continue end
+		if arg == "-g" and type(raw[i]) ~= "string" then failCli("-g expects a pattern value") end
+		arg = SHORT_FLAGS[arg] or arg
+		if string.sub(arg, 1, 1) ~= "-" then
 			setFilter(arg)
 			continue
 		end
-		local flag, value = string.match(arg, "^%-%-([%w%-]+)=(.*)$")
-		if flag == nil then flag = string.match(arg, "^%-%-([%w%-]+)$") end
-		local function takeValue(): string
-			if value ~= nil then return value end
-			local nextArg = raw[i]
-			if type(nextArg) == "string" and (string.sub(nextArg, 1, 1) ~= "-" or string.match(nextArg, "^%-%d")) then
+		local flag, val = string.match(arg, "^%-%-([%w%-]+)=(.*)$")
+		flag = flag or string.match(arg, "^%-%-([%w%-]+)$")
+		local function take(): string
+			if val ~= nil then return val end
+			local nxt = raw[i]
+			if type(nxt) == "string" and (string.sub(nxt, 1, 1) ~= "-" or string.match(nxt, "^%-%d")) then
 				i += 1
-				return nextArg
+				return nxt
 			end
 			return failCli(`--{flag} expects a value`)
 		end
 		if flag == nil then
 			failCli(`unknown flag {arg} (known: {KNOWN_FLAGS})`)
 		elseif flag == "mutant" or flag == "mutants" then
-			local val = takeValue()
-			local ids, rest = string.match(val, "^([%d,@+]+):(.*)$")
-			ids = ids or val
-			local list, testsMap = parseMutantItems(ids :: string, flag, val)
-			if flag == "mutant" then
-				opts.mutant = list[1]
-			else
-				opts.mutants = list
-			end
-			if testsMap ~= nil then opts.mutantTests = testsMap end
-			if rest ~= nil and rest ~= "" then mutantFilter = rest end
-			opts.failFast = true
+			local v = take()
+			local ids, rest = string.match(v, "^([%d,@+]+):(.*)$")
+			local list, tMap = parseMutantItems((ids or v) :: string, flag, v)
+			opts[flag], opts.failFast = if flag == "mutant" then list[1] else list, true
+			if tMap ~= nil then opts.mutantTests = tMap end
+			if rest ~= nil and rest ~= "" then mutFilter = rest end
 		elseif flag == "fail-fast" then
-			if value ~= nil and value ~= "true" and value ~= "false" then
-				failCli(`--fail-fast expects true or false, got "{value}"`)
+			if val ~= nil and val ~= "true" and val ~= "false" then
+				failCli(`--fail-fast expects true or false, got "{val}"`)
 			end
-			opts.failFast = value ~= "false"
+			opts.failFast = val ~= "false"
 		elseif flag == "no-sweep" then
-			if value ~= nil then failCli(`--no-sweep takes no value, got "{value}"`) end
+			if val ~= nil then failCli(`--no-sweep takes no value, got "{val}"`) end
 			opts.sweep = false
 		elseif SWITCH_FLAGS[flag] ~= nil then
-			if value ~= nil then failCli(`--{flag} takes no value, got "{value}"`) end
+			if val ~= nil then failCli(`--{flag} takes no value, got "{val}"`) end
 			opts[SWITCH_FLAGS[flag]] = true
 			if flag == "silent" then opts.silent = true end
 		elseif flag == "filter" then
-			setFilter(takeValue())
+			setFilter(take())
 		elseif flag == "grep" then
-			appendMulti("grep", "greps", takeValue())
+			addMulti("grep", "greps", take())
 		elseif flag == "exclude" then
-			appendMulti("exclude", "excludes", takeValue())
+			addMulti("exclude", "excludes", take())
 		elseif flag == "file" then
 			opts.files = opts.files or {}
-			table.insert(opts.files, takeValue())
+			opts.files[#opts.files + 1] = take()
 		elseif flag == "replay" then
-			local val = takeValue()
-			local num = tonumber(val)
-			if num ~= nil and num == math.floor(num) and num >= 0 and math.abs(num) ~= math.huge then
-				opts.replay = num
-			else
-				opts.replay = val
-			end
+			local v = take()
+			local n = tonumber(v)
+			opts.replay = if n ~= nil and n == math.floor(n) and n >= 0 and math.abs(n) ~= math.huge then n else v
 		elseif flag == "shard" then
-			local val = takeValue()
-			local idxStr, cntStr = string.match(val, "^(%d+)/(%d+)$")
-			local idx, cnt = tonumber(idxStr), tonumber(cntStr)
+			local v = take()
+			local idx, cnt = tonumber(string.match(v, "^(%d+)/%d+$")), tonumber(string.match(v, "^%d+/(%d+)$"))
 			if idx == nil or cnt == nil or idx < 1 or cnt < 1 or idx > cnt then
-				failCli(`--shard expects INDEX/COUNT with 1 <= INDEX <= COUNT, got "{val}"`)
+				failCli(`--shard expects INDEX/COUNT with 1 <= INDEX <= COUNT, got "{v}"`)
 			end
-			opts.shard = {
-				name = `{idx}/{cnt}`,
-				index = idx,
-				count = cnt,
-				runLimit = 0,
-			}
-		elseif NUMERIC_FLAGS[flag] ~= nil then
-			local val = takeValue()
-			if flag == "seed" and val == "random" then
+			opts.shard = { name = `{idx}/{cnt}`, index = idx, count = cnt, runLimit = 0 }
+		elseif NUM_FLAGS[flag] ~= nil then
+			local spec, v = NUM_FLAGS[flag], take()
+			local key, kind = spec[1], spec[2]
+			if kind == "seed" and v == "random" then
 				opts.seed = os.time()
 			else
-				local number = tonumber(val)
-				if number == nil or number ~= number or math.abs(number) == math.huge then
-					failCli(`--{flag} expects a number{if flag == "seed" then ' or "random"' else ""}, got "{val}"`)
-				elseif
-					(flag == "runs" or flag == "repeat" or flag == "slowest")
-					and (number < 1 or number ~= math.floor(number))
-				then
-					failCli(`--{flag} expects a whole number from 1, got "{val}"`)
-				elseif flag == "retry" and (number < 0 or number ~= math.floor(number)) then
-					failCli(`--retry expects a non-negative integer, got "{val}"`)
-				elseif (flag == "budget" or flag == "test-timeout") and number <= 0 then
-					failCli(`--{flag} expects a number above 0, got "{val}"`)
+				local n = tonumber(v)
+				if n == nil or n ~= n or math.abs(n) == math.huge then
+					failCli(`--{flag} expects a number{if kind == "seed" then ' or "random"' else ""}, got "{v}"`)
+				elseif kind == "posint" and (n < 1 or n ~= math.floor(n)) then
+					failCli(`--{flag} expects a whole number from 1, got "{v}"`)
+				elseif kind == "nnint" and (n < 0 or n ~= math.floor(n)) then
+					failCli(`--retry expects a non-negative integer, got "{v}"`)
+				elseif kind == "pos" and n <= 0 then
+					failCli(`--{flag} expects a number above 0, got "{v}"`)
 				end
-				opts[NUMERIC_FLAGS[flag]] = number
-				if flag == "test-timeout" then opts.timeout = number end
+				opts[key] = n
+				if flag == "test-timeout" then opts.timeout = n end
 			end
 		else
 			failCli(`unknown flag --{flag} (known: {KNOWN_FLAGS})`)
 		end
 	end
-	if opts.filter == nil then opts.filter = mutantFilter end
+	if opts.filter == nil then opts.filter = mutFilter end
 	if opts.mutant ~= nil then
 		mutant.parsed = { id = opts.mutant, outer = mutant.get() or 0 }
 		mutant.set(opts.mutant)
 	elseif opts.traceMutants == true then
-		mutant.parsedTrace = {
-			outerSlotId = mutant._slot.id,
-			outerHits = mutant._slot.hits,
-			outerMutant = mutant.get(),
-			outerLoadHits = mutant.traceLoadHits,
-		}
-		local loadHits: { [number]: boolean } = {}
-		mutant.traceLoadHits = loadHits
-		mutant.setTrace(true, loadHits)
+		mutant.parsedTrace, mutant.traceLoadHits =
+			{
+				outerSlotId = mutant._slot.id,
+				outerHits = mutant._slot.hits,
+				outerMutant = mutant.get(),
+				outerLoadHits = mutant.traceLoadHits,
+			}, {}
+		mutant.setTrace(true, mutant.traceLoadHits)
 	end
-	return opts :: any
+	return opts :: RunOptions
 end
 
-return table.freeze(runner)
+return runner

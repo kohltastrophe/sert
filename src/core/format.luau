@@ -1,986 +1,711 @@
 --!strict
--- Value formatting (`repr`), structural diffing (`diff`), and JSON encoding/decoding (`json`, `jsonDecode`).
-
+-- Value formatting (`repr`), structural diffing (`diff`), line diffing (`lineDiff`), snapshots (`snapshot`), and JSON codec.
 local bytes = require("./bytes")
 local util = require("./util")
 
 local format = {}
-local BUFFER_BYTES = 32
+local BUFFER_BYTES, MAX_DIFF_LINES, MAX_DIFF_SCAN = 32, 8, 1000
 local KEY_RANK: { [string]: number } = { number = 1, string = 2 }
+local DEFAULT_LIMITS, DIFF_LIMITS = { depth = 3, items = 8 }, { depth = 5, items = 16 }
+local UNREADABLE = table.freeze({})
+local arrays: { [any]: boolean } = setmetatable({}, { __mode = "k" }) :: any
 
-local function safeTostring(value: any): (boolean, string)
-	local ok, text = pcall(tostring, value)
-	if ok and type(text) == "string" then return true, text end
-	return false, `<{util.typeof(value)}>`
+local function safeStr(v: any): (boolean, string)
+	local ok, t = pcall(tostring, v)
+	return ok and type(t) == "string", if ok and type(t) == "string" then t else `<{util.typeof(v)}>`
 end
+local function safeGet(o: any, k: any): (boolean, any)
+	return pcall(function() return o[k] end)
+end
+local function safeCall(o: any, m: string, ...: any): (boolean, any)
+	local a = table.pack(...)
+	return pcall(function() return o[m](o, table.unpack(a, 1, a.n)) end)
+end
+local function fmtNum(n: number): string
+	return if n ~= n then "nan" elseif n == 0 and 1 / n < 0 then "-0" else tostring(n)
+end
+local function isMatcher(v: any): boolean
+	if type(v) ~= "table" then return false end
+	local mt = getmetatable(v)
+	return type(mt) == "table" and rawget(mt, "__sertMatcher") == true
+end
+local function isRawDouble(k: string): boolean
+	return k == "Instance" or k == "EnumItem" or k == "Enum" or k == "userdata"
+end
+local function isIdent(k: any): boolean return type(k) == "string" and string.match(k, "^[_%a][_%w]*$") ~= nil end
+format.isIdent = isIdent
 
--- Sort numbers ascending (NaN last), then strings, then other keys by type and safe tostring.
 function format.keyBefore(a: any, b: any): boolean
-	local rankA, rankB = KEY_RANK[type(a)] or 3, KEY_RANK[type(b)] or 3
-	if rankA ~= rankB then return rankA < rankB end
-	if rankA == 1 then
-		local nanA, nanB = a ~= a, b ~= b
-		if nanA or nanB then return not nanA and nanB end
-		if a == b then
-			if a == 0 then return 1 / a < 1 / b end
-			return false
-		end
-		return a < b
-	elseif rankA == 2 then
-		return a < b
+	local rA, rB = KEY_RANK[type(a)] or 3, KEY_RANK[type(b)] or 3
+	if rA ~= rB then return rA < rB end
+	if rA == 1 then
+		local nA, nB = a ~= a, b ~= b
+		if nA or nB then return not nA and nB end
+		return if a == b then (a == 0 and 1 / a < 1 / b) else a < b
 	end
-	local _, strA = safeTostring(a)
-	local _, strB = safeTostring(b)
-	return `{type(a)}:{strA}` < `{type(b)}:{strB}`
+	return if rA == 2 then a < b else `{type(a)}:{select(2, safeStr(a))}` < `{type(b)}:{select(2, safeStr(b))}`
 end
-
 local keyBefore = format.keyBefore
-
--- Use `next` instead of generalized iteration so `__iter` metamethods cannot error or loop while formatting.
-function format.sortedKeys(value: { [any]: any }): { any }
+function format.sortedKeys(v: { [any]: any }): { any }
 	local keys = {}
-	for key in next, value do
-		table.insert(keys, key)
+	for k in next, v do
+		keys[#keys + 1] = k
 	end
 	table.sort(keys, keyBefore)
 	return keys
 end
-
+function format.mergedKeys(a: { [any]: any }, b: { [any]: any }): { any }
+	local keys, seen: { [any]: boolean } = {}, {}
+	for k in next, b do
+		seen[k], keys[#keys + 1] = true, k
+	end
+	for k in next, a do
+		if not seen[k] then keys[#keys + 1] = k end
+	end
+	table.sort(keys, keyBefore)
+	return keys
+end
 local sortedKeys = format.sortedKeys
 
-type Limits = { depth: number, items: number }
-local DEFAULT_LIMITS: Limits = { depth = 3, items = 8 }
-local DIFF_LIMITS: Limits = { depth = 5, items = 16 }
-
-local function isMatcherTable(value: any): boolean
-	if type(value) ~= "table" then return false end
-	local meta = getmetatable(value)
-	return type(meta) == "table" and rawget(meta, "__sertMatcher") == true
+local ESC: { [string]: string } =
+	{ ['"'] = '\\"', ["\\"] = "\\\\", ["\b"] = "\\b", ["\f"] = "\\f", ["\n"] = "\\n", ["\r"] = "\\r", ["\t"] = "\\t" }
+local UNESC: { [string]: string } =
+	{ ['"'] = '"', ["\\"] = "\\", ["/"] = "/", b = "\b", f = "\f", n = "\n", r = "\r", t = "\t" }
+local function quote(s: string): string
+	return '"'
+		.. string.gsub(s, '[%c"\\]', function(c) return ESC[c] or string.format("\\u%04x", string.byte(c)) end)
+		.. '"'
 end
 
 local function render(
-	value: any,
-	level: number,
-	limits: Limits,
+	v: any,
+	lvl: number,
+	lim: { depth: number, items: number },
 	focus: { any }?,
-	focusIndex: number,
-	ancestors: { [any]: boolean }
+	fIdx: number,
+	anc: { [any]: boolean }
 ): string
-	local valueType = type(value)
-	if valueType == "string" then
-		return string.format("%q", value)
-	elseif valueType == "number" then
-		if value ~= value then return "nan" end
-		if value == 0 and 1 / value < 0 then return "-0" end
-		return tostring(value)
-	elseif valueType == "buffer" then
-		local length = buffer.len(value)
-		local take = math.min(length, BUFFER_BYTES)
-		local parts = table.create(take)
-		for offset = 0, take - 1 do
-			parts[offset + 1] = string.format("%02x", buffer.readu8(value, offset))
+	local t = type(v)
+	if t == "string" then
+		return string.format("%q", v)
+	elseif t == "number" then
+		return fmtNum(v)
+	elseif t == "buffer" then
+		local len = buffer.len(v)
+		local take = math.min(len, BUFFER_BYTES)
+		local p = table.create(take)
+		for o = 0, take - 1 do
+			p[o + 1] = string.format("%02x", buffer.readu8(v, o))
 		end
-		local more = if length > BUFFER_BYTES then ` … {length - BUFFER_BYTES} more` else ""
-		return `buffer({length}){if length > 0 then " " else ""}{table.concat(parts, " ")}{more}`
-	elseif valueType == "vector" or valueType == "userdata" then
-		local kind = util.typeof(value)
-		local _, text = safeTostring(value)
-		return if kind == "Instance"
-				or kind == "EnumItem"
-				or kind == "Enum"
-				or kind == "userdata"
-			then text
-			else `{kind}({text})`
-	elseif valueType ~= "table" then
-		local _, text = safeTostring(value)
-		return text
+		return `buffer({len}){if len > 0 then " " else ""}{table.concat(p, " ")}{if len > BUFFER_BYTES
+			then ` … {len - BUFFER_BYTES} more`
+			else ""}`
+	elseif t == "vector" or t == "userdata" then
+		local k, _, txt = util.typeof(v), safeStr(v)
+		return if isRawDouble(k) then txt else `{k}({txt})`
+	elseif t ~= "table" then
+		return select(2, safeStr(v))
 	end
-
-	if isMatcherTable(value) then
-		local desc = rawget(value, "description")
-		if type(desc) == "string" then return desc end
-		local _, text = safeTostring(value)
-		return text
+	if isMatcher(v) then
+		local d = rawget(v, "description")
+		return if type(d) == "string" then d else select(2, safeStr(v))
 	end
-
-	local double = util.doubleTag(value)
-	if double ~= nil then
-		local ok, text = safeTostring(value)
-		if ok then
-			return if double == "Instance" or double == "EnumItem" or double == "Enum" then text else `{double}({text})`
-		end
-		return `<{double}>`
+	local dbl = util.doubleTag(v)
+	if dbl ~= nil then
+		local ok, txt = safeStr(v)
+		return if not ok then `<{dbl}>` elseif isRawDouble(dbl) then txt else `{dbl}({txt})`
 	end
-
-	local meta = getmetatable(value)
-	if type(meta) == "table" and rawget(meta, "__tostring") ~= nil then
-		local _, text = safeTostring(value)
-		return text
-	elseif meta ~= nil and type(meta) ~= "table" then
-		local ok, text = safeTostring(value)
-		if not ok or not string.match(text, "^table: 0x") then return text end
+	local mt = getmetatable(v)
+	if type(mt) == "table" and rawget(mt, "__tostring") ~= nil then
+		return select(2, safeStr(v))
+	elseif mt ~= nil and type(mt) ~= "table" then
+		local ok, txt = safeStr(v)
+		if not ok or not string.match(txt, "^table: 0x") then return txt end
 	end
-
-	-- Track active ancestor tables so cycles render `<cycle>` even along `format.diff` focus paths.
-	if ancestors[value] then return "<cycle>" end
-
-	local onPath = focus ~= nil and focus[focusIndex] ~= nil
-	if level > limits.depth and not onPath then return "{…}" end
-
-	ancestors[value] = true
-	local focusKey = if onPath then (focus :: { any })[focusIndex] else nil
-	local parts, count, elided, arrayIndex = {}, 0, false, 1
-	for _, key in sortedKeys(value) do
-		local isFocus = onPath and rawequal(key, focusKey)
-		if count >= limits.items and not isFocus then
+	if anc[v] then return "<cycle>" end
+	local onPath = focus ~= nil and focus[fIdx] ~= nil
+	if lvl > lim.depth and not onPath then return "{…}" end
+	anc[v] = true
+	local fKey, parts, count, elided, arrIdx = if onPath then (focus :: { any })[fIdx] else nil, {}, 0, false, 1
+	for _, k in sortedKeys(v) do
+		local isF = onPath and rawequal(k, fKey)
+		if count >= lim.items and not isF then
 			if not elided then
-				elided = true
-				table.insert(parts, "…")
+				elided, parts[#parts + 1] = true, "…"
 			end
 			continue
 		end
 		count += 1
-		local prefix: string
-		if key == arrayIndex and not elided then
-			arrayIndex += 1
-			prefix = ""
-		elseif type(key) == "string" and string.match(key, "^[_%a][_%w]*$") ~= nil then
-			prefix = `{key} = `
-		else
-			prefix = `[{render(key, level + 1, limits, nil, 1, ancestors)}] = `
+		local isArr = k == arrIdx and not elided
+		local pfx = if isArr then "" elseif isIdent(k) then `{k} = ` else `[{render(k, lvl + 1, lim, nil, 1, anc)}] = `
+		if isArr then
+			arrIdx += 1
 		end
-		local item = rawget(value, key)
-		local text = if isFocus
-			then render(item, level + 1, limits, focus, focusIndex + 1, ancestors)
-			else render(
-				item,
-				if onPath then math.min(level + 1, limits.depth) else level + 1,
-				limits,
-				nil,
-				1,
-				ancestors
-			)
-		table.insert(parts, prefix .. text)
+		local nl = if isF then lvl + 1 elseif onPath then math.min(lvl + 1, lim.depth) else lvl + 1
+		parts[#parts + 1] = pfx
+			.. render(rawget(v, k), nl, lim, if isF then focus else nil, if isF then fIdx + 1 else 1, anc)
 	end
-	ancestors[value] = nil
+	anc[v] = nil
 	return if #parts == 0 then "{}" else "{ " .. table.concat(parts, ", ") .. " }"
 end
 
---- Formats `value` as compact Luau syntax for failure messages and traces.
-function format.repr(value: any, maxDepth: number?): string
-	local limits: Limits = if maxDepth ~= nil
-		then { depth = maxDepth, items = DEFAULT_LIMITS.items }
-		else DEFAULT_LIMITS
-	return render(value, 1, limits, nil, 1, {})
+function format.repr(v: any, maxDepth: number?): string
+	return render(v, 1, if maxDepth ~= nil then { depth = maxDepth, items = 8 } else DEFAULT_LIMITS, nil, 1, {})
 end
-
-local function pathText(path: { any }): string
-	local parts = {}
-	for _, key in path do
-		table.insert(
-			parts,
-			if type(key) == "string" and string.match(key, "^[_%a][_%w]*$") ~= nil
-				then `.{key}`
-				else `[{render(key, 1, DEFAULT_LIMITS, nil, 1, {})}]`
-		)
-	end
-	return table.concat(parts)
-end
-
-local UNREADABLE = table.freeze({})
-
--- Reads `container[key]` without allowing strict `__index` tables or invalid userdata properties to crash diffing.
-local function safeReadField(container: any, key: any, raw: boolean): (boolean, any)
-	local kind = type(container)
-	if kind == "table" then
-		if isMatcherTable(container) then return false, nil end
-		local direct = rawget(container, key)
-		if raw or direct ~= nil or getmetatable(container) == nil then return true, direct end
-		local ok, value = pcall(function() return container[key] end)
-		return ok, if ok then value else nil
-	elseif not raw and kind == "userdata" then
-		local ok, value = pcall(function() return container[key] end)
-		return ok, if ok then value else nil
-	end
-	return false, nil
-end
+local function renderShort(v: any): string return render(v, 1, DEFAULT_LIMITS, nil, 1, {}) end
 
 function format.snapNum(n: number): string
-	if n ~= n then return "nan" end
-	if n == math.huge then
+	if n ~= n then
+		return "nan"
+	elseif n == math.huge then
 		return "inf"
 	elseif n == -math.huge then
 		return "-inf"
+	elseif n == 0 then
+		return "0"
+	elseif n % 1 == 0 and math.abs(n) < 1e15 then
+		return tostring(n)
 	end
-	if n == 0 then return "0" end
-	if n % 1 == 0 and math.abs(n) < 1e15 then return tostring(n) end
 	return string.format("%.6g", n)
 end
-
 local snapNum = format.snapNum
-
-local function signedDelta(delta: number): string
-	if delta ~= delta then return "nan" end
-	local s = snapNum(delta)
-	if delta > 0 and string.sub(s, 1, 1) ~= "+" then return "+" .. s end
-	return s
+local function signedDelta(d: number): string
+	if d ~= d then return "nan" end
+	local s = snapNum(d)
+	return if d > 0 and string.sub(s, 1, 1) ~= "+" then "+" .. s else s
 end
 
-local CFRAME_PART_NAMES = { "X", "Y", "Z", "R00", "R01", "R02", "R10", "R11", "R12", "R20", "R21", "R22" }
-
-function format.datatypeComponents(value: any): (string, { { any } }?)
-	local kind = util.typeof(value)
-	local v: any = value
-	if kind == "vector" then
-		return kind, { { "x", v.x }, { "y", v.y }, { "z", v.z } }
-	elseif kind == "Vector2" or kind == "Vector2int16" then
-		return kind, { { "X", v.X }, { "Y", v.Y } }
-	elseif kind == "Vector3" or kind == "Vector3int16" then
-		return kind, { { "X", v.X }, { "Y", v.Y }, { "Z", v.Z } }
-	elseif kind == "Color3" then
-		return kind, { { "R", v.R }, { "G", v.G }, { "B", v.B } }
-	elseif kind == "UDim" then
-		return kind, { { "Scale", v.Scale }, { "Offset", v.Offset } }
-	elseif kind == "UDim2" then
-		return kind,
-			{
-				{ "X.Scale", v.X.Scale },
-				{ "X.Offset", v.X.Offset },
-				{ "Y.Scale", v.Y.Scale },
-				{ "Y.Offset", v.Y.Offset },
-			}
-	elseif kind == "Rect" then
-		return kind,
-			{
-				{ "Min.X", v.Min.X },
-				{ "Min.Y", v.Min.Y },
-				{ "Max.X", v.Max.X },
-				{ "Max.Y", v.Max.Y },
-			}
-	elseif kind == "NumberRange" then
-		return kind, { { "Min", v.Min }, { "Max", v.Max } }
-	elseif kind == "CFrame" then
-		local okC, comps = pcall(function() return { v:GetComponents() } end)
-		if okC and type(comps) == "table" and #comps >= 12 then
-			local pairsOut: { { any } } = {}
-			for i = 1, 12 do
-				table.insert(pairsOut, { CFRAME_PART_NAMES[i], comps[i] })
-			end
-			return kind, pairsOut
+local function makeExt(names: { string }): (v: any) -> { { any } }
+	return function(v: any): { { any } }
+		local out: { { any } } = table.create(#names) :: any
+		for i, k in names do
+			out[i] = { k, v[k] }
 		end
+		return out
 	end
-	return kind, nil
 end
-
-local datatypeComponents = format.datatypeComponents
-
-local function datatypeDeltaNote(actual: any, expected: any): string?
-	local kindA, partsA = datatypeComponents(actual)
-	local kindB, partsB = datatypeComponents(expected)
-	if kindA ~= kindB or partsA == nil or partsB == nil then return nil end
-
-	if kindA == "CFrame" then
-		local cA, cB = partsA, partsB
-		local diffs: { string } = {}
-		for i = 1, 3 do
-			local vA, vB = cA[i][2] :: number, cB[i][2] :: number
-			local d = vA - vB
-			if d ~= 0 or (d ~= d and (vA == vA or vB == vB)) then table.insert(diffs, `{cA[i][1]}={signedDelta(d)}`) end
+local CFRAME_PARTS = string.split("X Y Z R00 R01 R02 R10 R11 R12 R20 R21 R22", " ")
+local EXT_XY, EXT_XYZ = makeExt({ "X", "Y" }), makeExt({ "X", "Y", "Z" })
+local COMP_EXTRACTORS: { [string]: (v: any) -> { { any } }? } = {
+	vector = makeExt({ "x", "y", "z" }),
+	Vector2 = EXT_XY,
+	Vector2int16 = EXT_XY,
+	Vector3 = EXT_XYZ,
+	Vector3int16 = EXT_XYZ,
+	Color3 = makeExt({ "R", "G", "B" }),
+	UDim = makeExt({ "Scale", "Offset" }),
+	NumberRange = makeExt({ "Min", "Max" }),
+	UDim2 = function(v)
+		return {
+			{ "X.Scale", v.X.Scale },
+			{ "X.Offset", v.X.Offset },
+			{ "Y.Scale", v.Y.Scale },
+			{ "Y.Offset", v.Y.Offset },
+		}
+	end,
+	Rect = function(v)
+		return { { "Min.X", v.Min.X }, { "Min.Y", v.Min.Y }, { "Max.X", v.Max.X }, { "Max.Y", v.Max.Y } }
+	end,
+	CFrame = function(v)
+		local ok, c = pcall(function() return { v:GetComponents() } end)
+		if not ok or type(c) ~= "table" or #c < 12 then return nil end
+		local out: { { any } } = table.create(12) :: any
+		for i = 1, 12 do
+			out[i] = { CFRAME_PARTS[i], c[i] }
 		end
-		local maxRotDelta = 0
-		local rotDiffer = false
-		for i = 4, 12 do
-			local d = math.abs((cA[i][2] :: number) - (cB[i][2] :: number))
-			if d ~= 0 then
-				rotDiffer = true
-				if d == d and d > maxRotDelta then maxRotDelta = d end
-			end
-		end
-		if rotDiffer then table.insert(diffs, `rot max Δ={snapNum(maxRotDelta)}`) end
-		if #diffs > 0 then return `Δ {table.concat(diffs, ", ")}` end
-		return nil
-	end
-
-	local diffs: { string } = {}
-	for i = 1, #partsA do
-		local name = partsA[i][1] :: string
-		local valA = partsA[i][2] :: number
-		local valB = partsB[i][2] :: number
-		local bothNan = valA ~= valA and valB ~= valB
-		if not bothNan and valA ~= valB then table.insert(diffs, `{name}={signedDelta(valA - valB)}`) end
-	end
-	if #diffs > 0 then return `Δ {table.concat(diffs, ", ")}` end
-	return nil
-end
-
-local INSTANCE_KEY_PROPS = {
-	"Name",
-	"Parent",
-	"Value",
-	"Visible",
-	"Text",
-	"Position",
-	"Size",
-	"Anchored",
-	"CanCollide",
-	"Transparency",
-	"Color",
-	"AbsolutePosition",
-	"AbsoluteSize",
+		return out
+	end,
 }
 
-local function instanceLabel(inst: any): (string, string)
-	local okCls, cls = pcall(function() return inst.ClassName end)
-	local clsName = if okCls and type(cls) == "string" then cls else "Instance"
-	local okFull, full = pcall(function() return inst:GetFullName() end)
-	if okFull and type(full) == "string" then return clsName, full end
-	local okNm, nm = pcall(function() return inst.Name end)
-	return clsName, if okNm and type(nm) == "string" then nm else "?"
+function format.datatypeComponents(v: any): (string, { { any } }?)
+	local k = util.typeof(v)
+	local ext = COMP_EXTRACTORS[k]
+	return k, if ext ~= nil then ext(v) else nil
 end
 
-local function renderShort(v: any): string return render(v, 1, DEFAULT_LIMITS, nil, 1, {}) end
-
-local function mergedStringKeys(a: { [any]: any }, b: { [any]: any }): { string }
-	local keys: { string } = {}
-	local seenK: { [string]: boolean } = {}
-	for _, tbl in { b, a } do
-		for k in next, tbl do
-			if type(k) == "string" and not seenK[k] then
-				seenK[k] = true
-				table.insert(keys, k)
+local function datatypeDelta(actual: any, expected: any): string?
+	local kA, pA = format.datatypeComponents(actual)
+	local kB, pB = format.datatypeComponents(expected)
+	if kA ~= kB or pA == nil or pB == nil then return nil end
+	local diffs: { string } = {}
+	for i = 1, if kA == "CFrame" then 3 else #pA do
+		local vA, vB = pA[i][2] :: number, pB[i][2] :: number
+		if not (vA ~= vA and vB ~= vB) and vA ~= vB then diffs[#diffs + 1] = `{pA[i][1]}={signedDelta(vA - vB)}` end
+	end
+	if kA == "CFrame" then
+		local maxR, rotD = 0, false
+		for i = 4, 12 do
+			local d = math.abs((pA[i][2] :: number) - (pB[i][2] :: number))
+			if d ~= 0 then
+				rotD, maxR = true, if d == d and d > maxR then d else maxR
 			end
 		end
+		if rotD then diffs[#diffs + 1] = `rot max Δ={snapNum(maxR)}` end
 	end
-	table.sort(keys)
-	return keys
+	return if #diffs > 0 then `Δ {table.concat(diffs, ", ")}` else nil
 end
 
-local function instanceDiffNote(actual: any, expected: any): string?
+local INST_PROPS = string.split(
+	"Name Parent Value Visible Text Position Size Anchored CanCollide Transparency Color AbsolutePosition AbsoluteSize",
+	" "
+)
+local function instLabel(inst: any): (string, string)
+	local okC, cls = safeGet(inst, "ClassName")
+	local okF, full = safeCall(inst, "GetFullName")
+	local cName = if okC and type(cls) == "string" then cls else "Instance"
+	if okF and type(full) == "string" then return cName, full end
+	local okN, nm = safeGet(inst, "Name")
+	return cName, if okN and type(nm) == "string" then nm else "?"
+end
+
+local function instDiff(actual: any, expected: any): string?
 	if util.typeof(actual) ~= "Instance" or util.typeof(expected) ~= "Instance" or actual == expected then
 		return nil
 	end
-	local expCls, expFull = instanceLabel(expected)
-	local actCls, actFull = instanceLabel(actual)
-	local header = string.format("expected %s %q, got %s %q", expCls, expFull, actCls, actFull)
-
-	local diffs: { string } = {}
-	if expCls == actCls then
-		for _, propName in INSTANCE_KEY_PROPS do
+	local eCls, eFull = instLabel(expected)
+	local aCls, aFull = instLabel(actual)
+	local hdr, diffs: { string } = string.format("expected %s %q, got %s %q", eCls, eFull, aCls, aFull), {}
+	if eCls == aCls then
+		for _, prop in INST_PROPS do
 			if #diffs >= 6 then break end
-			local okA, vA = pcall(function() return actual[propName] end)
-			local okB, vB = pcall(function() return expected[propName] end)
+			local okA, vA = safeGet(actual, prop)
+			local okB, vB = safeGet(expected, prop)
 			if okA and okB and vA ~= vB then
-				if propName == "Parent" then
-					local pAStr = if vA == nil then "nil" else select(2, instanceLabel(vA))
-					local pBStr = if vB == nil then "nil" else select(2, instanceLabel(vB))
-					table.insert(diffs, `Parent: {pBStr} -> {pAStr}`)
-				else
-					table.insert(diffs, `{propName}: {renderShort(vB)} -> {renderShort(vA)}`)
-				end
+				diffs[#diffs + 1] = if prop == "Parent"
+					then `Parent: {if vB == nil then "nil" else select(2, instLabel(vB))} -> {if vA == nil
+						then "nil"
+						else select(2, instLabel(vA))}`
+					else `{prop}: {renderShort(vB)} -> {renderShort(vA)}`
 			end
 		end
-
 		if #diffs < 6 then
-			local okAA, attrsA = pcall(function() return actual:GetAttributes() end)
-			local okAB, attrsB = pcall(function() return expected:GetAttributes() end)
-			if okAA and okAB and type(attrsA) == "table" and type(attrsB) == "table" then
-				for _, k in mergedStringKeys(attrsA :: { [any]: any }, attrsB :: { [any]: any }) do
+			local okAA, aA = safeCall(actual, "GetAttributes")
+			local okAB, aB = safeCall(expected, "GetAttributes")
+			if okAA and okAB and type(aA) == "table" and type(aB) == "table" then
+				for _, k in format.mergedKeys(aA, aB) do
 					if #diffs >= 6 then break end
-					local vA, vB = (attrsA :: any)[k], (attrsB :: any)[k]
-					if vA ~= vB then table.insert(diffs, `attr[{k}]: {renderShort(vB)} -> {renderShort(vA)}`) end
+					if type(k) == "string" and aA[k] ~= aB[k] then
+						diffs[#diffs + 1] = `attr[{k}]: {renderShort(aB[k])} -> {renderShort(aA[k])}`
+					end
 				end
 			end
 		end
-
 		if #diffs < 6 then
-			local okTA, tagsA = pcall(function() return actual:GetTags() end)
-			local okTB, tagsB = pcall(function() return expected:GetTags() end)
-			if okTA and okTB and type(tagsA) == "table" and type(tagsB) == "table" then
-				local sA = table.concat(tagsA :: { string }, ",")
-				local sB = table.concat(tagsB :: { string }, ",")
-				if sA ~= sB then table.insert(diffs, `tags: [{sB}] -> [{sA}]`) end
+			local okTA, tA = safeCall(actual, "GetTags")
+			local okTB, tB = safeCall(expected, "GetTags")
+			if okTA and okTB and type(tA) == "table" and type(tB) == "table" then
+				local sA, sB = table.concat(tA, ","), table.concat(tB, ",")
+				if sA ~= sB then diffs[#diffs + 1] = `tags: [{sB}] -> [{sA}]` end
 			end
 		end
-
 		if #diffs < 6 then
-			local okCA, chA = pcall(function() return #actual:GetChildren() end)
-			local okCB, chB = pcall(function() return #expected:GetChildren() end)
-			if okCA and okCB and chA ~= chB then table.insert(diffs, `children: {chB} -> {chA}`) end
+			local okCA, cA = safeCall(actual, "GetChildren")
+			local okCB, cB = safeCall(expected, "GetChildren")
+			if okCA and okCB and type(cA) == "table" and type(cB) == "table" and #cA ~= #cB then
+				diffs[#diffs + 1] = `children: {#cB} -> {#cA}`
+			end
 		end
 	end
-
-	if #diffs > 0 then return `{header}; {table.concat(diffs, ", ")}` end
-	return header
+	return if #diffs > 0 then `{hdr}; {table.concat(diffs, ", ")}` else hdr
 end
 
-local function splitLines(text: string): { string }
-	local lines: { string } = {}
-	local pos = 1
-	while true do
-		local nl = string.find(text, "\n", pos, true)
-		if nl == nil then
-			table.insert(lines, string.sub(text, pos))
-			break
-		end
-		table.insert(lines, string.sub(text, pos, nl - 1))
-		pos = nl + 1
-	end
-	return lines
-end
-
-local function diffMultilineStrings(actualStr: string, expectedStr: string): (number, number, string)
-	local expLines = splitLines(expectedStr)
-	local actLines = splitLines(actualStr)
-
-	local crlfOnly = #expLines == #actLines
-	if crlfOnly then
-		for i = 1, #expLines do
-			if (string.gsub(expLines[i], "\r$", "")) ~= (string.gsub(actLines[i], "\r$", "")) then
-				crlfOnly = false
+local function diffLinesCore(expStr: string, actStr: string, withHdr: boolean): (number, number, string)
+	local eL, aL = string.split(expStr, "\n"), string.split(actStr, "\n")
+	local n, m = #eL, #aL
+	if withHdr and n == m then
+		local crlf = true
+		for i = 1, n do
+			if (string.gsub(eL[i], "\r$", "")) ~= (string.gsub(aL[i], "\r$", "")) then
+				crlf = false
 				break
 			end
 		end
+		if crlf then return n, m, "  line endings differ (\\r\\n vs \\n)" end
 	end
-	if crlfOnly then return #expLines, #actLines, "  line endings differ (\\r\\n vs \\n)" end
-
-	type OpLine = { tag: string, text: string }
-	local ops: { OpLine } = {}
-	local n, m = #expLines, #actLines
+	local ops: { { string } } = {}
 	if n * m <= 40000 then
 		local dp: { { number } } = table.create(n + 1) :: any
 		for i = 1, n + 1 do
 			dp[i] = table.create(m + 1, 0)
 		end
 		for i = n, 1, -1 do
-			local row = dp[i]
-			local nextRow = dp[i + 1]
-			local eLine = expLines[i]
+			local row, nxt, el = dp[i], dp[i + 1], eL[i]
 			for j = m, 1, -1 do
-				if eLine == actLines[j] then
-					row[j] = nextRow[j + 1] + 1
-				else
-					local a, b = nextRow[j], row[j + 1]
-					row[j] = if a >= b then a else b
-				end
+				row[j] = if el == aL[j] then nxt[j + 1] + 1 else math.max(nxt[j], row[j + 1])
 			end
 		end
 		local i, j = 1, 1
-		while i <= n and j <= m do
-			if expLines[i] == actLines[j] then
-				table.insert(ops, { tag = " ", text = expLines[i] })
-				i += 1
-				j += 1
-			elseif dp[i + 1][j] >= dp[i][j + 1] then
-				table.insert(ops, { tag = "-", text = expLines[i] })
-				i += 1
+		while i <= n or j <= m do
+			if i <= n and j <= m and eL[i] == aL[j] then
+				ops[#ops + 1], i, j = { " ", eL[i] }, i + 1, j + 1
+			elseif i <= n and (j > m or dp[i + 1][j] >= dp[i][j + 1]) then
+				ops[#ops + 1], i = { "-", eL[i] }, i + 1
 			else
-				table.insert(ops, { tag = "+", text = actLines[j] })
-				j += 1
+				ops[#ops + 1], j = { "+", aL[j] }, j + 1
 			end
-		end
-		while i <= n do
-			table.insert(ops, { tag = "-", text = expLines[i] })
-			i += 1
-		end
-		while j <= m do
-			table.insert(ops, { tag = "+", text = actLines[j] })
-			j += 1
 		end
 	else
-		local maxLen = math.max(n, m)
-		for idx = 1, maxLen do
-			local eLine, aLine = expLines[idx], actLines[idx]
-			if eLine == aLine then
-				table.insert(ops, { tag = " ", text = eLine })
+		for idx = 1, math.max(n, m) do
+			local e, a = eL[idx], aL[idx]
+			if e == a then
+				ops[#ops + 1] = { " ", e }
 			else
-				if eLine ~= nil then table.insert(ops, { tag = "-", text = eLine }) end
-				if aLine ~= nil then table.insert(ops, { tag = "+", text = aLine }) end
+				if e ~= nil then ops[#ops + 1] = { "-", e } end
+				if a ~= nil then ops[#ops + 1] = { "+", a } end
 			end
 		end
 	end
-
 	local keep: { [number]: boolean } = {}
 	for idx, op in ops do
-		if op.tag ~= " " then
-			keep[idx] = true
-			if idx > 1 then keep[idx - 1] = true end
-			if idx < #ops then keep[idx + 1] = true end
+		if op[1] ~= " " then
+			keep[idx], keep[idx - 1], keep[idx + 1] = true, idx > 1 or keep[idx - 1], idx < #ops or keep[idx + 1]
 		end
 	end
-
-	local out: { string } = { "  --- expected", "  +++ actual" }
-	local MAX_LINES = 24
-	local emitted = 0
-	local remaining = 0
-	local lastKept = 0
+	local out: { string }, emitted, rem, lastK = if withHdr then { "  --- expected", "  +++ actual" } else {}, 0, 0, 0
+	local sepLine = if withHdr then "  @@ … @@" else "@@ … @@"
+	local function push(line: string)
+		if emitted < 24 then
+			out[#out + 1], emitted = line, emitted + 1
+		else
+			rem += 1
+		end
+	end
 	for idx, op in ops do
 		if keep[idx] then
-			if lastKept > 0 and idx > lastKept + 1 then
-				if emitted < MAX_LINES then
-					table.insert(out, "  @@ … @@")
-					emitted += 1
-				else
-					remaining += 1
-				end
-			end
-			lastKept = idx
-			if emitted < MAX_LINES then
-				local prefix = if op.tag == " " then "   " else ` {op.tag} `
-				table.insert(out, `{prefix}{op.text}`)
-				emitted += 1
-			else
-				remaining += 1
-			end
+			if lastK > 0 and idx > lastK + 1 then push(sepLine) end
+			lastK = idx
+			local pfx = if withHdr
+				then (if op[1] == " " then "   " else ` {op[1]} `)
+				else (if op[1] == " " then "  " else `{op[1]} `)
+			push(`{pfx}{op[2]}`)
 		end
 	end
-	if remaining > 0 then table.insert(out, `  … (+{remaining} more diff lines)`) end
+	if rem > 0 then out[#out + 1] = if withHdr then `  … (+{rem} more diff lines)` else `… and {rem} more lines` end
 	return n, m, table.concat(out, "\n")
 end
 
-local MAX_DIFF_LINES = 8
-local MAX_DIFF_SCAN = 1000
-
-type DiffLeaf = {
-	path: { any },
-	note: string?,
-}
-
-type DiffCollectState = {
-	diffs: { DiffLeaf },
-	total: number,
-	visiting: { [any]: { [any]: boolean } },
-	equalCache: { [any]: { [any]: boolean } },
-}
-
-local function recordDiff(state: DiffCollectState, path: { any }, note: string?)
-	state.total += 1
-	if #state.diffs < MAX_DIFF_LINES then table.insert(state.diffs, { path = table.clone(path), note = note }) end
+function format.lineDiff(expText: string, actText: string): string
+	return (select(3, diffLinesCore(expText, actText, false)))
 end
 
--- Collects up to `MAX_DIFF_LINES` leaf differences between `a` and `b`, counting additional differences up to `MAX_DIFF_SCAN`.
-local function collectDifferences(a: any, b: any, path: { any }, state: DiffCollectState, raw: boolean)
-	if state.total >= MAX_DIFF_SCAN then return end
+local function safeReadField(c: any, k: any, raw: boolean): (boolean, any)
+	local t = type(c)
+	if t == "table" then
+		if isMatcher(c) then return false, nil end
+		local d = rawget(c, k)
+		if raw or d ~= nil or getmetatable(c) == nil then return true, d end
+		local ok, v = safeGet(c, k)
+		return ok, if ok then v else nil
+	elseif not raw and t == "userdata" then
+		local ok, v = safeGet(c, k)
+		return ok, if ok then v else nil
+	end
+	return false, nil
+end
 
-	if not raw and isMatcherTable(b) then
-		local checkFn = rawget(b, "check")
-		if type(checkFn) == "function" then
-			local fn = checkFn :: (any, { any }) -> (boolean, { any }?, string?)
-			local pass, subPath, reason = fn(a, path)
-			if not pass then recordDiff(state, subPath or path, reason) end
+local function collectDiffs(a: any, b: any, path: { any }, st: any, raw: boolean)
+	if st.total >= MAX_DIFF_SCAN then return end
+	local function rec(p: { any }, note: string?)
+		st.total += 1
+		if #st.diffs < MAX_DIFF_LINES then st.diffs[#st.diffs + 1] = { path = table.clone(p), note = note } end
+	end
+	if not raw and isMatcher(b) then
+		local check = rawget(b, "check")
+		if type(check) == "function" then
+			local ok, sp, why = (check :: any)(a, path)
+			if not ok then rec(sp or path, why) end
 			return
 		end
 	end
-
-	local typeA, typeB = type(a), type(b)
-	if typeA ~= typeB then
-		recordDiff(state, path, nil)
-		return
-	end
-	if typeA == "number" then
+	local tA = type(a)
+	if tA ~= type(b) then return rec(path, nil) end
+	if tA == "number" then
 		if a ~= a and b ~= b then return end
 		if a ~= b then
-			recordDiff(state, path, nil)
-			return
+			rec(path, nil)
+		elseif raw and a == 0 and 1 / a ~= 1 / b then
+			rec(path, "signed zero mismatch (-0.0 vs +0.0)")
 		end
-		if raw and a == 0 and 1 / a ~= 1 / b then recordDiff(state, path, "signed zero mismatch (-0.0 vs +0.0)") end
 		return
-	elseif typeA == "vector" then
-		if raw then
-			local va: any, vb: any = a, b
-			local eqX = (va.x == vb.x and (va.x ~= 0 or 1 / va.x == 1 / vb.x)) or (va.x ~= va.x and vb.x ~= vb.x)
-			local eqY = (va.y == vb.y and (va.y ~= 0 or 1 / va.y == 1 / vb.y)) or (va.y ~= va.y and vb.y ~= vb.y)
-			local eqZ = (va.z == vb.z and (va.z ~= 0 or 1 / va.z == 1 / vb.z)) or (va.z ~= va.z and vb.z ~= vb.z)
-			if not (eqX and eqY and eqZ) then recordDiff(state, path, datatypeDeltaNote(a, b)) end
-			return
-		end
-		if a ~= b then recordDiff(state, path, datatypeDeltaNote(a, b)) end
+	elseif tA == "vector" then
+		if not util.equal(a, b, raw) then rec(path, datatypeDelta(a, b)) end
 		return
 	end
-
 	if if raw then rawequal(a, b) else a == b then return end
-
-	if typeA == "buffer" then
-		if not bytes.equal(a, b) then recordDiff(state, path, bytes.diff(a, b)) end
+	if tA == "buffer" then
+		if not bytes.equal(a, b) then rec(path, bytes.diff(a, b)) end
 		return
-	elseif typeA ~= "table" then
-		if not (raw and a == b) then
-			local note = instanceDiffNote(a, b) or datatypeDeltaNote(a, b)
-			recordDiff(state, path, note)
-		end
+	elseif tA ~= "table" then
+		if not (raw and a == b) then rec(path, instDiff(a, b) or datatypeDelta(a, b)) end
 		return
 	end
-
 	if not raw and (getmetatable(a) ~= nil or getmetatable(b) ~= nil) then
-		if util.doubleTag(a) ~= nil or util.doubleTag(b) ~= nil then
-			local note = instanceDiffNote(a, b) or datatypeDeltaNote(a, b)
-			recordDiff(state, path, note)
-		else
-			recordDiff(
-				state,
-				path,
-				"tables with metatables compare by identity or __eq; use sert.exact(expected) to compare raw fields"
-			)
-		end
-		return
+		return rec(
+			path,
+			if util.doubleTag(a) ~= nil or util.doubleTag(b) ~= nil
+				then instDiff(a, b) or datatypeDelta(a, b)
+				else "tables with metatables compare by identity or __eq; use sert.exact(expected) to compare raw fields"
+		)
 	end
-
-	local visitingA = state.visiting[a]
-	if visitingA ~= nil and visitingA[b] then return end
-	local cachedA = state.equalCache[a]
-	if cachedA ~= nil and cachedA[b] then return end
-
-	if visitingA == nil then
-		visitingA = {}
-		state.visiting[a] = visitingA
+	local vA, cA = st.visiting[a], st.equalCache[a]
+	if (vA ~= nil and vA[b]) or (cA ~= nil and cA[b]) then return end
+	vA = vA or {}
+	st.visiting[a], vA[b] = vA, true
+	local before = st.total
+	for _, k in format.mergedKeys(a, b) do
+		if st.total >= MAX_DIFF_SCAN then break end
+		path[#path + 1] = k
+		local _, v1 = safeReadField(a, k, raw)
+		local _, v2 = safeReadField(b, k, raw)
+		collectDiffs(v1, v2, path, st, raw)
+		path[#path] = nil
 	end
-	visitingA[b] = true
-	local beforeTotal = state.total
-
-	local keys, present: { [any]: boolean } = sortedKeys(b), {}
-	for _, key in keys do
-		present[key] = true
-	end
-	for _, key in sortedKeys(a) do
-		if not present[key] then table.insert(keys, key) end
-	end
-	table.sort(keys, keyBefore)
-	for _, key in keys do
-		if state.total >= MAX_DIFF_SCAN then break end
-		table.insert(path, key)
-		local _, valA = safeReadField(a, key, raw)
-		local _, valB = safeReadField(b, key, raw)
-		collectDifferences(valA, valB, path, state, raw)
-		table.remove(path)
-	end
-
-	visitingA[b] = nil
-	if state.total == beforeTotal then
-		local eqA = state.equalCache[a]
-		if eqA == nil then
-			eqA = {}
-			state.equalCache[a] = eqA
-		end
-		eqA[b] = true
+	vA[b] = nil
+	if st.total == before then
+		local eqA = st.equalCache[a] or {}
+		st.equalCache[a], eqA[b] = eqA, true
 	end
 end
 
-local function resolveLeafValues(actual: any, expected: any, path: { any }, isRaw: boolean): (any, any)
-	local here, there = actual, expected
-	local hereBroken, thereBroken = false, false
-	for _, key in path do
-		if not hereBroken then
-			local okHere, nextHere = safeReadField(here, key, isRaw)
-			if okHere then
-				here = nextHere
-			else
-				here = UNREADABLE
-				hereBroken = true
-			end
-		end
-		if not thereBroken then
-			if isMatcherTable(there) then
-				-- When a matcher (`subset`) reported a deeper sub-path, check `_partial` before falling back.
-				local partial = rawget(there, "_partial")
-				if type(partial) == "table" then
-					local okPartial, nextPartial = safeReadField(partial, key, false)
-					if okPartial then
-						there = nextPartial
-					else
-						there = UNREADABLE
-						thereBroken = true
-					end
-				else
-					thereBroken = true
-				end
-			else
-				local okThere, nextThere = safeReadField(there, key, isRaw)
-				if okThere then
-					there = nextThere
-				else
-					there = UNREADABLE
-					thereBroken = true
-				end
-			end
-		end
-		if hereBroken and thereBroken then break end
+local function stepField(cur: any, broken: boolean, k: any, isRaw: boolean, allowP: boolean): (any, boolean)
+	if broken then return cur, true end
+	if allowP and isMatcher(cur) then
+		local p = rawget(cur, "_partial")
+		if type(p) ~= "table" then return cur, true end
+		cur, isRaw = p, false
 	end
-	return here, there
+	local ok, nxt = safeReadField(cur, k, isRaw)
+	return if ok then nxt else UNREADABLE, not ok
 end
 
-local function reprLeaf(value: any): string
-	if value == UNREADABLE then return "<unreadable>" end
-	return format.repr(value)
-end
-
---- Returns up to 8 leaf path differences between `actual` and `expected`, or `nil` when equal.
 function format.diff(actual: any, expected: any, raw: boolean?): string?
-	local isRaw = raw == true
-	local state: DiffCollectState = {
-		diffs = {},
-		total = 0,
-		visiting = {},
-		equalCache = {},
-	}
-	collectDifferences(actual, expected, {}, state, isRaw)
-	if #state.diffs == 0 then return nil end
-
+	local isRaw, st: any = raw == true, { diffs = {}, total = 0, visiting = {}, equalCache = {} }
+	collectDiffs(actual, expected, {}, st, isRaw)
+	if #st.diffs == 0 then return nil end
 	local lines: { string } = {}
-	for _, diff in state.diffs do
-		local here, there = resolveLeafValues(actual, expected, diff.path, isRaw)
-		local where = if #diff.path > 0 then `actual{pathText(diff.path)}: ` else ""
-		local note = diff.note
+	for _, d in st.diffs do
+		local here, there, hb, tb, pParts = actual, expected, false, false, table.create(#d.path)
+		for i, k in d.path do
+			pParts[i] = if isIdent(k) then `.{k}` else `[{renderShort(k)}]`
+			here, hb = stepField(here, hb, k, isRaw, false)
+			there, tb = stepField(there, tb, k, isRaw, true)
+		end
+		local where, note = if #d.path > 0 then `actual{table.concat(pParts)}: ` else "", d.note
 		if
 			type(here) == "string"
 			and type(there) == "string"
 			and here ~= there
 			and (string.find(here, "\n", 1, true) ~= nil or string.find(there, "\n", 1, true) ~= nil)
 		then
-			local expCount, actCount, block = diffMultilineStrings(here, there)
-			table.insert(
-				lines,
-				`{where}multiline strings differ ({expCount} expected {if expCount == 1 then "line" else "lines"}, {actCount} actual {if actCount
+			local ec, ac, blk = diffLinesCore(there, here, true)
+			lines[#lines + 1] =
+				`{where}multiline strings differ ({ec} expected {if ec == 1 then "line" else "lines"}, {ac} actual {if ac
 						== 1
 					then "line"
-					else "lines"}):\n{block}`
-			)
+					else "lines"}):\n{blk}`
 		else
-			table.insert(
-				lines,
-				`{where}expected {reprLeaf(there)}, got {reprLeaf(here)}{if note and note ~= "" then ` ({note})` else ""}`
-			)
+			local rT = if there == UNREADABLE then "<unreadable>" else format.repr(there)
+			local rH = if here == UNREADABLE then "<unreadable>" else format.repr(here)
+			lines[#lines + 1] = `{where}expected {rT}, got {rH}{if note and note ~= "" then ` ({note})` else ""}`
 		end
 	end
-	if state.total > MAX_DIFF_LINES then
-		table.insert(lines, `… and {state.total - MAX_DIFF_LINES} more differences`)
-	end
-	local firstPath = state.diffs[1].path
-	if #firstPath > 0 then
-		table.insert(lines, `  expected: {render(expected, 1, DIFF_LIMITS, firstPath, 1, {})}`)
-		table.insert(lines, `  actual:   {render(actual, 1, DIFF_LIMITS, firstPath, 1, {})}`)
+	if st.total > MAX_DIFF_LINES then lines[#lines + 1] = `… and {st.total - MAX_DIFF_LINES} more differences` end
+	local fp: { any } = st.diffs[1].path
+	if #fp > 0 then
+		lines[#lines + 1] = `  expected: {render(expected, 1, DIFF_LIMITS, fp, 1, {})}`
+		lines[#lines + 1] = `  actual:   {render(actual, 1, DIFF_LIMITS, fp, 1, {})}`
 	end
 	return table.concat(lines, "\n")
 end
 
---- Formats a raised error value into diagnostic text without throwing if `__tostring` fails.
 function format.errorText(err: any): string
-	local ok, text = pcall(function(): any
+	local ok, txt = pcall(function(): any
 		if type(err) == "table" then
-			local meta = getmetatable(err)
-			if not (type(meta) == "table" and rawget(meta, "__tostring") ~= nil) then return format.repr(err) end
+			local mt = getmetatable(err)
+			if not (type(mt) == "table" and rawget(mt, "__tostring") ~= nil) then return format.repr(err) end
 		end
-		local strOk, str = safeTostring(err)
-		if not strOk then error("tostring failed", 0) end
+		local sOk, str = safeStr(err)
+		if not sOk then error("tostring failed", 0) end
 		return str
 	end)
-	if ok and type(text) == "string" then return util.stripStagePrefix(text) end
-	return `<{util.typeof(err)} error>`
+	return if ok and type(txt) == "string" then util.stripStagePrefix(txt) else `<{util.typeof(err)} error>`
 end
 
--- Weak set of tables that should encode as `[]` even when empty.
-local arrays: { [any]: boolean } = setmetatable({}, { __mode = "k" }) :: any
-
---- Marks `list` so `format.json` encodes it as `[]` even when empty, and returns `list`.
 function format.array<T>(list: T): T
 	arrays[list] = true
 	return list
 end
 
-local ESCAPES: { [string]: string } = {
-	['"'] = '\\"',
-	["\\"] = "\\\\",
-	["\b"] = "\\b",
-	["\f"] = "\\f",
-	["\n"] = "\\n",
-	["\r"] = "\\r",
-	["\t"] = "\\t",
-}
-local UNESCAPES: { [string]: string } = { b = "\b", f = "\f", n = "\n", r = "\r", t = "\t" }
-
-local function quote(text: string): string
-	return '"'
-		.. string.gsub(
-			text,
-			'[%c"\\]',
-			function(char: string): string return ESCAPES[char] or string.format("\\u%04x", string.byte(char)) end
-		)
-		.. '"'
-end
-
---- Options for `format.json` and `format.jsonDecode`. `strict = true` enforces `HttpService:JSONEncode` rules.
 export type JsonOptions = {
 	strict: boolean?,
 	buffer: ((value: buffer) -> string)?,
 	revive: ((object: { [string]: any }) -> any)?,
 	prefix: string?,
 }
-
 local LENIENT: JsonOptions = {}
+local function jsonFail(o: JsonOptions, m: string): never error(`{o.prefix or ""}{m}`, 0) end
 
-local function encodeJson(value: any, depth: number, options: JsonOptions, seen: { [any]: boolean }): string
-	local isStrict = options.strict == true
-	local function fail(message: string): never error(`{options.prefix or ""}{message}`, 0) end
-	if depth > 100 then return if isStrict then fail("nesting too deep") else "null" end
-	local kind = type(value)
-	if value == nil then
-		return "null"
-	elseif kind == "boolean" then
-		return if value then "true" else "false"
-	elseif kind == "number" then
-		if value ~= value or value == math.huge or value == -math.huge then
-			return if isStrict then fail("can't convert a non-finite number to JSON") else "null"
-		elseif value % 1 == 0 and math.abs(value) < 2 ^ 53 then
-			return string.format("%d", value)
-		end
-		return if isStrict then tostring(value) else string.format("%.17g", value)
-	elseif kind == "string" then
-		return quote(value)
-	elseif kind == "buffer" and options.buffer ~= nil then
-		return options.buffer(value)
-	elseif kind == "table" then
-		if seen[value] then return if isStrict then fail("nesting too deep") else "null" end
-		seen[value] = true
-		local arrayLen: number? = nil
-		if isStrict then
-			local n, count, maxInt, allPosInt = #value, 0, 0, true
-			for k in next, value do
-				count += 1
-				if type(k) == "number" and k >= 1 and k % 1 == 0 then
-					maxInt = math.max(maxInt, k)
-				else
-					allPosInt = false
-				end
-			end
-			if count == n or (count > 0 and allPosInt and maxInt <= 1024) then arrayLen = math.max(n, maxInt) end
-		elseif rawget(value, 1) ~= nil or arrays[value] then
-			arrayLen = #value
-		end
-		if arrayLen ~= nil then
-			local parts = table.create(arrayLen)
-			for index = 1, arrayLen do
-				parts[index] = encodeJson(rawget(value, index), depth + 1, options, seen)
-			end
-			seen[value] = nil
-			return "[" .. table.concat(parts, ",") .. "]"
-		end
-		local entries: { { key: string, item: any } } = {}
-		for key: any, item in next, value do
-			if isStrict and type(key) ~= "string" then
-				fail("can't convert a table with mixed or non-string keys to JSON")
-			end
-			local _, kStr = safeTostring(key)
-			table.insert(entries, { key = kStr, item = item })
-		end
-		table.sort(
-			entries,
-			function(a: { key: string, item: any }, b: { key: string, item: any }) return a.key < b.key end
-		)
-		local parts = table.create(#entries)
-		for index, entry in entries do
-			parts[index] = quote(entry.key) .. ":" .. encodeJson(entry.item, depth + 1, options, seen)
-		end
-		seen[value] = nil
-		return "{" .. table.concat(parts, ",") .. "}"
+local function encodeJsonBuf(v: any, depth: number, o: JsonOptions, seen: { [any]: boolean }, out: { string })
+	local strict = o.strict == true
+	if depth > 100 then
+		if strict then jsonFail(o, "nesting too deep") end
+		out[#out + 1] = "null"
+		return
 	end
-	if isStrict then return fail(`can't convert a {util.typeof(value)} to JSON`) end
-	local _, text = safeTostring(value)
-	return quote(text)
+	local k = type(v)
+	if v == nil then
+		out[#out + 1] = "null"
+	elseif k == "boolean" then
+		out[#out + 1] = if v then "true" else "false"
+	elseif k == "number" then
+		if v ~= v or v == math.huge or v == -math.huge then
+			if strict then jsonFail(o, "can't convert a non-finite number to JSON") end
+			out[#out + 1] = "null"
+		elseif v % 1 == 0 and math.abs(v) < 2 ^ 53 then
+			out[#out + 1] = string.format("%d", v)
+		else
+			out[#out + 1] = if strict then tostring(v) else string.format("%.17g", v)
+		end
+	elseif k == "string" then
+		out[#out + 1] = quote(v)
+	elseif k == "buffer" and o.buffer ~= nil then
+		out[#out + 1] = o.buffer(v)
+	elseif k == "table" then
+		if seen[v] then
+			if strict then jsonFail(o, "nesting too deep") end
+			out[#out + 1] = "null"
+			return
+		end
+		seen[v] = true
+		local n, cnt, maxI, allPos = #v, 0, 0, true
+		for key in next, v do
+			cnt += 1
+			if type(key) == "number" and key >= 1 and key % 1 == 0 then
+				if key > maxI then maxI = key end
+			else
+				allPos = false
+			end
+		end
+		local arrLen: number? = if strict
+			then (if allPos and (cnt == n or (cnt > 0 and maxI <= 1024)) then math.max(n, maxI) else nil)
+			elseif (cnt > 0 and allPos and cnt == n) or (cnt == 0 and arrays[v]) then n
+			else nil
+		if arrLen ~= nil then
+			out[#out + 1] = "["
+			for i = 1, arrLen do
+				if i > 1 then out[#out + 1] = "," end
+				encodeJsonBuf(rawget(v, i), depth + 1, o, seen, out)
+			end
+			out[#out + 1], seen[v] = "]", nil
+			return
+		end
+		local byK: { [string]: any }, isStrK: { [string]: boolean }, kList: { string } = {}, {}, {}
+		for key: any, item in next, v do
+			local isS = type(key) == "string"
+			if strict and not isS then jsonFail(o, "can't convert a table with mixed or non-string keys to JSON") end
+			local ks = if isS then key :: string else select(2, safeStr(key))
+			if byK[ks] == nil and not isStrK[ks] then
+				kList[#kList + 1], byK[ks], isStrK[ks] = ks, item, isS
+			elseif isS and not isStrK[ks] then
+				byK[ks], isStrK[ks] = item, true
+			end
+		end
+		table.sort(kList)
+		out[#out + 1] = "{"
+		for i, ks in kList do
+			if i > 1 then out[#out + 1] = "," end
+			out[#out + 1] = quote(ks) .. ":"
+			encodeJsonBuf(byK[ks], depth + 1, o, seen, out)
+		end
+		out[#out + 1], seen[v] = "}", nil
+	else
+		if strict then jsonFail(o, `can't convert a {util.typeof(v)} to JSON`) end
+		out[#out + 1] = quote(select(2, safeStr(v)))
+	end
 end
 
---- Encodes `value` as JSON with sorted object keys. Pass `options.strict = true` to enforce `HttpService:JSONEncode` rules.
-function format.json(value: any, options: JsonOptions?): string return encodeJson(value, 0, options or LENIENT, {}) end
+function format.json(v: any, o: JsonOptions?): string
+	local out: { string } = {}
+	encodeJsonBuf(v, 0, o or LENIENT, {}, out)
+	return table.concat(out)
+end
 
---- Decodes JSON `text` into Luau values, passing decoded objects through `options.revive` when provided.
 function format.jsonDecode(text: string, options: JsonOptions?): any
 	local o = options or LENIENT
-	local revive = o.revive
-	local function fail(message: string): never error(`{o.prefix or ""}{message}`, 0) end
-	local at = 1
-	local function skip() at = string.find(text, "[^ \t\r\n]", at) or #text + 1 end
-	local function expect(literal: string)
-		if string.sub(text, at, at + #literal - 1) ~= literal then fail(`invalid JSON at character {at}`) end
-		at += #literal
+	local revive, at, len = o.revive, 1, #text
+	local function fail(m: string): never return jsonFail(o, m) end
+	local function skip() at = string.find(text, "[^ \t\r\n]", at) or len + 1 end
+	local function expect(lit: string)
+		if string.sub(text, at, at + #lit - 1) ~= lit then fail(`invalid JSON at character {at}`) end
+		at += #lit
 	end
-	local parseValue: () -> any
-	local function parseString(): string
+	local function hex4(): number
+		local h = string.sub(text, at, at + 3)
+		if string.match(h, "^%x%x%x%x$") == nil then fail("invalid \\u escape") end
+		at += 4
+		return tonumber(h, 16) :: number
+	end
+	local parseVal: () -> any
+	local function parseStr(): string
 		expect('"')
 		local parts = {}
 		while true do
 			local stop = string.find(text, '["\\]', at)
 			if stop == nil then return fail("unterminated string") end
-			table.insert(parts, string.sub(text, at, stop - 1))
-			at = stop
+			parts[#parts + 1], at = string.sub(text, at, stop - 1), stop
 			if string.sub(text, at, at) == '"' then
 				at += 1
 				return table.concat(parts)
 			end
-			local escape = string.sub(text, at + 1, at + 1)
-			if escape == "u" then
-				local hex = string.sub(text, at + 2, at + 5)
-				if string.match(hex, "^%x%x%x%x$") == nil then fail("invalid \\u escape") end
-				local code = tonumber(hex, 16) :: number
-				at += 6
-				if code >= 0xD800 and code <= 0xDBFF and string.sub(text, at, at + 1) == "\\u" then
-					local lowHex = string.sub(text, at + 2, at + 5)
-					if string.match(lowHex, "^%x%x%x%x$") ~= nil then
-						local low = tonumber(lowHex, 16)
-						if low ~= nil and low >= 0xDC00 and low <= 0xDFFF then
-							at += 6
-							code = 0x10000 + (code - 0xD800) * 0x400 + (low - 0xDC00)
-						end
-					end
-				end
-				table.insert(parts, utf8.char(code))
-			else
-				table.insert(parts, UNESCAPES[escape] or escape)
+			local esc = string.sub(text, at + 1, at + 1)
+			if esc == "u" then
 				at += 2
+				local code = hex4()
+				if code >= 0xD800 and code <= 0xDBFF then
+					if string.sub(text, at, at + 1) ~= "\\u" then fail("unpaired high surrogate") end
+					at += 2
+					local low = hex4()
+					if low < 0xDC00 or low > 0xDFFF then fail("unpaired high surrogate") end
+					code = 0x10000 + (code - 0xD800) * 0x400 + (low - 0xDC00)
+				elseif code >= 0xDC00 and code <= 0xDFFF then
+					fail("unpaired low surrogate")
+				end
+				parts[#parts + 1] = utf8.char(code)
+			else
+				local u = UNESC[esc]
+				if u == nil then fail(`invalid escape sequence '\\{esc}'`) end
+				parts[#parts + 1], at = u, at + 2
 			end
 		end
 	end
-	function parseValue(): any
+	function parseVal(): any
 		skip()
 		local ch = string.sub(text, at, at)
-		if ch == "{" then
+		if ch == "{" or ch == "[" then
+			local close, isObj, obj: any, arrIdx = if ch == "{" then "}" else "]", ch == "{", {}, 0
 			at += 1
-			local object = {}
 			skip()
-			if string.sub(text, at, at) == "}" then
-				at += 1
-				return if revive ~= nil then revive(object) else object
-			end
-			while true do
-				skip()
-				local key = parseString()
-				skip()
-				expect(":")
-				object[key] = parseValue()
-				skip()
-				if string.sub(text, at, at) == "}" then
-					at += 1
-					break
+			if string.sub(text, at, at) ~= close then
+				while true do
+					if isObj then
+						skip()
+						local k = parseStr()
+						skip()
+						expect(":")
+						obj[k] = parseVal()
+					else
+						arrIdx += 1
+						obj[arrIdx] = parseVal()
+					end
+					skip()
+					if string.sub(text, at, at) == close then break end
+					expect(",")
 				end
-				expect(",")
 			end
-			return if revive ~= nil then revive(object) else object
-		elseif ch == "[" then
 			at += 1
-			local array = {}
-			skip()
-			if string.sub(text, at, at) == "]" then
-				at += 1
-				return array
-			end
-			while true do
-				table.insert(array, parseValue())
-				skip()
-				if string.sub(text, at, at) == "]" then
-					at += 1
-					break
-				end
-				expect(",")
-			end
-			return array
+			return if isObj and revive ~= nil then revive(obj) else obj
 		elseif ch == '"' then
-			return parseString()
+			return parseStr()
 		elseif ch == "t" then
 			expect("true")
 			return true
@@ -991,293 +716,253 @@ function format.jsonDecode(text: string, options: JsonOptions?): any
 			expect("null")
 			return nil
 		end
-		local number = string.match(text, "^-?%d+%.?%d*[eE]?[-+]?%d*", at)
-		if number == nil or tonumber(number) == nil then fail(`invalid JSON at character {at}`) end
-		at += #(number :: string)
-		return tonumber(number)
+		local tok = string.match(text, "^[^ \t\r\n,%]}]+", at)
+		if tok == nil then fail(`invalid JSON at character {at}`) end
+		local intP, rest = string.match(tok :: string, "^(%-?%d+)(.*)$")
+		if intP == nil or string.match(intP, "^%-?0%d") ~= nil then fail(`invalid JSON number at character {at}`) end
+		local r = rest :: string
+		if
+			r ~= ""
+			and string.match(r, "^%.%d+$") == nil
+			and string.match(r, "^[eE][+-]?%d+$") == nil
+			and string.match(r, "^%.%d+[eE][+-]?%d+$") == nil
+		then
+			fail(`invalid JSON number at character {at}`)
+		end
+		local parsed = tonumber(tok)
+		if parsed == nil then fail(`invalid JSON at character {at}`) end
+		at += #(tok :: string)
+		return parsed
 	end
-	local value = parseValue()
+	local val = parseVal()
 	skip()
-	if at <= #text then fail("trailing characters after JSON value") end
-	return value
+	if at <= len then fail("trailing characters after JSON value") end
+	return val
 end
 
-local function sanitizeJsonValue(value: any, depth: number, limit: number, seen: { [any]: boolean }): any
-	local kind = type(value)
-	if value == nil or kind == "boolean" then return value end
-	if kind == "number" then
-		if value == value and math.abs(value) ~= math.huge then return value end
-		return if value ~= value then "nan" else tostring(value)
-	elseif kind == "string" then
-		if #value > 1024 then return string.sub(value, 1, 1021) .. "..." end
-		return value
-	elseif kind == "table" then
-		if isMatcherTable(value) or util.doubleTag(value) ~= nil or getmetatable(value) ~= nil then
-			if util.typeof(value) == "Instance" then
-				local cls, full = instanceLabel(value)
-				return string.format("%s %q", cls, full)
-			end
-			return format.repr(value)
+local function sanitizeJson(v: any, depth: number, lim: number, seen: { [any]: boolean }): any
+	local k = type(v)
+	if v == nil or k == "boolean" then
+		return v
+	elseif k == "number" then
+		return if v == v and math.abs(v) ~= math.huge then v elseif v ~= v then "nan" else tostring(v)
+	elseif k == "string" then
+		return if #v > 1024 then string.sub(v, 1, 1021) .. "..." else v
+	elseif k == "table" and not isMatcher(v) and util.doubleTag(v) == nil and getmetatable(v) == nil then
+		if seen[v] then
+			return "<cycle>"
+		elseif depth > lim then
+			return "{…}"
 		end
-		if seen[value] then return "<cycle>" end
-		if depth > limit then return "{…}" end
-		seen[value] = true
-		local keys = sortedKeys(value)
-		local n = #value
-		local isArr = #keys == n and (n == 0 or (keys[1] == 1 and keys[n] == n))
-		local out: { [any]: any } = {}
-		if isArr then
-			local take = math.min(n, 16)
-			for i = 1, take do
-				out[i] = sanitizeJsonValue(rawget(value, i), depth + 1, limit, seen)
+		seen[v] = true
+		local keys, n, out: { [any]: any } = sortedKeys(v), #v, {}
+		if #keys == n and (n == 0 or (keys[1] == 1 and keys[n] == n)) then
+			for i = 1, math.min(n, 16) do
+				out[i] = sanitizeJson(rawget(v, i), depth + 1, lim, seen)
 			end
-			if n > 16 then table.insert(out, `… {n - 16} more`) end
+			if n > 16 then out[#out + 1] = `… {n - 16} more` end
 		else
-			local taken = 0
-			for _, k in keys do
-				if taken >= 16 then
+			for i, key in keys do
+				if i > 16 then
 					out["…"] = `{#keys - 16} more`
 					break
 				end
-				taken += 1
-				local _, kStr = safeTostring(k)
-				out[kStr] = sanitizeJsonValue(rawget(value, k), depth + 1, limit, seen)
+				out[select(2, safeStr(key))] = sanitizeJson(rawget(v, key), depth + 1, lim, seen)
 			end
 		end
-		seen[value] = nil
+		seen[v] = nil
 		return out
 	end
-	if util.typeof(value) == "Instance" then
-		local cls, full = instanceLabel(value)
+	if util.typeof(v) == "Instance" then
+		local cls, full = instLabel(v)
 		return string.format("%s %q", cls, full)
 	end
-	return format.repr(value)
+	return format.repr(v)
 end
+function format.jsonValue(v: any, maxDepth: number?): any return sanitizeJson(v, 1, maxDepth or 3, {}) end
 
---- Converts arbitrary values into bounded JSON-encodable structures for structured diagnostics.
-function format.jsonValue(value: any, maxDepth: number?): any return sanitizeJsonValue(value, 1, maxDepth or 3, {}) end
-
-local DATATYPE_FORMATTERS: { [string]: (v: any) -> string } = {
-	Vector2 = function(v: any): string return `Vector2.new({snapNum(v.X)}, {snapNum(v.Y)})` end,
-	Vector3 = function(v: any): string return `Vector3.new({snapNum(v.X)}, {snapNum(v.Y)}, {snapNum(v.Z)})` end,
-	Vector2int16 = function(v: any): string return `Vector2int16.new({snapNum(v.X)}, {snapNum(v.Y)})` end,
-	Vector3int16 = function(v: any): string return `Vector3int16.new({snapNum(v.X)}, {snapNum(v.Y)}, {snapNum(v.Z)})` end,
-	UDim = function(v: any): string return `UDim.new({snapNum(v.Scale)}, {snapNum(v.Offset)})` end,
-	UDim2 = function(v: any): string
-		return `UDim2.new({snapNum(v.X.Scale)}, {snapNum(v.X.Offset)}, {snapNum(v.Y.Scale)}, {snapNum(v.Y.Offset)})`
+local function fmtV3(k: string, v: any): string return `{k}.new({snapNum(v.X)}, {snapNum(v.Y)}, {snapNum(v.Z)})` end
+local function fmtSeq(name: string, kps: { any }, fn: (any) -> string): string
+	local p = table.create(#kps)
+	for i, kp in kps do
+		p[i] = fn(kp)
+	end
+	return `{name}.new(\{{table.concat(p, ", ")}})`
+end
+local DT_FMT: { [string]: (v: any) -> string } = {
+	BrickColor = function(v) return `BrickColor.new({quote(v.Name)})` end,
+	Region3 = function(v)
+		local c, h = v.CFrame.Position, v.Size * 0.5
+		return `Region3.new({fmtV3("Vector3", c - h)}, {fmtV3("Vector3", c + h)})`
 	end,
-	Color3 = function(v: any): string return `Color3.new({snapNum(v.R)}, {snapNum(v.G)}, {snapNum(v.B)})` end,
-	BrickColor = function(v: any): string return `BrickColor.new({quote(v.Name)})` end,
-	CFrame = function(v: any): string
-		local comps = table.pack(v:GetComponents())
-		local parts = table.create(comps.n)
-		for i = 1, comps.n do
-			parts[i] = snapNum(comps[i])
-		end
-		return `CFrame.new({table.concat(parts, ", ")})`
+	Region3int16 = function(v)
+		return `Region3int16.new({fmtV3("Vector3int16", v.Min)}, {fmtV3("Vector3int16", v.Max)})`
 	end,
-	Rect = function(v: any): string
-		return `Rect.new({snapNum(v.Min.X)}, {snapNum(v.Min.Y)}, {snapNum(v.Max.X)}, {snapNum(v.Max.Y)})`
-	end,
-	Region3 = function(v: any): string
-		local center = v.CFrame.Position
-		local half = v.Size * 0.5
-		local minP, maxP = center - half, center + half
-		return `Region3.new(Vector3.new({snapNum(minP.X)}, {snapNum(minP.Y)}, {snapNum(minP.Z)}), Vector3.new({snapNum(
-			maxP.X
-		)}, {snapNum(maxP.Y)}, {snapNum(maxP.Z)}))`
-	end,
-	Region3int16 = function(v: any): string
-		return `Region3int16.new(Vector3int16.new({snapNum(v.Min.X)}, {snapNum(v.Min.Y)}, {snapNum(v.Min.Z)}), Vector3int16.new({snapNum(
-			v.Max.X
-		)}, {snapNum(v.Max.Y)}, {snapNum(v.Max.Z)}))`
-	end,
-	NumberRange = function(v: any): string return `NumberRange.new({snapNum(v.Min)}, {snapNum(v.Max)})` end,
-	Ray = function(v: any): string
-		local o, d = v.Origin, v.Direction
-		return `Ray.new(Vector3.new({snapNum(o.X)}, {snapNum(o.Y)}, {snapNum(o.Z)}), Vector3.new({snapNum(d.X)}, {snapNum(
-			d.Y
-		)}, {snapNum(d.Z)}))`
-	end,
-	ColorSequence = function(v: any): string
-		local parts: { string } = {}
-		for _, kp in v.Keypoints do
+	Ray = function(v) return `Ray.new({fmtV3("Vector3", v.Origin)}, {fmtV3("Vector3", v.Direction)})` end,
+	ColorSequence = function(v)
+		return fmtSeq("ColorSequence", v.Keypoints, function(kp)
 			local c = kp.Value
-			table.insert(
-				parts,
-				`ColorSequenceKeypoint.new({snapNum(kp.Time)}, Color3.new({snapNum(c.R)}, {snapNum(c.G)}, {snapNum(c.B)}))`
-			)
-		end
-		return "ColorSequence.new({" .. table.concat(parts, ", ") .. "})"
+			return `ColorSequenceKeypoint.new({snapNum(kp.Time)}, Color3.new({snapNum(c.R)}, {snapNum(c.G)}, {snapNum(
+				c.B
+			)}))`
+		end)
 	end,
-	NumberSequence = function(v: any): string
-		local parts: { string } = {}
-		for _, kp in v.Keypoints do
-			table.insert(
-				parts,
-				`NumberSequenceKeypoint.new({snapNum(kp.Time)}, {snapNum(kp.Value)}, {snapNum(kp.Envelope)})`
-			)
-		end
-		return "NumberSequence.new({" .. table.concat(parts, ", ") .. "})"
+	NumberSequence = function(v)
+		return fmtSeq(
+			"NumberSequence",
+			v.Keypoints,
+			function(kp)
+				return `NumberSequenceKeypoint.new({snapNum(kp.Time)}, {snapNum(kp.Value)}, {snapNum(kp.Envelope)})`
+			end
+		)
 	end,
-	TweenInfo = function(v: any): string
+	TweenInfo = function(v)
 		return `TweenInfo.new({snapNum(v.Time)}, {tostring(v.EasingStyle)}, {tostring(v.EasingDirection)}, {snapNum(
 			v.RepeatCount
 		)}, {tostring(v.Reverses)}, {snapNum(v.DelayTime)})`
 	end,
-	Font = function(v: any): string return `Font.new({quote(v.Family)}, {tostring(v.Weight)}, {tostring(v.Style)})` end,
-	DateTime = function(v: any): string return `DateTime.fromUnixTimestampMillis({snapNum(v.UnixTimestampMillis)})` end,
-	EnumItem = function(v: any): string return tostring(v) end,
-	Enum = function(v: any): string return tostring(v) end,
+	Font = function(v) return `Font.new({quote(v.Family)}, {tostring(v.Weight)}, {tostring(v.Style)})` end,
+	DateTime = function(v) return `DateTime.fromUnixTimestampMillis({snapNum(v.UnixTimestampMillis)})` end,
+	EnumItem = tostring :: any,
+	Enum = tostring :: any,
 }
-
-local function formatDatatype(kind: string, value: any): string
-	local formatter = DATATYPE_FORMATTERS[kind]
-	if formatter ~= nil then
-		local ok, rendered = pcall(formatter, value)
-		if ok and type(rendered) == "string" then return rendered end
+local function fmtDatatype(k: string, v: any): string
+	if DT_FMT[k] ~= nil then
+		local ok, r = pcall(DT_FMT[k], v)
+		if ok and type(r) == "string" then return r end
 	end
-	local _, text = safeTostring(value)
-	return if kind == "userdata" then text else `{kind}({text})`
+	if COMP_EXTRACTORS[k] ~= nil and k ~= "vector" then
+		local ok, comps = pcall(COMP_EXTRACTORS[k], v)
+		if ok and comps ~= nil then
+			local p = table.create(#comps)
+			for i, pair in comps do
+				p[i] = snapNum(pair[2] :: number)
+			end
+			return `{k}.new({table.concat(p, ", ")})`
+		end
+	end
+	local _, txt = safeStr(v)
+	return if k == "userdata" then txt else `{k}({txt})`
 end
 
-local function appendInstanceSnapshot(
-	inst: any,
-	depth: number,
-	firstPrefix: string,
-	lines: { string },
-	ancestors: { [any]: boolean }
-)
-	local indent = if depth == 0 and firstPrefix == "" then "" else string.rep("  ", depth)
-	local prefix = if #lines == 0 and firstPrefix ~= "" then firstPrefix else indent
-	if ancestors[inst] then
-		table.insert(lines, `{prefix}<cycle Instance>`)
+local function appendInstSnap(inst: any, depth: number, firstPfx: string, lines: { string }, anc: { [any]: boolean })
+	local pfx = if #lines == 0 and firstPfx ~= "" then firstPfx elseif depth == 0 then "" else string.rep("  ", depth)
+	if anc[inst] then
+		lines[#lines + 1] = `{pfx}<cycle Instance>`
 		return
 	end
-	ancestors[inst] = true
-
-	local okCls, cls = pcall(function() return (inst :: any).ClassName end)
-	local className = if okCls and type(cls) == "string" then cls else "Instance"
-	local okName, nm = pcall(function() return (inst :: any).Name end)
-	local instName = if okName and type(nm) == "string" then nm else ""
-
+	anc[inst] = true
+	local okC, cls = safeGet(inst, "ClassName")
+	local okN, nm = safeGet(inst, "Name")
 	local attrs: { string } = {}
-	local okGui, isGui2d = pcall(function() return (inst :: any):IsA("GuiBase2d") end)
-	if okGui and isGui2d then
-		local okPos, pos = pcall(function() return (inst :: any).AbsolutePosition end)
-		if okPos and pos ~= nil then
-			local okXY, px, py = pcall(function() return pos.X, pos.Y end)
-			if okXY and type(px) == "number" and type(py) == "number" then
-				table.insert(attrs, `pos=({snapNum(px)}, {snapNum(py)})`)
+	local okG, isGui = safeCall(inst, "IsA", "GuiBase2d")
+	if okG and isGui then
+		for _, pair in { { "AbsolutePosition", "pos" }, { "AbsoluteSize", "size" } } do
+			local okV, vec = safeGet(inst, pair[1])
+			if okV and vec ~= nil then
+				local okXY, x, y = pcall(function() return vec.X, vec.Y end)
+				if okXY and type(x) == "number" and type(y) == "number" then
+					attrs[#attrs + 1] = `{pair[2]}=({snapNum(x)}, {snapNum(y)})`
+				end
 			end
 		end
-		local okSize, sz = pcall(function() return (inst :: any).AbsoluteSize end)
-		if okSize and sz ~= nil then
-			local okXY, sx, sy = pcall(function() return sz.X, sz.Y end)
-			if okXY and type(sx) == "number" and type(sy) == "number" then
-				table.insert(attrs, `size=({snapNum(sx)}, {snapNum(sy)})`)
-			end
-		end
-		local okVis, vis = pcall(function() return (inst :: any).Visible end)
-		if okVis and type(vis) == "boolean" then table.insert(attrs, `visible={if vis then "true" else "false"}`) end
-		local okTxt, txt = pcall(function() return (inst :: any).Text end)
-		if okTxt and type(txt) == "string" then table.insert(attrs, `text={quote(txt)}`) end
+		local okV, vis = safeGet(inst, "Visible")
+		if okV and type(vis) == "boolean" then attrs[#attrs + 1] = `visible={tostring(vis)}` end
+		local okT, txt = safeGet(inst, "Text")
+		if okT and type(txt) == "string" then attrs[#attrs + 1] = `text={quote(txt)}` end
 	end
-
-	local suffix = if #attrs > 0 then ` [{table.concat(attrs, " ")}]` else ""
-	table.insert(lines, `{prefix}{className} {quote(instName)}{suffix}`)
-
-	local okCh, children = pcall(function() return (inst :: any):GetChildren() end)
-	if okCh and type(children) == "table" then
-		for _, child in children do
-			appendInstanceSnapshot(child, depth + 1, "", lines, ancestors)
+	local sfx = if #attrs > 0 then ` [{table.concat(attrs, " ")}]` else ""
+	lines[#lines + 1] = `{pfx}{if okC and type(cls) == "string" then cls else "Instance"} {quote(
+		if okN and type(nm) == "string" then nm else ""
+	)}{sfx}`
+	local okCh, ch = safeCall(inst, "GetChildren")
+	if okCh and type(ch) == "table" then
+		for _, c in ch do
+			appendInstSnap(c, depth + 1, "", lines, anc)
 		end
 	end
-	ancestors[inst] = nil
+	anc[inst] = nil
 end
 
-local function snapshotRender(value: any, depth: number, ancestors: { [any]: boolean }): string
-	local valueType = type(value)
-	if valueType == "nil" then
-		return "nil"
-	elseif valueType == "boolean" then
-		return if value then "true" else "false"
-	elseif valueType == "number" then
-		if value ~= value then return "nan" end
-		if value == 0 and 1 / value < 0 then return "-0" end
-		return tostring(value)
-	elseif valueType == "string" then
-		return quote(value)
-	elseif valueType == "buffer" then
-		local length = buffer.len(value)
-		return if length == 0 then "buffer(0)" else `buffer({length}) {bytes.hex(value)}`
-	elseif valueType == "vector" or valueType == "userdata" then
-		local kind = util.typeof(value)
-		if kind == "Instance" then
-			local lines: { string } = {}
-			appendInstanceSnapshot(value, depth, "", lines, ancestors)
-			return table.concat(lines, "\n")
+local function snapRender(v: any, depth: number, anc: { [any]: boolean }): string
+	local t = type(v)
+	if t == "nil" or t == "boolean" then
+		return tostring(v)
+	elseif t == "number" then
+		return fmtNum(v)
+	elseif t == "string" then
+		return quote(v)
+	elseif t == "buffer" then
+		local n = buffer.len(v)
+		return if n == 0 then "buffer(0)" else `buffer({n}) {bytes.hex(v)}`
+	elseif t == "vector" or t == "userdata" then
+		local k = util.typeof(v)
+		if k == "Instance" then
+			local ls = {}
+			appendInstSnap(v, depth, "", ls, anc)
+			return table.concat(ls, "\n")
 		end
-		return formatDatatype(kind, value)
-	elseif valueType ~= "table" then
-		return `<{valueType}>`
+		return fmtDatatype(k, v)
+	elseif t ~= "table" then
+		return `<{t}>`
 	end
-
-	if isMatcherTable(value) then
-		local desc = rawget(value, "description")
-		if type(desc) == "string" then return desc end
-		return "<matcher>"
+	if isMatcher(v) then
+		local d = rawget(v, "description")
+		return if type(d) == "string" then d else "<matcher>"
 	end
-
-	local double = util.doubleTag(value)
-	if double == "Instance" then
-		local lines: { string } = {}
-		appendInstanceSnapshot(value, depth, "", lines, ancestors)
-		return table.concat(lines, "\n")
-	elseif double ~= nil then
-		return formatDatatype(double, value)
+	local dbl = util.doubleTag(v)
+	if dbl == "Instance" then
+		local ls = {}
+		appendInstSnap(v, depth, "", ls, anc)
+		return table.concat(ls, "\n")
+	elseif dbl ~= nil then
+		return fmtDatatype(dbl, v)
 	end
-
-	if ancestors[value] then return "<cycle>" end
-	local keys = sortedKeys(value)
+	if anc[v] then return "<cycle>" end
+	local keys = sortedKeys(v)
 	if #keys == 0 then return "{}" end
-
-	ancestors[value] = true
-	local childIndent = string.rep("  ", depth + 1)
-	local closeIndent = string.rep("  ", depth)
-	local lines = { "{" }
-	local arrayIndex = 1
-	for _, key in keys do
-		local val = rawget(value, key)
-		local isInst = (type(val) == "userdata" and util.typeof(val) == "Instance")
-			or (type(val) == "table" and util.doubleTag(val) == "Instance")
-		local keyPrefix: string
-		if key == arrayIndex then
-			arrayIndex += 1
-			keyPrefix = ""
-		elseif type(key) == "string" and string.match(key, "^[_%a][_%w]*$") ~= nil then
-			keyPrefix = `{key} = `
-		else
-			keyPrefix = `[{snapshotRender(key, depth + 1, ancestors)}] = `
-		end
-		if isInst then
-			local instLines: { string } = {}
-			appendInstanceSnapshot(val, depth + 1, `{childIndent}{keyPrefix}`, instLines, ancestors)
-			instLines[#instLines] ..= ","
-			for _, l in instLines do
-				table.insert(lines, l)
-			end
-		else
-			local renderedVal = snapshotRender(val, depth + 1, ancestors)
-			table.insert(lines, `{childIndent}{keyPrefix}{renderedVal},`)
+	anc[v] = true
+	local rk: { [any]: string }? = nil
+	for _, k in keys do
+		if type(k) == "table" then
+			rk = rk or {}
+			(rk :: { [any]: string })[k] = snapRender(k, depth + 1, anc)
 		end
 	end
-	ancestors[value] = nil
-	table.insert(lines, closeIndent .. "}")
+	if rk ~= nil then
+		local map = rk
+		table.sort(keys, function(a, b)
+			local rA, rB = KEY_RANK[type(a)] or 3, KEY_RANK[type(b)] or 3
+			return if rA ~= rB
+				then rA < rB
+				elseif type(a) == "table" and type(b) == "table" then map[a] < map[b]
+				else keyBefore(a, b)
+		end)
+	end
+	local cInd, lines, arrIdx = string.rep("  ", depth + 1), { "{" }, 1
+	for _, k in keys do
+		local val = rawget(v, k)
+		local kp = if k == arrIdx then "" elseif isIdent(k) then `{k} = ` else `[{snapRender(k, depth + 1, anc)}] = `
+		if k == arrIdx then
+			arrIdx += 1
+		end
+		if
+			(type(val) == "userdata" and util.typeof(val) == "Instance")
+			or (type(val) == "table" and util.doubleTag(val) == "Instance")
+		then
+			local il: { string } = {}
+			appendInstSnap(val, depth + 1, `{cInd}{kp}`, il, anc)
+			il[#il] ..= ","
+			table.move(il, 1, #il, #lines + 1, lines)
+		else
+			lines[#lines + 1] = `{cInd}{kp}{snapRender(val, depth + 1, anc)},`
+		end
+	end
+	anc[v] = nil
+	lines[#lines + 1] = string.rep("  ", depth) .. "}"
 	return table.concat(lines, "\n")
 end
 
---- Serializes `value` into a deterministic, canonical multi-line snapshot string.
-function format.snapshot(value: any): string return snapshotRender(value, 0, {}) end
+function format.snapshot(v: any): string return snapRender(v, 0, {}) end
 
 return table.freeze(format)

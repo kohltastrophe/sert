@@ -1,14 +1,9 @@
 --!strict
--- Automatic per-test DataModel instance sweeper (`sert.roblox.sweep`). Snapshots `Workspace`, `Lighting`,
--- `SoundService`, `ReplicatedStorage`, and `LocalPlayer.PlayerGui` before a test and destroys new instances in LIFO order.
+-- Automatic per-test DataModel instance sweeper (`sert.roblox.sweep`).
 
 local registry = require("../core/registry")
 
-export type SweepOptions = {
-	gameRoot: any?,
-	exclude: { Instance }?,
-}
-
+export type SweepOptions = { gameRoot: any?, exclude: { Instance }? }
 export type Snapshot = {
 	roots: { Instance },
 	keep: { [Instance]: boolean },
@@ -17,31 +12,16 @@ export type Snapshot = {
 	connections: { RBXScriptConnection },
 }
 
-local STATIC_RS_CONTAINERS: { [string]: boolean } = {
-	sert = true,
-	Packages = true,
-	DevPackages = true,
-	ServerPackages = true,
-	Tests = true,
-	Specs = true,
-	["sert.Request"] = true,
-	["sert.Result"] = true,
-}
+local STATIC_RS: { [string]: boolean } = {}
+for _, k in string.split("sert Packages DevPackages ServerPackages Tests Specs sert.Request sert.Result", " ") do
+	STATIC_RS[k] = true
+end
 
 local sweep = {}
 
-local function resolveGameRoot(explicit: any?): any?
-	if explicit ~= nil then return explicit end
-	local activeEnv = registry.activeEnv()
-	if activeEnv ~= nil and activeEnv.game ~= nil then return activeEnv.game end
-	local realGame: any = if typeof(game) == "Instance" then game else nil
-	return realGame
-end
-
-local function safeGetService(gameRoot: any, serviceName: string): Instance?
-	local ok, svc = pcall(function() return gameRoot:GetService(serviceName) end)
-	if ok and svc ~= nil then return svc end
-	return nil
+local function safeSvc(dm: any, name: string): Instance?
+	local ok, svc = pcall(function() return dm:GetService(name) end)
+	return if ok then svc else nil
 end
 
 local function isUnderExcluded(inst: Instance, excluded: { [Instance]: boolean }): boolean
@@ -54,158 +34,103 @@ local function isUnderExcluded(inst: Instance, excluded: { [Instance]: boolean }
 	return false
 end
 
-local function collectExisting(root: Instance, keep: { [Instance]: boolean }, excluded: { [Instance]: boolean })
-	keep[root] = true
-	local ok, children = pcall(function() return root:GetChildren() end)
-	if not ok or type(children) ~= "table" then return end
-	for _, child in children do
-		if not excluded[child] then
-			keep[child] = true
-			collectExisting(child, keep, excluded)
-		end
-	end
-end
-
-local function collectStragglers(
-	node: Instance,
-	keep: { [Instance]: boolean },
-	excluded: { [Instance]: boolean },
-	out: { Instance }
-)
+local function walkChildren(node: Instance, excluded: { [Instance]: boolean }, onChild: (Instance) -> ())
 	local ok, children = pcall(function() return node:GetChildren() end)
 	if not ok or type(children) ~= "table" then return end
 	for _, child in children do
 		if not excluded[child] then
-			if not keep[child] then
-				table.insert(out, child)
-			else
-				collectStragglers(child, keep, excluded, out)
-			end
+			onChild(child)
+			walkChildren(child, excluded, onChild)
 		end
 	end
 end
 
---- Captures pre-test instances across `Workspace`, `Lighting`, `SoundService`, `ReplicatedStorage`, and `PlayerGui`.
 function sweep.snapshot(options: SweepOptions?): Snapshot
-	local opts: SweepOptions = options or {}
-	local gameRoot = resolveGameRoot(opts.gameRoot)
+	local opts: SweepOptions, active = options or {}, registry.activeEnv()
+	local dm = opts.gameRoot
+		or (if active ~= nil then active.game else nil)
+		or (if typeof(game) == "Instance" then game else nil)
 	local roots: { Instance } = {}
 	local keep: { [Instance]: boolean } = {}
 	local excluded: { [Instance]: boolean } = {}
 	local created: { Instance } = {}
-	local connections: { RBXScriptConnection } = {}
-
-	if opts.exclude ~= nil then
-		for _, ex in opts.exclude do
-			excluded[ex] = true
-		end
+	local conns: { RBXScriptConnection } = {}
+	for _, ex in (opts.exclude or {}) :: { Instance } do
+		excluded[ex] = true
+	end
+	if dm == nil then
+		return { roots = roots, keep = keep, excluded = excluded, created = created, connections = conns }
 	end
 
-	if gameRoot == nil then
-		return {
-			roots = roots,
-			keep = keep,
-			excluded = excluded,
-			created = created,
-			connections = connections,
-		}
-	end
-
-	local ws = safeGetService(gameRoot, "Workspace")
-	if ws ~= nil then
-		table.insert(roots, ws)
-		local okTerrain, terrain = pcall(function() return (ws :: any).Terrain end)
-		if okTerrain and terrain ~= nil then keep[terrain] = true end
-		local okCam, cam = pcall(function() return (ws :: any).CurrentCamera end)
-		if okCam and cam ~= nil then keep[cam] = true end
-	end
-
-	local lighting = safeGetService(gameRoot, "Lighting")
-	if lighting ~= nil then table.insert(roots, lighting) end
-
-	local sound = safeGetService(gameRoot, "SoundService")
-	if sound ~= nil then table.insert(roots, sound) end
-
-	local rs = safeGetService(gameRoot, "ReplicatedStorage")
-	if rs ~= nil then
-		table.insert(roots, rs)
-		local okCh, rsChildren = pcall(function() return rs:GetChildren() end)
-		if okCh and type(rsChildren) == "table" then
-			for _, ch in rsChildren do
-				if STATIC_RS_CONTAINERS[ch.Name] then excluded[ch] = true end
+	for _, name in { "Workspace", "Lighting", "SoundService", "ReplicatedStorage" } do
+		local svc = safeSvc(dm, name)
+		if svc ~= nil then
+			table.insert(roots, svc)
+			if name == "Workspace" then
+				for _, prop in { "Terrain", "CurrentCamera" } do
+					local ok, v = pcall(function() return (svc :: any)[prop] end)
+					if ok and v ~= nil then keep[v] = true end
+				end
+			elseif name == "ReplicatedStorage" then
+				local okCh, ch = pcall(function() return svc:GetChildren() end)
+				if okCh and type(ch) == "table" then
+					for _, c in ch do
+						if STATIC_RS[c.Name] then excluded[c] = true end
+					end
+				end
 			end
 		end
 	end
-
-	local players = safeGetService(gameRoot, "Players")
-	if players ~= nil then
-		local okLp, lp = pcall(function() return (players :: any).LocalPlayer end)
-		if okLp and lp ~= nil then
-			local okPg, pg = pcall(function() return lp:FindFirstChildOfClass("PlayerGui") end)
-			if okPg and pg ~= nil then table.insert(roots, pg) end
-		end
-	end
+	local plrs = safeSvc(dm, "Players")
+	local okLp, lp = pcall(function() return if plrs ~= nil then (plrs :: any).LocalPlayer else nil end)
+	local okPg, pg = pcall(
+		function() return if okLp and lp ~= nil then lp:FindFirstChildOfClass("PlayerGui") else nil end
+	)
+	if okPg and pg ~= nil then table.insert(roots, pg) end
 
 	for _, root in roots do
-		collectExisting(root, keep, excluded)
-		local okConn, conn: RBXScriptConnection? = pcall(function()
+		keep[root] = true
+		walkChildren(root, excluded, function(ch) keep[ch] = true end)
+		local okC, conn: RBXScriptConnection? = pcall(function()
 			return root.DescendantAdded:Connect(function(inst: Instance)
 				if not keep[inst] and not isUnderExcluded(inst, excluded) then table.insert(created, inst) end
 			end)
 		end)
-		if okConn and conn ~= nil then table.insert(connections, conn) end
+		if okC and conn ~= nil then table.insert(conns, conn) end
 	end
-
-	return {
-		roots = roots,
-		keep = keep,
-		excluded = excluded,
-		created = created,
-		connections = connections,
-	}
+	return { roots = roots, keep = keep, excluded = excluded, created = created, connections = conns }
 end
 
---- Destroys all instances created since `snap` in LIFO order and returns the count destroyed.
 function sweep.restore(snap: Snapshot): number
-	for _, conn in snap.connections do
-		pcall(function() conn:Disconnect() end)
+	for _, c in snap.connections do
+		pcall(function() c:Disconnect() end)
 	end
 	table.clear(snap.connections)
-
 	local destroyed = 0
-
-	-- Destroy tracked `DescendantAdded` instances in strict LIFO order.
-	for i = #snap.created, 1, -1 do
-		local inst = snap.created[i]
-		if not snap.keep[inst] and not isUnderExcluded(inst, snap.excluded) then
-			pcall(function()
-				if inst.Parent ~= nil then
-					inst:Destroy()
-					destroyed += 1
-				end
-			end)
+	local function destroyList(list: { Instance }, filter: boolean)
+		for i = #list, 1, -1 do
+			local inst = list[i]
+			if not filter or (not snap.keep[inst] and not isUnderExcluded(inst, snap.excluded)) then
+				pcall(function()
+					if inst.Parent ~= nil then
+						inst:Destroy()
+						destroyed += 1
+					end
+				end)
+			end
 		end
 	end
-
-	-- Catch any reparented instances not already destroyed.
+	destroyList(snap.created, true)
 	local stragglers: { Instance } = {}
 	for _, root in snap.roots do
-		collectStragglers(root, snap.keep, snap.excluded, stragglers)
-	end
-	for i = #stragglers, 1, -1 do
-		local inst = stragglers[i]
-		pcall(function()
-			if inst.Parent ~= nil then
-				inst:Destroy()
-				destroyed += 1
-			end
+		walkChildren(root, snap.excluded, function(ch)
+			if not snap.keep[ch] then table.insert(stragglers, ch) end
 		end)
 	end
-
+	destroyList(stragglers, false)
 	return destroyed
 end
 
---- Runs `fn()` and restores the DataModel snapshot afterward even if `fn()` throws.
 function sweep.around(fn: () -> (), options: SweepOptions?)
 	local snap = sweep.snapshot(options)
 	local ok, err = pcall(fn :: () -> ...any)

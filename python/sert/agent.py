@@ -1,707 +1,343 @@
-"""Token-minimal agent output formatters, mode detection, and JSON envelopes."""
+"""Token-efficient `--agent` and structured `--format json` output formatters for `sert`."""
 
 from __future__ import annotations
 
-import difflib
+from collections.abc import Mapping, Sequence
 import json
 import os
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+import re
+from typing import Any
 
-from sert import coverage as coverage_mod
-from sert import markers as markers_mod
-from sert.markers import SKIP_REASONS
+from . import VERSION
+from . import markers as markers_mod
 
-VALID_FORMATS = ("human", "agent", "json")
-_TRUTHY = ("1", "true", "yes", "on")
-
-
-def _get_field(obj: Any, name: str, default: Any = None) -> Any:
-    if obj is None:
-        return default
-    if isinstance(obj, Mapping):
-        return obj.get(name, default)
-    return getattr(obj, name, default)
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+SCHEMA_VERSION, MAX_DIFF_PATHS, MAX_SNIPPET_LINES, MAX_AGENT_MUTANTS, MAX_AGENT_DIAGNOSTICS, MAX_AGENT_UNCOVERED = "1", 8, 5, 25, 40, 20
+_SEVERITY_ORDER = {"error": 0, "warning": 1, "info": 2, "notice": 3}
 
 
-def output_format(args: Any = None, *, env: Mapping[str, str] | None = None) -> str:
-    """Resolve output mode: ``"human" | "agent" | "json"``.
-
-    Defaults to ``"human"`` unless ``--format=agent|json``, ``--json``,
-    ``--agent``, or ``SERT_AGENT=1`` is set.
-    """
-    fmt = _get_field(args, "format", None)
-    if isinstance(fmt, str):
-        normed = fmt.strip().lower()
-        if normed in ("human", "agent", "json"):
-            return normed
-
-    if bool(_get_field(args, "json", False)):
-        return "json"
-    if bool(_get_field(args, "agent", False)):
-        return "agent"
-
-    env_map = os.environ if env is None else env
-    raw_env = str(env_map.get("SERT_AGENT", "")).strip().lower()
-    if raw_env in _TRUTHY:
-        return "agent"
-    return "human"
+def strip_ansi(text: str) -> str:
+    return _ANSI_RE.sub("", text)
 
 
-def is_agent_mode(args: Any = None, *, env: Mapping[str, str] | None = None) -> bool:
-    """Return ``True`` when the active output format is ``"agent"``."""
+def output_format(args: Any, *, env: Mapping[str, str] | None = None, default: str = "human") -> str:
+    if (explicit := getattr(args, "format", None)) in ("human", "agent", "json"):
+        return str(explicit)
+    src_env = os.environ if env is None else env
+    return "agent" if (getattr(args, "agent", False) or str(src_env.get("SERT_AGENT", "")).strip().lower() in ("1", "true", "yes", "on")) else default
+
+
+def is_agent_mode(args: Any, *, env: Mapping[str, str] | None = None) -> bool:
     return output_format(args, env=env) == "agent"
 
 
-def json_envelope(
-    command: str,
-    status: str | int,
-    *,
-    summary: dict[str, Any] | None = None,
-    errors: list[Any] | None = None,
-    data: dict[str, Any] | None = None,
-    exit_code: int | None = None,
-) -> dict[str, Any]:
-    """Build a uniform machine-readable JSON envelope for CLI commands."""
-    if isinstance(status, int) and not isinstance(status, bool):
-        resolved_code = status if exit_code is None else exit_code
-        resolved_status = "ok" if status == 0 else ("failed" if status == 1 else "error")
-    else:
-        resolved_status = str(status)
-        if exit_code is not None:
-            resolved_code = exit_code
-        elif resolved_status == "ok":
-            resolved_code = 0
-        elif resolved_status in ("fail", "failed"):
-            resolved_status = "failed"
-            resolved_code = 1
-        else:
-            resolved_code = 2
+is_agent = is_agent_mode
 
+
+def is_json(args: Any, *, env: Mapping[str, str] | None = None) -> bool:
+    return output_format(args, env=env) == "json"
+
+
+def json_dumps_compact(obj: Any) -> str:
+    return json.dumps(obj, separators=(",", ":"), ensure_ascii=False, sort_keys=True)
+
+
+def json_envelope(command: str, status_or_code: int | str, *, summary: dict[str, Any] | None = None, data: Any = None, errors: list[str] | None = None, exit_code: int | None = None) -> dict[str, Any]:
+    if isinstance(status_or_code, int):
+        code, status = int(status_or_code), ("ok" if status_or_code == 0 else ("timeout" if status_or_code == 3 else ("error" if status_or_code == 2 else "failed")))
+    else:
+        status = str(status_or_code)
+        code = int(exit_code) if exit_code is not None else (0 if status == "ok" else (3 if status == "timeout" else (2 if status == "error" else 1)))
     return {
-        "version": 1,
-        "command": command,
-        "status": resolved_status,
-        "exit_code": resolved_code,
-        "summary": dict(summary or {}),
-        "errors": list(errors or []),
-        "data": dict(data or {}),
+        "version": 1, "schema_version": SCHEMA_VERSION, "sert_version": VERSION, "command": command, "status": status, "exit_code": code,
+        **({"summary": summary} if summary is not None else {}), **({"data": data} if data is not None else {}), **({"errors": list(errors)} if errors else {}),
     }
 
 
-def json_dumps_compact(payload: Any) -> str:
-    return json.dumps(payload, separators=(",", ":"), default=str)
+def _rel_path(path_str: str | None, root: Path | None) -> str:
+    if not path_str:
+        return ""
+    s = str(path_str).replace("\\", "/").removeprefix("./")
+    if root is not None and (p := Path(path_str)).is_absolute():
+        try:
+            return p.resolve().relative_to(root.resolve()).as_posix()
+        except (OSError, ValueError):
+            pass
+    return s
 
 
-def _trim(text: str, limit: int = 240) -> str:
-    cleaned = " ".join(text.splitlines()) if "\n" not in text else text
-    if len(cleaned) <= limit:
-        return cleaned
-    return cleaned[: limit - 3] + "..."
-
-
-def _snippet_lines(root: Path | None, file_path: str | None, line: int | None, cache: dict[Path, list[str]]) -> list[str]:
-    if root is None or not file_path or not isinstance(line, int) or line <= 0:
+def _snippet_for(root: Path | None, file_path: str | None, line: int | None, radius: int = 1) -> list[str]:
+    if not root or not file_path or not line or line < 1:
         return []
-    rel = coverage_mod.norm(str(file_path).lstrip("@="), root)
-    if not rel:
-        return []
-    candidate = (Path(root) / rel).resolve()
+    p = Path(file_path) if Path(file_path).is_absolute() else root / file_path
     try:
-        if not candidate.is_relative_to(Path(root).resolve()) or not candidate.is_file():
-            return []
+        raw = p.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return []
-
-    lines = cache.get(candidate)
-    if lines is None:
-        try:
-            lines = candidate.read_text(encoding="utf-8", errors="replace").splitlines()
-        except OSError:
-            lines = []
-        cache[candidate] = lines
-    if not lines or line > len(lines):
-        return []
-
-    start = max(1, line - 1)
-    end = min(len(lines), line + 1)
-    width = len(str(end))
-    rendered: list[str] = []
-    for ln in range(start, end + 1):
-        marker = ">" if ln == line else " "
-        src_line = lines[ln - 1]
-        if len(src_line) > 140:
-            src_line = src_line[:137] + "..."
-        rendered.append(f"  {marker} {ln:>{width}} | {src_line}")
-    return rendered
+    s = max(1, line - radius)
+    e = min(len(raw), line + radius, s + MAX_SNIPPET_LINES - 1)
+    return [f"  {'>' if idx == line else ' '} {idx} | {raw[idx - 1].rstrip()}" for idx in range(s, e + 1)]
 
 
-def compact_diff(expected: Any, actual: Any, *, max_lines: int = 12) -> list[str]:
-    """Render a short path/line diff without flooding context."""
-    if isinstance(expected, str) and isinstance(actual, str):
-        if "\n" in expected or "\n" in actual:
-            diff_lines = list(
-                difflib.unified_diff(
-                    expected.splitlines(),
-                    actual.splitlines(),
-                    fromfile="expected",
-                    tofile="actual",
-                    lineterm="",
-                    n=1,
-                )
-            )
-            if len(diff_lines) > max_lines:
-                diff_lines = diff_lines[:max_lines] + [f"... (+{len(diff_lines) - max_lines} diff lines)"]
-            return [f"  {ln}" for ln in diff_lines]
-        return [f"  - {_trim(expected, 120)}", f"  + {_trim(actual, 120)}"]
-
-    path_diffs = _find_path_diffs(expected, actual, limit=4)
-    if path_diffs:
-        return [f"  {line}" for line in path_diffs]
-    return [f"  - {_trim(repr(expected), 120)}", f"  + {_trim(repr(actual), 120)}"]
+def _compact_repr(val: Any, limit: int = 80) -> str:
+    t = repr(val) if isinstance(val, str) else json.dumps(val, ensure_ascii=False, sort_keys=True)
+    return t if len(t) <= limit else t[: limit - 3] + "..."
 
 
-def _find_path_diffs(expected: Any, actual: Any, prefix: str = "$", *, limit: int = 4) -> list[str]:
-    if expected == actual:
-        return []
-    diffs: list[str] = []
-    if isinstance(expected, Mapping) and isinstance(actual, Mapping):
-        for key in sorted(set(expected) | set(actual), key=str):
-            sub_path = f"{prefix}.{key}"
-            if key not in expected:
-                diffs.append(f"{sub_path}: missing -> +{actual[key]!r}")
-            elif key not in actual:
-                diffs.append(f"{sub_path}: -{expected[key]!r} -> missing")
-            else:
-                diffs.extend(_find_path_diffs(expected[key], actual[key], sub_path, limit=limit - len(diffs)))
-            if len(diffs) >= limit:
-                break
-        return diffs[:limit]
-    if isinstance(expected, list) and isinstance(actual, list):
-        common = min(len(expected), len(actual))
-        for idx in range(common):
-            if expected[idx] != actual[idx]:
-                diffs.extend(_find_path_diffs(expected[idx], actual[idx], f"{prefix}[{idx}]", limit=limit - len(diffs)))
-            if len(diffs) >= limit:
-                break
-        if len(expected) != len(actual) and len(diffs) < limit:
-            diffs.append(f"{prefix}.length: -{len(expected)} +{len(actual)}")
-        return diffs[:limit]
-    return [f"{prefix}: -{expected!r} +{actual!r}"]
+def _value_diff(exp: Any, act: Any, path: str = "$", out: list[str] | None = None) -> list[str]:
+    out = [] if out is None else out
+    if len(out) >= MAX_DIFF_PATHS:
+        return out
+    if type(exp) is not type(act):
+        out.append(f"{path}: -{_compact_repr(exp)} +{_compact_repr(act)}")
+    elif isinstance(exp, dict):
+        for k in sorted(set(exp) | set(act), key=str):
+            if len(out) >= MAX_DIFF_PATHS: break
+            kp = f"{path}.{k}" if isinstance(k, str) and k.isidentifier() else f"{path}[{k!r}]"
+            if k not in exp: out.append(f"{kp}: +{_compact_repr(act[k])}")
+            elif k not in act: out.append(f"{kp}: -{_compact_repr(exp[k])}")
+            elif exp[k] != act[k]: _value_diff(exp[k], act[k], kp, out)
+    elif isinstance(exp, list):
+        for i in range(max(len(exp), len(act))):
+            if len(out) >= MAX_DIFF_PATHS: break
+            kp = f"{path}[{i + 1}]"
+            if i >= len(exp): out.append(f"{kp}: +{_compact_repr(act[i])}")
+            elif i >= len(act): out.append(f"{kp}: -{_compact_repr(exp[i])}")
+            elif exp[i] != act[i]: _value_diff(exp[i], act[i], kp, out)
+    elif exp != act:
+        out.append(f"{path}: -{_compact_repr(exp)} +{_compact_repr(act)}")
+    return out
 
 
-def format_skipped_targets(skipped_by_reason: Mapping[str, int] | None) -> str | None:
-    if not skipped_by_reason:
-        return None
-    parts: list[str] = []
-    for reason in SKIP_REASONS:
-        count = skipped_by_reason.get(reason, 0)
-        if isinstance(count, int) and count > 0:
-            parts.append(f"{reason}={count}")
-    for reason in sorted(skipped_by_reason):
-        if reason in SKIP_REASONS:
-            continue
-        count = skipped_by_reason[reason]
-        if isinstance(count, int) and count > 0:
-            parts.append(f"{reason}={count}")
-    if not parts:
-        return None
-    return "SKIPPED_TARGETS " + " ".join(parts)
-
-
-def format_regressions_block(tokens: Sequence[str]) -> list[str]:
-    unique = list(dict.fromkeys(str(tok) for tok in tokens if tok))
-    if not unique:
-        return []
-    if len(unique) == 1:
-        return [f'regressions = {{ "{unique[0]}" }}']
-    quoted = ", ".join(f'"{tok}"' for tok in unique)
-    return [f"regressions = {{ {quoted} }}"]
+def _format_regressions(tokens: Sequence[str]) -> list[str]:
+    uniq = list(dict.fromkeys(str(t) for t in tokens if t))
+    return [f"  pin: {{ regressions = {{ {', '.join(json.dumps(t) for t in uniq)} }} }}"] if uniq else []
 
 
 def _format_ns(ns: int | float | None) -> str:
-    if not isinstance(ns, (int, float)):
-        return "0ns"
-    if ns >= 1_000_000_000:
-        return f"{ns / 1_000_000_000:.2f}s"
-    if ns >= 1_000_000:
-        return f"{ns / 1_000_000:.2f}ms"
-    if ns >= 1_000:
-        return f"{ns / 1_000:.2f}us"
+    if not isinstance(ns, (int, float)) or isinstance(ns, bool): return "0ns"
+    if ns >= 1_000_000_000: return f"{ns / 1_000_000_000:.2f}s"
+    if ns >= 1_000_000: return f"{ns / 1_000_000:.2f}ms"
+    if ns >= 1_000: return f"{ns / 1_000:.2f}us"
     return f"{ns:.0f}ns"
-
-
-def _collect_from_parsed(
-    parsed: markers_mod.Parsed,
-    failures: list[dict[str, Any]],
-    skipped_by_reason: dict[str, int],
-    zero_assertion_tests: list[str],
-    tautologies: list[dict[str, Any]],
-    regression_tokens: list[str],
-    snapshots: list[dict[str, Any]],
-    *,
-    collect_tests: bool = True,
-) -> tuple[int, int, int]:
-    if collect_tests:
-        for test in parsed.tests:
-            if test.get("status") in ("fail", "error"):
-                failures.append(test)
-    for reason, count in getattr(parsed, "skipped_by_reason", {}).items():
-        skipped_by_reason[reason] = skipped_by_reason.get(reason, 0) + int(count)
-    zero_assertion_tests.extend(getattr(parsed, "zero_assertion_tests", ()))
-    tautologies.extend(getattr(parsed, "tautologies", ()))
-    snapshots.extend(getattr(parsed, "snapshots", ()))
-    for reg in getattr(parsed, "regressions", ()):
-        tok = reg.get("token") or reg.get("replay") if isinstance(reg, Mapping) else str(reg)
-        if tok:
-            regression_tokens.append(str(tok))
-
-    summary = parsed.results or {}
-    if summary:
-        return (
-            int(summary.get("passed", 0) or 0),
-            int(summary.get("failed", 0) or 0),
-            int(summary.get("skipped", 0) or 0),
-        )
-    passed = sum(1 for t in parsed.tests if t.get("status") in ("pass", "flaky"))
-    f = sum(1 for t in parsed.tests if t.get("status") in ("fail", "error"))
-    s = sum(1 for t in parsed.tests if t.get("status") == "skip")
-    return passed, f, s
-
-
-def format_run_agent(result: Any, *, root: Path | None = None) -> str:
-    """Format test run results with failing tests, snippets, diffs, and skipped notices."""
-    snippet_cache: dict[Path, list[str]] = {}
-    passed = failed = skipped = 0
-    duration_ms = 0
-    failures: list[dict[str, Any]] = []
-    flaky_tests: list[dict[str, Any]] = []
-    runtime_errors: list[dict[str, Any]] = []
-    skipped_by_reason: dict[str, int] = {}
-    zero_assertion_tests: list[str] = []
-    tautologies: list[dict[str, Any]] = []
-    regression_tokens: list[str] = []
-    snapshots: list[dict[str, Any]] = []
-
-    if isinstance(result, Mapping):
-        passed = int(result.get("passed", 0) or 0)
-        failed = int(result.get("failed", 0) or 0)
-        skipped = int(result.get("skipped", 0) or 0)
-        duration_ms = int(result.get("duration_ms", round(float(result.get("wall_s", 0.0)) * 1000)))
-        if "failures" in result:
-            failures = list(result.get("failures") or ())
-        else:
-            failures = [t for t in (result.get("tests") or ()) if t.get("status") in ("fail", "error")]
-        flaky_tests = [t for t in (result.get("tests") or ()) if t.get("status") == "flaky" or t.get("flaky")]
-        runtime_errors = list(result.get("errors", ()))
-        skipped_by_reason = {str(k): int(v) for k, v in (result.get("skipped_by_reason") or {}).items()}
-        zero_assertion_tests = [str(x) for x in result.get("zero_assertion_tests", ())]
-        tautologies = list(result.get("tautologies", ()))
-        for reg in result.get("regressions", ()):
-            tok = reg.get("token") or reg.get("replay") if isinstance(reg, Mapping) else str(reg)
-            if tok:
-                regression_tokens.append(str(tok))
-        snapshots = list(result.get("snapshots", ()))
-        exit_status = result.get("status", result.get("code", 0))
-    elif isinstance(result, markers_mod.Parsed):
-        passed, failed, skipped = _collect_from_parsed(
-            result,
-            failures,
-            skipped_by_reason,
-            zero_assertion_tests,
-            tautologies,
-            regression_tokens,
-            snapshots,
-        )
-        flaky_tests = [t for t in result.tests if t.get("status") == "flaky" or t.get("flaky")]
-        exit_status = 1 if failed > 0 or failures else 0
-    else:
-        entries = list(_get_field(result, "entries", ()) or ())
-        result_tests = list(_get_field(result, "tests", ()) or ())
-        if result_tests:
-            failures.extend(t for t in result_tests if t.get("status") in ("fail", "error"))
-            flaky_tests.extend(t for t in result_tests if t.get("status") == "flaky" or t.get("flaky"))
-            counts = _get_field(result, "counts", {}) or {}
-            passed = int(counts.get("passed", 0) or 0)
-            failed = int(counts.get("failed", 0) or 0)
-            skipped = int(counts.get("skipped", 0) or 0)
-
-        entry_seconds = 0.0
-        entry_skipped = 0
-        for entry in entries:
-            entry_seconds += float(_get_field(entry, "seconds", 0.0) or 0.0)
-            parsed = _get_field(entry, "parsed", None)
-            if parsed is None:
-                output_text = _get_field(entry, "output", "")
-                if output_text:
-                    parsed = markers_mod.parse(output_text)
-            if parsed is not None:
-                ep, ef, es = _collect_from_parsed(
-                    parsed,
-                    failures,
-                    skipped_by_reason,
-                    zero_assertion_tests,
-                    tautologies,
-                    regression_tokens,
-                    snapshots,
-                    collect_tests=not result_tests,
-                )
-                if not result_tests:
-                    flaky_tests.extend(t for t in parsed.tests if t.get("status") == "flaky" or t.get("flaky"))
-                entry_skipped += es
-                if not result_tests:
-                    passed += ep
-                    failed += ef
-                    skipped += es
-            if _get_field(entry, "timed_out", False):
-                runtime_errors.append({"file": _get_field(entry, "entry", ""), "message": "timed out"})
-            elif (code := _get_field(entry, "code", 0)) not in (0, None):
-                entry_name = _get_field(entry, "entry", "")
-                if not any(f.get("entry") == entry_name or f.get("file") == entry_name for f in failures):
-                    runtime_errors.append({"file": entry_name, "message": f"exited with code {code}"})
-
-        reason_total = sum(v for v in skipped_by_reason.values() if isinstance(v, int))
-        skipped = max(skipped, entry_skipped, reason_total)
-        wall_s = _get_field(result, "wall_s", None)
-        duration_ms = round(float(wall_s if wall_s is not None else entry_seconds) * 1000)
-        exit_status = _get_field(result, "status", _get_field(result, "code", 0))
-
-    status = "FAIL" if (failed > 0 or failures or runtime_errors or exit_status not in (0, None)) else "OK"
-    flaky_tag = f" flaky={len(flaky_tests)}" if flaky_tests else ""
-    lines = [f"{status} passed={passed} failed={failed} skipped={skipped}{flaky_tag} duration={duration_ms}ms"]
-
-    for fail in failures:
-        name = fail.get("name") or fail.get("test") or "(unnamed)"
-        raw_file = fail.get("file") or fail.get("source")
-        line = fail.get("line")
-        loc = f"{coverage_mod.norm(str(raw_file), root)}:{line}" if raw_file and line else (coverage_mod.norm(str(raw_file), root) if raw_file else "unknown")
-        lines.append(f"FAIL {name} ({loc})")
-        lines.extend(_snippet_lines(root, raw_file, line, snippet_cache))
-        if "expected" in fail and "actual" in fail:
-            lines.extend(compact_diff(fail["expected"], fail["actual"]))
-        elif fail.get("message"):
-            lines.append(f"  {_trim(str(fail['message']))}")
-        if replay := (fail.get("replay") or fail.get("token")):
-            regression_tokens.append(str(replay))
-
-    for flaky_item in flaky_tests:
-        fname = flaky_item.get("name") or "(unnamed)"
-        attempts = flaky_item.get("attempts")
-        att_text = f" (passed on attempt {attempts})" if attempts else " (passed on retry)"
-        lines.append(f"FLAKY {fname}{att_text}")
-
-    for err in runtime_errors:
-        raw_file = err.get("file") or err.get("source")
-        line = err.get("line")
-        loc = f" ({coverage_mod.norm(str(raw_file), root)}:{line})" if raw_file and line else ""
-        msg = err.get("message") or err.get("error") or str(err)
-        lines.append(f"ERROR{loc}: {_trim(str(msg))}")
-        lines.extend(_snippet_lines(root, raw_file, line, snippet_cache))
-
-    for snap in snapshots:
-        raw_file = snap.get("file") or ""
-        loc = snap.get("line") or snap.get("key") or snap.get("ordinal") or ""
-        norm_file = coverage_mod.norm(str(raw_file), root) if raw_file else "<unknown>"
-        if snap.get("previous") != snap.get("actual"):
-            lines.append(f"SNAPSHOT {norm_file}:{loc}")
-            lines.extend(compact_diff(snap.get("previous"), snap.get("actual"), max_lines=10))
-
-    lines.extend(format_regressions_block(regression_tokens))
-
-    if skipped_notice := format_skipped_targets(skipped_by_reason):
-        lines.append(skipped_notice)
-    if zero_assertion_tests:
-        preview = ", ".join(zero_assertion_tests[:6])
-        suffix = f" (+{len(zero_assertion_tests) - 6} more)" if len(zero_assertion_tests) > 6 else ""
-        lines.append(f"ZERO_ASSERTIONS {len(zero_assertion_tests)}: {preview}{suffix}")
-    for taut in tautologies[:6]:
-        t_file = coverage_mod.norm(str(taut.get("file", "")), root) if taut.get("file") else "?"
-        t_line = taut.get("line", 0)
-        lines.append(f"TAUTOLOGY {t_file}:{t_line} {_trim(str(taut.get('message') or taut.get('kind') or 'tautological assertion'))}")
-    if len(tautologies) > 6:
-        lines.append(f"... (+{len(tautologies) - 6} more tautologies)")
-
-    return "\n".join(lines)
-
-
-def format_lint_agent(diagnostics: Sequence[Any], *, root: Path | None = None, limit: int = 30) -> str:
-    """Format lint diagnostics (`(file, line, msg)` tuples or dicts) in compact agent form."""
-    if not diagnostics:
-        return "OK lint=0"
-    snippet_cache: dict[Path, list[str]] = {}
-    lines = [f"FAIL lint={len(diagnostics)}"]
-    for item in diagnostics[:limit]:
-        if isinstance(item, Mapping):
-            raw_file = str(item.get("file", ""))
-            line = int(item.get("line", 0) or 0)
-            msg = str(item.get("message", ""))
-            tool = item.get("tool") or item.get("rule")
-            prefix = f"[{tool}] " if tool else ""
-        else:
-            raw_file, line, msg = item[0], int(item[1]), str(item[2])
-            prefix = ""
-        norm_file = coverage_mod.norm(raw_file, root) if raw_file else "<unknown>"
-        loc = f"{norm_file}:{line}" if line > 0 else norm_file
-        lines.append(f"{loc} {prefix}{_trim(msg, 180)}")
-        lines.extend(_snippet_lines(root, raw_file, line, snippet_cache))
-    if len(diagnostics) > limit:
-        lines.append(f"... (+{len(diagnostics) - limit} more diagnostics)")
-    return "\n".join(lines)
-
-
-def format_coverage_agent(files: Mapping[str, Mapping[int, int | bool]], *, minimum: float | None = None) -> str:
-    """Format coverage showing only files with uncovered lines."""
-    total = 0
-    covered = 0
-    gaps: list[tuple[float, str, int, int, str]] = []
-    for rel in sorted(files):
-        line_map = files[rel]
-        file_total = len(line_map)
-        file_hit = sum(1 for v in line_map.values() if v)
-        total += file_total
-        covered += file_hit
-        if file_total > 0 and file_hit < file_total:
-            pct = 100.0 * file_hit / file_total
-            gaps.append((pct, rel, file_hit, file_total, coverage_mod._uncovered_ranges(line_map)))
-
-    overall = (100.0 * covered / total) if total else 100.0
-    failed = minimum is not None and overall < minimum
-    status = "FAIL" if failed else "OK"
-    min_tag = f" min={minimum:.1f}%" if minimum is not None else ""
-    lines = [f"{status} coverage={overall:.1f}% ({covered}/{total}){min_tag}"]
-    if gaps:
-        gaps.sort(key=lambda item: (item[0], item[1]))
-        for pct, rel, hit, file_total, ranges in gaps[:25]:
-            lines.append(f"  {rel} {pct:.1f}% ({hit}/{file_total}) uncovered: {ranges}")
-        if len(gaps) > 25:
-            lines.append(f"  ... (+{len(gaps) - 25} more files with gaps)")
-    return "\n".join(lines)
-
-
-def format_mutate_agent(mutants: Sequence[Any], *, root: Path | None = None, limit: int = 20) -> str:
-    """Format mutation testing showing score and SURVIVED mutants only."""
-    snippet_cache: dict[Path, list[str]] = {}
-    killed = survived = timeout = uncovered = equiv = total = 0
-    survivors: list[Any] = []
-    for m in mutants:
-        total += 1
-        status = str(_get_field(m, "status", "PENDING")).upper()
-        if status in ("KILLED", "COMPILE_ERROR"):
-            killed += 1
-        elif status == "SURVIVED":
-            survived += 1
-            survivors.append(m)
-        elif status == "TIMEOUT":
-            timeout += 1
-        elif status == "UNCOVERED":
-            uncovered += 1
-        elif status in ("EQUIVALENT", "SKIPPED"):
-            equiv += 1
-
-    killable = killed + survived + timeout + uncovered
-    score = (100.0 * killed / killable) if killable else 100.0
-    head_status = "FAIL" if survived > 0 else "OK"
-    lines = [
-        f"{head_status} mutation_score={score:.1f}% killed={killed} survived={survived} "
-        f"timeout={timeout} uncovered={uncovered} total={total}"
-    ]
-    for m in survivors[:limit]:
-        mid = _get_field(m, "id", "?")
-        raw_file = str(_get_field(m, "file", ""))
-        line = int(_get_field(m, "line", 0) or 0)
-        op = _get_field(m, "op", "?")
-        orig = _trim(str(_get_field(m, "original", "")), 60)
-        mut = _trim(str(_get_field(m, "mutated", "")), 60)
-        norm_file = coverage_mod.norm(raw_file, root) if raw_file else "<unknown>"
-        lines.append(f"SURVIVED {mid} {norm_file}:{line} [{op}] `{orig}` -> `{mut}`")
-        lines.extend(_snippet_lines(root, raw_file, line, snippet_cache))
-    if len(survivors) > limit:
-        lines.append(f"... (+{len(survivors) - limit} more survived mutants)")
-    return "\n".join(lines)
-
-
-def format_audit_agent(report: Mapping[str, Any] | Sequence[Any], *, root: Path | None = None) -> str:
-    """Format test-quality audit findings (zero-assertion, tautologies, skips, stale snaps)."""
-    snippet_cache: dict[Path, list[str]] = {}
-    if not isinstance(report, Mapping):
-        items = list(report)
-        if not items:
-            return "OK audit=0"
-        lines = [f"FAIL audit_issues={len(items)}"]
-        for item in items[:25]:
-            raw_file = _get_field(item, "file", "")
-            line = _get_field(item, "line", 0)
-            msg = _get_field(item, "message", str(item))
-            norm_file = coverage_mod.norm(str(raw_file), root) if raw_file else "?"
-            lines.append(f"  {norm_file}:{line} {_trim(str(msg))}")
-            lines.extend(_snippet_lines(root, str(raw_file), line if isinstance(line, int) else None, snippet_cache))
-        return "\n".join(lines)
-
-    zero_assert = list(report.get("zero_assertion_tests", ()))
-    tautologies = list(report.get("tautologies", ()))
-    stale_snaps = list(report.get("stale_snapshots", ()))
-    issues = list(report.get("issues", ()))
-    skipped_by_reason = report.get("skipped_by_reason") or {}
-    issue_count = len(zero_assert) + len(tautologies) + len(stale_snaps) + len(issues)
-
-    status = "FAIL" if issue_count > 0 else "OK"
-    lines = [
-        f"{status} audit_issues={issue_count} zero_assertion={len(zero_assert)} "
-        f"tautologies={len(tautologies)} stale_snapshots={len(stale_snaps)}"
-    ]
-    for name in zero_assert[:15]:
-        lines.append(f"ZERO_ASSERTION {name}")
-    for taut in tautologies[:15]:
-        raw_file = str(taut.get("file", ""))
-        line = taut.get("line", 0)
-        norm_file = coverage_mod.norm(raw_file, root) if raw_file else "?"
-        lines.append(f"TAUTOLOGY {norm_file}:{line} {_trim(str(taut.get('message') or taut.get('kind') or ''))}")
-        lines.extend(_snippet_lines(root, raw_file, line if isinstance(line, int) else None, snippet_cache))
-    for stale in stale_snaps[:15]:
-        lines.append(f"STALE_SNAPSHOT {stale}")
-    for issue in issues[:15]:
-        if isinstance(issue, Mapping):
-            raw_file = str(issue.get("file", ""))
-            line = issue.get("line", 0)
-            norm_file = coverage_mod.norm(raw_file, root) if raw_file else "?"
-            lines.append(f"ISSUE {norm_file}:{line} {_trim(str(issue.get('message', '')))}")
-            lines.extend(_snippet_lines(root, raw_file, line if isinstance(line, int) else None, snippet_cache))
-        else:
-            lines.append(f"ISSUE {_trim(str(issue))}")
-    if skipped_notice := format_skipped_targets(skipped_by_reason):
-        lines.append(skipped_notice)
-    return "\n".join(lines)
-
-
-def format_verify_agent(report: Mapping[str, Any], *, root: Path | None = None) -> str:
-    """Format multi-stage verification results, expanding only failed stages."""
-    checks = report.get("checks", ())
-    if isinstance(checks, Mapping):
-        check_items = [{"name": k, **(v if isinstance(v, Mapping) else {"ok": bool(v)})} for k, v in checks.items()]
-    else:
-        check_items = list(checks)
-
-    failed_checks = [c for c in check_items if not _get_field(c, "ok", _get_field(c, "exit_code", 0) == 0)]
-    passed_names = [str(_get_field(c, "name", "?")) for c in check_items if c not in failed_checks]
-    status = "FAIL" if failed_checks else "OK"
-    lines = [f"{status} checks={len(check_items)} passed={len(passed_names)} failed={len(failed_checks)}"]
-    if passed_names:
-        lines.append("PASSED: " + ", ".join(passed_names))
-    for chk in failed_checks:
-        name = _get_field(chk, "name", "unknown")
-        lines.append(f"--- FAILED {name} ---")
-        if detail := _get_field(chk, "output", None) or _get_field(chk, "detail", None):
-            lines.append(str(detail).rstrip())
-        elif failures := _get_field(chk, "failures", None):
-            lines.append(format_run_agent({"failed": len(failures), "failures": failures}, root=root))
-    return "\n".join(lines)
-
-
-def format_fuzz_agent(report: Mapping[str, Any], *, root: Path | None = None) -> str:
-    """Format fuzz/property-testing output with shrunk counterexample and copy-paste regression token."""
-    snippet_cache: dict[Path, list[str]] = {}
-    iterations = int(report.get("iterations", report.get("runs", 0)) or 0)
-    passed = int(report.get("passed", 0) or 0)
-    failed = int(report.get("failed", 0) or 0)
-    seed = report.get("seed")
-    seed_part = f" seed={seed}" if seed is not None else ""
-    failures = list(report.get("failures", ()))
-    tokens: list[str] = [str(t) for t in report.get("regressions", ()) if t]
-
-    status = "FAIL" if (failed > 0 or failures) else "OK"
-    lines = [f"{status} fuzz iterations={iterations} passed={passed} failed={failed}{seed_part}"]
-    for fail in failures:
-        name = fail.get("name") or "(property)"
-        raw_file = fail.get("file")
-        line = fail.get("line")
-        norm_file = coverage_mod.norm(str(raw_file), root) if raw_file else ""
-        loc = f" ({norm_file}:{line})" if norm_file and line else (f" ({norm_file})" if norm_file else "")
-        lines.append(f"FAIL {name}{loc}")
-        lines.extend(_snippet_lines(root, raw_file, line, snippet_cache))
-        if "counterexample" in fail:
-            lines.append(f"  counterexample={_trim(repr(fail['counterexample']), 180)}")
-        if "expected" in fail and "actual" in fail:
-            lines.extend(compact_diff(fail["expected"], fail["actual"]))
-        elif fail.get("message"):
-            lines.append(f"  {_trim(str(fail['message']))}")
-        if tok := (fail.get("replay") or fail.get("token")):
-            tokens.append(str(tok))
-
-    lines.extend(format_regressions_block(tokens))
-    return "\n".join(lines)
 
 
 def _is_num(val: Any) -> bool:
     return isinstance(val, (int, float)) and not isinstance(val, bool)
 
 
-def format_bench_agent(
-    benchmarks: Sequence[Mapping[str, Any]],
-    *,
-    baseline: Sequence[Mapping[str, Any]] | Mapping[str, Any] | None = None,
-    regression_threshold: float = 0.15,
-) -> str:
-    """Format benchmark measurements (`[sert-x:bench]`) with optional baseline delta."""
+def _merge_parsed(parsed: markers_mod.Parsed, skips: dict[str, int], zeros: list[str], tauts: list[dict], regs: list[str], snaps: list[dict]) -> tuple[int, int, int]:
+    for r, c in parsed.skipped_by_reason.items():
+        if c: skips[r] = skips.get(r, 0) + int(c)
+    zeros.extend(parsed.zero_assertion_tests); tauts.extend(parsed.tautologies); snaps.extend(parsed.snapshots)
+    regs.extend(str(tok) for reg in parsed.regressions if (tok := (reg.get("token") or reg.get("replay") if isinstance(reg, Mapping) else str(reg))))
+    if parsed.results:
+        return int(parsed.results.get("passed", 0) or 0), int(parsed.results.get("failed", 0) or 0), int(parsed.results.get("skipped", 0) or 0)
+    return (
+        sum(1 for t in parsed.tests if t.get("status") in ("pass", "flaky")),
+        sum(1 for t in parsed.tests if t.get("status") == "fail"),
+        sum(1 for t in parsed.tests if t.get("status") == "skip"),
+    )
+
+
+def _skip_reason_line(skips: Mapping[str, Any]) -> str | None:
+    parts = [f"{k}={int(v)}" for k, v in skips.items() if v]
+    return ("SKIPPED_TARGETS " + " ".join(parts)) if parts else None
+
+
+def format_run_agent(result: Any, *, root: Path | None = None, command: str = "run", extra_hints: list[str] | None = None, counts: dict[str, int] | None = None, tests: list[dict[str, Any]] | None = None, duration_ms: float | None = None, skipped_by_reason: dict[str, int] | None = None) -> str:
+    skips, zeros, tauts, reg_tokens, snaps = dict(skipped_by_reason or {}), [], [], [], []
+    if isinstance(result, Mapping):
+        tests_list = list(tests if tests is not None else result.get("tests") or ())
+        c = dict(counts if counts is not None else result.get("counts") or {})
+        passed, failed, skipped = int(c.get("passed", result.get("passed", 0)) or 0), int(c.get("failed", result.get("failed", 0)) or 0), int(c.get("skipped", result.get("skipped", 0)) or 0)
+        dur, status_code = duration_ms if duration_ms is not None else result.get("duration_ms"), int(result.get("status", 1 if failed else 0))
+        for k, v in (result.get("skipped_by_reason") or {}).items():
+            if v: skips[str(k)] = skips.get(str(k), 0) + int(v)
+        zeros.extend(str(x) for x in result.get("zero_assertion_tests") or ()); tauts.extend(result.get("tautologies") or ()); snaps.extend(result.get("snapshots") or ())
+        reg_tokens.extend(str(tok) for r in result.get("regressions") or () if (tok := (r.get("token") or r.get("replay") if isinstance(r, Mapping) else str(r))))
+    elif isinstance(result, markers_mod.Parsed):
+        tests_list = list(tests if tests is not None else result.tests)
+        p, f, s = _merge_parsed(result, skips, zeros, tauts, reg_tokens, snaps)
+        c = dict(counts or {})
+        passed, failed, skipped, dur, status_code = int(c.get("passed", p)), int(c.get("failed", f)), int(c.get("skipped", s)), duration_ms, (1 if failed else 0)
+    else:
+        entries, tests_list, ep, ef, es = list(getattr(result, "entries", ()) or ()), list(tests if tests is not None else getattr(result, "tests", ()) or ()), 0, 0, 0
+        for e in entries:
+            if out_txt := getattr(e, "output", "") or "":
+                p, f, s = _merge_parsed(markers_mod.parse(out_txt), skips, zeros, tauts, reg_tokens, snaps)
+                ep, ef, es = ep + p, ef + f, es + s
+        c = dict(counts if counts is not None else getattr(result, "counts", {}) or {})
+        passed, failed, skipped = (int(c.get("passed", ep)) if c else ep), (int(c.get("failed", ef)) if c else ef), (int(c.get("skipped", es)) if c else es) or es
+        dur = duration_ms if duration_ms is not None else (sum(getattr(e, "seconds", 0.0) for e in entries) * 1000.0 if entries else None)
+        status_code = int(getattr(result, "status", 0))
+    flaky_tests = [t for t in tests_list if t.get("status") == "flaky" or t.get("flaky")]
+    head = " ".join([f"{'OK' if (status_code == 0 and failed == 0) else ('TIMEOUT' if status_code == 3 else 'FAIL')} passed={passed} failed={failed} skipped={skipped}", *([f"flaky={len(flaky_tests)}"] if flaky_tests else []), *([f"duration={int(round(dur))}ms"] if dur is not None else [])])
+    lines = [head]
+    for t in (t for t in tests_list if t.get("status") in ("fail", "error")):
+        rel, ln, name = _rel_path(t.get("file") or t.get("entry"), root), t.get("line"), strip_ansi(str(t.get("name") or "(unnamed)"))
+        loc = f"{rel}:{ln}" if (rel and ln) else rel
+        lines.append(f"FAIL {name} ({loc})" if loc else f"FAIL {name}")
+        if err_msg := strip_ansi(str(t.get("error") or t.get("message") or "")).strip(): lines.append(f"  {err_msg.splitlines()[0]}")
+        if "expected" in t and "actual" in t: lines.extend(f"  {dp}" for dp in _value_diff(t["expected"], t["actual"]))
+        lines.extend(_snippet_for(root, t.get("file") or t.get("entry"), ln, radius=1))
+        if tok := (t.get("replay") or t.get("token")):
+            reg_tokens.append(str(tok)); lines.append(f"  replay: sert {command} --filter {json.dumps(name)} --replay {tok}")
+        elif t.get("seed") is not None:
+            lines.append(f"  replay: sert {command} --filter {json.dumps(name)} --replay {t['seed']}")
+    lines.extend(_format_regressions(reg_tokens))
+    for ft in flaky_tests:
+        lines.append(f"FLAKY {strip_ansi(str(ft.get('name') or ''))} (passed on attempt {ft.get('attempts') or 2})")
+        if fe := strip_ansi(str(ft.get("firstError") or "")).strip(): lines.append(f"  first: {fe.splitlines()[0]}")
+    loc_of = lambda d: f"{_rel_path(d.get('file'), root)}:{d.get('line')}" if d.get("line") else _rel_path(d.get("file"), root)
+    lines.extend(f"SNAPSHOT {loc_of(s)} {s.get('kind', '')}".rstrip() for s in snaps)
+    if sl := _skip_reason_line(skips): lines.append(sl)
+    if zeros: lines.append(f"ZERO_ASSERTIONS {len(zeros)}: {', '.join(zeros[:8])}")
+    lines.extend(f"TAUTOLOGY {loc_of(t)} {t.get('message', '')}".strip() for t in tauts)
+    lines.extend(f"HINT {h}" for h in (extra_hints or ()))
+    return "\n".join(lines)
+
+
+def format_lint_agent(diagnostics: Sequence[Any], *, root: Path | None = None, max_items: int = MAX_AGENT_DIAGNOSTICS) -> str:
+    norm = lambda d: dict(d) if isinstance(d, Mapping) else ({"file": d[0] if len(d) > 0 else "", "line": d[1] if len(d) > 1 else None, "message": d[2] if len(d) > 2 else "", "severity": d[3] if len(d) > 3 else "error", "code": d[4] if len(d) > 4 else ""} if isinstance(d, (tuple, list)) else {"message": str(d), "severity": "error"})
+    items = sorted((norm(d) for d in diagnostics), key=lambda d: (_SEVERITY_ORDER.get(str(d.get("severity", "error")).lower(), 9), str(d.get("file", "")), int(d.get("line") or 0), str(d.get("code") or d.get("check") or "")))
+    if not items:
+        return "OK lint=0"
+    err_n = sum(1 for d in items if str(d.get("severity", "error")).lower() == "error")
+    lines = [f"{'FAIL' if err_n else 'OK'} lint={len(items)} errors={err_n} warnings={len(items) - err_n}"]
+    for d in items[:max_items]:
+        rel, ln, code = _rel_path(d.get("file"), root), d.get("line"), str(d.get("code") or d.get("check") or "").strip()
+        loc = f"{rel}:{ln}" if (rel and ln) else (rel or str(d.get("check") or "lint"))
+        msg = strip_ansi(str(d.get("message") or "")).strip().splitlines()[0] if d.get("message") else ""
+        lines.append(f"{loc}{' [' + code + ']' if code else ''}{' ' + msg if msg else ''}")
+        lines.extend(_snippet_for(root, d.get("file"), int(ln) if isinstance(ln, int) else None, radius=0))
+    if len(items) > max_items:
+        lines.append(f"... +{len(items) - max_items} more")
+    return "\n".join(lines)
+
+
+def _line_ranges(nums: list[int]) -> str:
+    if not nums: return ""
+    rs, s, p = [], nums[0], nums[0]
+    for n in nums[1:]:
+        if n == p + 1: p = n
+        else: rs.append(f"L{s}-L{p}" if s != p else f"L{s}"); s = p = n
+    rs.append(f"L{s}-L{p}" if s != p else f"L{s}")
+    return ",".join(rs[:8]) + (",..." if len(rs) > 8 else "")
+
+
+def format_coverage_agent(files: dict[str, dict[int, Any]], pct: float | None = None, *, minimum: float | None = None, uncovered_ranges_fn=None, root: Path | None = None, max_files: int = MAX_AGENT_UNCOVERED) -> str:
+    tot, hit = sum(len(l) for l in files.values()), sum(sum(1 for v in l.values() if v) for l in files.values())
+    pct = (100.0 * hit / tot if tot else 100.0) if pct is None else pct
+    lines = [f"{'FAIL' if (minimum is not None and pct < minimum) else 'OK'} coverage={pct:.1f}% ({hit}/{tot}){f' min={minimum:.1f}%' if minimum is not None else ''}"]
+    missed = sorted(((sum(1 for v in fm.values() if not v), rel, fm) for rel, fm in files.items() if any(not v for v in fm.values())), key=lambda it: (-it[0], it[1]))
+    for mc, rel, fm in missed[:max_files]:
+        ft = len(fm); fh = ft - mc
+        rstr = uncovered_ranges_fn(fm) if uncovered_ranges_fn else _line_ranges(sorted(ln for ln, h in fm.items() if not h))
+        lines.append(f"{_rel_path(rel, root)} {(100.0 * fh / ft if ft else 100.0):.1f}% ({fh}/{ft}) uncovered: {rstr}")
+    if len(missed) > max_files: lines.append(f"... +{len(missed) - max_files} more files")
+    return "\n".join(lines)
+
+
+def format_mutate_agent(mutants: Sequence[Any], *, root: Path | None = None, max_survivors: int = MAX_AGENT_MUTANTS, minimum: float | None = None) -> str:
+    killed = sum(1 for m in mutants if getattr(m, "status", "") == "KILLED")
+    survived = [m for m in mutants if getattr(m, "status", "") == "SURVIVED"]
+    uncov = sum(1 for m in mutants if getattr(m, "status", "") == "UNCOVERED")
+    to = sum(1 for m in mutants if getattr(m, "status", "") == "TIMEOUT")
+    scored = killed + len(survived) + uncov
+    score = (100.0 * killed / scored) if scored else 100.0
+    st = ("FAIL" if score < minimum else "OK") if minimum is not None else ("FAIL" if survived else "OK")
+    lines = [f"{st} mutation_score={score:.1f}% killed={killed} survived={len(survived)} uncovered={uncov} timeout={to}"]
+    for m in survived[:max_survivors]:
+        mid = getattr(m, "id", "")
+        lines.append(f"SURVIVED {f'{mid} ' if mid != '' else ''}{_rel_path(getattr(m, 'file', ''), root)}:{getattr(m, 'line', 0)} [{getattr(m, 'op', '')}] `{str(getattr(m, 'original', '')).strip()}` -> `{str(getattr(m, 'mutated', '')).strip()}`")
+        if sf := getattr(m, "spec_filter", ""): lines.append(f"  replay: sert run --filter {json.dumps(sf)}")
+    if len(survived) > max_survivors: lines.append(f"... +{len(survived) - max_survivors} more survivors")
+    return "\n".join(lines)
+
+
+def format_audit_agent(report: Mapping[str, Any], *, root: Path | None = None) -> str:
+    zero, tauts, vac, rems, exps, stale, iss = [list(report.get(k) or ()) for k in ("zero_assertion_tests", "tautologies", "vacuous_properties", "unfuzzed_remotes", "uncovered_exports", "stale_snapshots", "issues")]
+    failing = len(zero) + len(tauts) + len(vac) + len(rems) + len(stale) + len(iss) + (len(exps) if report.get("strict") else 0)
+    loc = lambda d: f"{_rel_path(d.get('file'), root)}:{d.get('line')}" if d.get("line") else _rel_path(d.get("file"), root)
+    lines = [
+        f"{'FAIL' if failing else 'OK'} audit_issues={failing} zero_assert={len(zero)} tautologies={len(tauts)} vacuous={len(vac)} unfuzzed_remotes={len(rems)} stale_snapshots={len(stale)} uncovered_exports={len(exps)}",
+        *(f"ZERO_ASSERTION {n}" for n in zero),
+        *(f"TAUTOLOGY {loc(t)} {t.get('kind', '')} {t.get('message', '')}".strip() for t in tauts),
+        *(f"VACUOUS {v.get('name', '')} {v.get('message', '')}".strip() for v in vac),
+        *(f"UNFUZZED_REMOTE {loc(r)} {r.get('remote', '')} ({r.get('kind', '')})".strip() for r in rems),
+        *(f"STALE_SNAPSHOT {s}" for s in stale),
+        *(f"UNCOVERED_EXPORT {e.get('span', '')} {e.get('name', '')}".strip() for e in exps[:MAX_AGENT_UNCOVERED]),
+        *([f"... +{len(exps) - MAX_AGENT_UNCOVERED} more uncovered exports"] if len(exps) > MAX_AGENT_UNCOVERED else []),
+        *(f"ISSUE {i.get('kind', '')} {i.get('message', '')}".strip() for i in iss),
+    ]
+    if sl := _skip_reason_line(report.get("skipped_by_reason") or {}): lines.append(sl)
+    return "\n".join(lines)
+
+
+def format_check_agent(stages: Sequence[Mapping[str, Any]], *, exit_code: int) -> str:
+    passed = [s["name"] for s in stages if s.get("status") == "ok" or s.get("ok") is True]
+    skipped = [s["name"] for s in stages if s.get("status") == "skipped"]
+    failed = [s for s in stages if s["name"] not in passed and s["name"] not in skipped]
+    lines = [f"{'OK' if exit_code == 0 else ('TIMEOUT' if exit_code == 3 else 'FAIL')} checks={len(stages)} passed={len(passed)} failed={len(failed)}"]
+    if passed: lines.append("PASSED: " + ", ".join(passed))
+    if skipped: lines.append("SKIPPED: " + ", ".join(skipped))
+    for s in failed:
+        lines.append(f"--- FAILED {s['name']} ---")
+        if body := str(s.get("detail") or s.get("output") or "").strip(): lines.extend(body.splitlines()[:35])
+    return "\n".join(lines)
+
+
+def format_verify_agent(report: Mapping[str, Any]) -> str:
+    checks = list(report.get("checks") or ())
+    return format_check_agent(checks, exit_code=0 if all(bool(c.get("ok")) for c in checks) else 1)
+
+
+def format_fuzz_agent(report: Mapping[str, Any], *, root: Path | None = None) -> str:
+    iters, passed, failed, seed = int(report.get("iterations", report.get("runs", 0)) or 0), int(report.get("passed", 0) or 0), int(report.get("failed", 0) or 0), report.get("seed")
+    failures, tokens = list(report.get("failures") or ()), [str(t) for t in report.get("regressions") or () if t]
+    st = "FAIL" if (failed > 0 or failures or int(report.get("exit_code", 0) or 0) != 0) else "OK"
+    corp = report.get("corpus_entries")
+    lines = [f"{st} fuzz iterations={iters} passed={passed} failed={failed}{f' seed={seed}' if seed is not None else ''}{f' corpus={corp}' if corp is not None else ''}"]
+    for fail in failures:
+        rel, ln = _rel_path(fail.get("file"), root), fail.get("line")
+        loc = f" ({rel}:{ln})" if (rel and ln) else (f" ({rel})" if rel else "")
+        lines.append(f"FAIL {fail.get('name') or '(property)'}{loc}")
+        lines.extend(_snippet_for(root, fail.get("file"), ln, radius=1))
+        if fail.get("counterexample") is not None: lines.append(f"  counterexample={_compact_repr(fail['counterexample'], 180)}")
+        if "expected" in fail and "actual" in fail: lines.extend(f"  {dp}" for dp in _value_diff(fail["expected"], fail["actual"]))
+        elif msg := (fail.get("message") or fail.get("error")): lines.extend(f"  {ml}" for ml in [x.strip() for x in str(msg).splitlines() if x.strip()][:3])
+        if tok := (fail.get("replay") or fail.get("token")): tokens.append(str(tok))
+    lines.extend(_format_regressions(tokens))
+    return "\n".join(lines)
+
+
+def format_bench_agent(benchmarks: Sequence[Mapping[str, Any]], *, baseline: Sequence[Mapping[str, Any]] | Mapping[str, Any] | None = None, regression_threshold: float = 0.15) -> str:
     if not benchmarks:
         return "OK benches=0"
-
-    base_map: dict[str, Mapping[str, Any]] = {}
+    bmap: dict[str, Mapping[str, Any]] = {}
     if isinstance(baseline, Mapping):
-        for k, v in baseline.items():
-            if isinstance(v, Mapping):
-                base_map[str(k)] = v
+        bmap.update({str(k): v for k, v in baseline.items() if isinstance(v, Mapping)})
     elif baseline is not None:
         for row in baseline:
             if isinstance(row, Mapping) and row.get("name"):
-                key = f"{row.get('file', '')}::{row['name']}" if row.get("file") else str(row["name"])
-                base_map[key] = row
-                base_map.setdefault(str(row["name"]), row)
-
-    regressions = 0
-    rows: list[str] = []
+                bmap[f"{row.get('file', '')}::{row['name']}" if row.get("file") else str(row["name"])] = row
+                bmap.setdefault(str(row["name"]), row)
+    regs, rows = 0, []
     for b in benchmarks:
-        name = str(b.get("name", "(bench)"))
-        median_ns = b.get("medianNs", 0)
-        iqr_ns = b.get("iqrNs", 0)
-        ops = b.get("opsPerSec", 0)
-        alloc_kb = b.get("allocKb", 0)
-        iters = b.get("iterations", 0)
-        samples = b.get("samples", 0)
-
-        delta_tag = ""
-        alloc_tag = ""
-        reg_hit = False
-        lookup_key = f"{b.get('file', '')}::{name}" if b.get("file") else name
-        prev = base_map.get(lookup_key) or base_map.get(name)
-        if prev:
-            prev_med = prev.get("medianNs")
-            if _is_num(prev_med) and prev_med > 0 and _is_num(median_ns):
-                ratio = (float(median_ns) - float(prev_med)) / float(prev_med)
-                pct = ratio * 100.0
-                if ratio > regression_threshold:
-                    reg_hit = True
-                    delta_tag = f" REGRESSION +{pct:.1f}%"
-                elif ratio < -regression_threshold:
-                    delta_tag = f" FASTER {pct:.1f}%"
-                else:
-                    delta_tag = f" {pct:+.1f}%"
-            prev_alloc = prev.get("allocKb")
-            if _is_num(prev_alloc) and _is_num(alloc_kb):
-                if prev_alloc > 0:
-                    aratio = (float(alloc_kb) - float(prev_alloc)) / float(prev_alloc)
-                    if aratio > regression_threshold:
-                        reg_hit = True
-                        alloc_tag = f" ALLOC_REGRESSION +{aratio * 100.0:.1f}%"
-                elif prev_alloc == 0 and float(alloc_kb) > 0:
-                    reg_hit = True
-                    alloc_tag = f" ALLOC_REGRESSION +100.0% (0.0->{float(alloc_kb):.1f}KB)"
-        if reg_hit:
-            regressions += 1
-
-        rows.append(
-            f"  {name}: median={_format_ns(median_ns)} iqr={_format_ns(iqr_ns)} "
-            f"ops={ops:.0f}/s alloc={alloc_kb:.1f}KB iters={iters}x{samples}{delta_tag}{alloc_tag}"
-        )
-
-    status = "FAIL" if regressions > 0 else "OK"
-    return "\n".join([f"{status} benches={len(benchmarks)} regressions={regressions}", *rows])
+        name, med, iqr, ops, alloc = str(b.get("name", "(bench)")), b.get("medianNs", 0), b.get("iqrNs", 0), b.get("opsPerSec", 0), b.get("allocKb", 0)
+        dtag = atag = ""
+        hit = False
+        if prev := (bmap.get(f"{b.get('file', '')}::{name}" if b.get("file") else name) or bmap.get(name)):
+            if _is_num(pm := prev.get("medianNs")) and pm > 0 and _is_num(med):
+                r = (float(med) - float(pm)) / float(pm)
+                hit, dtag = (True, f" REGRESSION +{r * 100.0:.1f}%") if r > regression_threshold else ((False, f" FASTER {r * 100.0:.1f}%") if r < -regression_threshold else (False, f" {r * 100.0:+.1f}%"))
+            if _is_num(pa := prev.get("allocKb")) and _is_num(alloc):
+                if pa > 0 and (ar := (float(alloc) - float(pa)) / float(pa)) > regression_threshold:
+                    hit, atag = True, f" ALLOC_REGRESSION +{ar * 100.0:.1f}%"
+                elif pa == 0 and float(alloc) > 0:
+                    hit, atag = True, f" ALLOC_REGRESSION +100.0% (0.0->{float(alloc):.1f}KB)"
+        regs += int(hit)
+        rows.append(f"  {name}: median={_format_ns(med)} iqr={_format_ns(iqr)} ops={ops:.0f}/s alloc={alloc:.1f}KB iters={b.get('iterations', 0)}x{b.get('samples', 0)}{dtag}{atag}")
+    return "\n".join([f"{'FAIL' if regs else 'OK'} benches={len(benchmarks)} regressions={regs}", *rows])

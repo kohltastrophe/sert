@@ -38,11 +38,10 @@ end)
 | --- | --- | --- |
 | `strict` | `true` | Validates class names, creatable vs non-creatable classes, read-only properties, property value types, and `Enum` items against the Roblox API schema (`strict = false` allows ad-hoc properties on mock instances). |
 | `signalBehavior` | `"Deferred"` | Queues signal listeners onto the active defer point and re-checks `connection.Connected` before invoking each handler. Pass `"Immediate"` to model legacy immediate places. |
-| `seed` | `1` | Deterministic seed for `math.random` and `Random.new()` inside `env:run` / `env:require`. |
-| `frame` | `1 / 60` | Default frame delta (seconds) used by `env:step()`, `env:frames()`, and `RunService` events. |
+| `frameRate` | `60` | Default simulation frame rate (Hz; step delta `1 / frameRate`) used by `env:step()`, `env:frames()`, and `RunService` events. |
 | `viewport` | `Vector2.new(1920, 1080)` | Initial `Workspace.CurrentCamera.ViewportSize` for UI layout calculation. |
 | `isServer` / `isClient` / `isStudio` | `true` / `false` / `false` | Configures `RunService:IsServer()`, `:IsClient()`, and `:IsStudio()`. |
-| `placeId` / `jobId` | `0` / `"sert-job"` | Sets `game.PlaceId` and `game.JobId`. |
+| `placeId` / `jobId` | `1` / `"00000000-0000-4000-8000-000000000001"` | Sets `game.PlaceId` and `game.JobId`. |
 | `strictRemotes` | `false` | When `false` (default), remote calls sanitize mixed/sparse tables and drop non-replicated instances like Roblox; set `true` to raise an error on lossy payloads. |
 
 `sert.env.installGlobals()` installs Roblox datatypes (`Vector2`, `Vector3`, `CFrame`, `Color3`, `UDim`, `UDim2`, `Rect`, `NumberRange`, `ColorSequence`, `NumberSequence`, `TweenInfo`, `Font`, `BrickColor`, `Enum`, `typeof`, etc.) onto the active test globals when modules expect globals outside `env:run`.

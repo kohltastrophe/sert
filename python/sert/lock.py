@@ -9,11 +9,13 @@ import tomllib
 
 from sert.util import SertError, write_atomic
 
-LOCK_FILE = "sert.lock"
-LOCK_SCHEMA = 1
-DEFAULT_LSP_VERSION = "1.70.0"
-_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+LOCK_FILE, LOCK_SCHEMA, DEFAULT_LSP_VERSION = "sert.lock", 1, "1.70.0"
+_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}\Z")
 _SUMS_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})\s+\*?([^\r\n]+)$")
+_TOML_ESC = str.maketrans({
+    "\\": "\\\\", '"': '\\"', "\b": "\\b", "\f": "\\f", "\n": "\\n", "\r": "\\r", "\t": "\\t",
+    **{chr(c): f"\\u{c:04x}" for c in (*range(0, 8), 11, *range(14, 32), 127)},
+})
 
 
 def is_sha256(value: object) -> bool:
@@ -31,26 +33,24 @@ def sha256_bytes(data: bytes) -> str:
 
 
 def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
+    h = hashlib.sha256()
     try:
         with open(path, "rb") as handle:
             while chunk := handle.read(1 << 20):
-                digest.update(chunk)
+                h.update(chunk)
     except OSError as err:
         raise SertError(f"cannot hash {path}: {err}") from err
-    return digest.hexdigest()
+    return h.hexdigest()
 
 
 def parse_sha256sums(text: str, source: str = "SHA256SUMS") -> dict[str, str]:
     digests: dict[str, str] = {}
     for lineno, raw_line in enumerate(text.splitlines(), 1):
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
+        if not (line := raw_line.strip()) or line.startswith("#"):
             continue
-        match = _SUMS_LINE_RE.match(line)
-        if not match:
+        if not (m := _SUMS_LINE_RE.match(line)):
             raise SertError(f"{source}:{lineno}: malformed SHA256SUMS line: {raw_line!r}")
-        sha, name = match.group(1).lower(), Path(match.group(2).strip()).name
+        sha, name = m.group(1).lower(), Path(m.group(2).strip()).name
         if name in digests and digests[name] != sha:
             raise SertError(f"{source}:{lineno}: conflicting SHA-256 entries for {name}")
         digests[name] = sha
@@ -60,49 +60,36 @@ def parse_sha256sums(text: str, source: str = "SHA256SUMS") -> dict[str, str]:
 
 
 def verify_bytes(label: str, data: bytes, expected_sha256: str) -> str:
-    expected = normalize_sha256(expected_sha256, label)
-    actual = sha256_bytes(data)
-    if actual != expected:
-        raise SertError(
-            f"SHA-256 verification failed for {label}: expected {expected}, got {actual} "
-            "(refusing tampered or corrupted download)"
-        )
-    return actual
+    exp, act = normalize_sha256(expected_sha256, label), sha256_bytes(data)
+    if act != exp:
+        raise SertError(f"SHA-256 verification failed for {label}: expected {exp}, got {act} (refusing tampered or corrupted download)")
+    return act
 
 
 def verify_file(label: str, path: Path, expected_sha256: str) -> str:
-    expected = normalize_sha256(expected_sha256, label)
-    actual = sha256_file(path)
-    if actual != expected:
-        raise SertError(
-            f"SHA-256 verification failed for {label} ({path}): expected {expected}, got {actual} "
-            "(refusing tampered or corrupted file)"
-        )
-    return actual
+    exp, act = normalize_sha256(expected_sha256, label), sha256_file(path)
+    if act != exp:
+        raise SertError(f"SHA-256 verification failed for {label} ({path}): expected {exp}, got {act} (refusing tampered or corrupted file)")
+    return act
 
 
 def read_rokit_lsp_version(root: Path, default: str = DEFAULT_LSP_VERSION) -> str:
-    rokit_path = root / "rokit.toml"
-    if not rokit_path.is_file():
+    rp = root / "rokit.toml"
+    if not rp.is_file():
         return default
     try:
-        data = tomllib.loads(rokit_path.read_text(encoding="utf-8-sig"))
+        data = tomllib.loads(rp.read_text(encoding="utf-8-sig"))
     except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError):
         return default
-    tools = data.get("tools")
-    if not isinstance(tools, dict):
-        return default
-    for key, spec in tools.items():
-        if str(key).lower().replace("_", "-") == "luau-lsp" and isinstance(spec, str) and "@" in spec:
-            ver = spec.rsplit("@", 1)[1].strip()
-            if ver:
+    if isinstance(tools := data.get("tools"), dict):
+        for k, spec in tools.items():
+            if str(k).lower().replace("_", "-") == "luau-lsp" and isinstance(spec, str) and "@" in spec and (ver := spec.rsplit("@", 1)[1].strip()):
                 return ver.lstrip("v")
     return default
 
 
 def _toml_quote(text: str) -> str:
-    escaped = text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\r", "\\r")
-    return f'"{escaped}"'
+    return f'"{text.translate(_TOML_ESC)}"'
 
 
 def load_lock(root: Path) -> dict | None:
@@ -117,60 +104,34 @@ def load_lock(root: Path) -> dict | None:
         raise SertError(f"{LOCK_FILE}: expected a TOML table")
     if "schema" in data and (isinstance(data["schema"], bool) or data["schema"] != LOCK_SCHEMA):
         raise SertError(f"{LOCK_FILE}: unsupported schema {data['schema']!r} (expected {LOCK_SCHEMA})")
-    version = data.get("version")
-    if not isinstance(version, str) or not version.strip():
+    if not isinstance(version := data.get("version"), str) or not version.strip():
         raise SertError(f"{LOCK_FILE}: missing `version` string")
-    assets = data.get("assets")
-    if not isinstance(assets, dict):
+    if not isinstance(assets := data.get("assets"), dict):
         raise SertError(f"{LOCK_FILE}: missing `[assets]` table")
-    normalized_assets: dict[str, dict[str, str]] = {}
+    norm_assets: dict[str, dict[str, str]] = {}
     for key, entry in assets.items():
         if not isinstance(entry, dict):
             raise SertError(f"{LOCK_FILE}: [assets.{key!r}] must be a table")
         sha = normalize_sha256(entry.get("sha256"), f"{LOCK_FILE} [assets.{key!r}].sha256")
-        url = entry.get("url")
-        if not isinstance(url, str) or not url.strip():
+        if not isinstance(url := entry.get("url"), str) or not url.strip():
             raise SertError(f"{LOCK_FILE}: [assets.{key!r}].url must be a non-empty string")
-        clean = {"url": url.strip(), "sha256": sha}
-        if isinstance(entry.get("name"), str) and entry["name"].strip():
-            clean["name"] = entry["name"].strip()
-        if isinstance(entry.get("lsp_version"), str) and entry["lsp_version"].strip():
-            clean["lsp_version"] = entry["lsp_version"].strip()
-        normalized_assets[str(key)] = clean
-    out = {"version": version.strip(), "assets": normalized_assets}
-    if isinstance(data.get("repo"), str) and data["repo"].strip():
-        out["repo"] = data["repo"].strip()
-    return out
+        norm_assets[str(key)] = {"url": url.strip(), "sha256": sha, **{o: v.strip() for o in ("name", "lsp_version") if isinstance(v := entry.get(o), str) and v.strip()}}
+    return {"version": version.strip(), "assets": norm_assets, **({"repo": repo.strip()} if isinstance(repo := data.get("repo"), str) and repo.strip() else {})}
 
 
 def format_lock(version: str, repo: str, assets: dict[str, dict[str, str]]) -> str:
-    lines = [
-        "# Generated by sert; commit this file for cryptographic supply-chain verification.",
-        f"schema = {LOCK_SCHEMA}",
-        f"version = {_toml_quote(version)}",
-        f"repo = {_toml_quote(repo)}",
-    ]
+    lines = ["# Generated by sert; commit this file for cryptographic supply-chain verification.", f"schema = {LOCK_SCHEMA}", f"version = {_toml_quote(version)}", f"repo = {_toml_quote(repo)}"]
     order = ("sert.pyz", "sert.zip", "globalTypes.d.luau")
-    keys = [k for k in order if k in assets] + sorted(k for k in assets if k not in order)
-    for key in keys:
-        entry = assets[key]
-        sha = normalize_sha256(entry.get("sha256"), f"assets[{key!r}]")
-        url = str(entry.get("url", "")).strip()
-        if not url:
+    for key in [k for k in order if k in assets] + sorted(k for k in assets if k not in order):
+        e = assets[key]
+        sha = normalize_sha256(e.get("sha256"), f"assets[{key!r}]")
+        if not (url := str(e.get("url", "")).strip()):
             raise SertError(f"cannot write {LOCK_FILE}: missing URL for {key}")
-        lines.append("")
-        lines.append(f"[assets.{_toml_quote(key)}]")
-        if name := entry.get("name"):
-            lines.append(f"name = {_toml_quote(str(name))}")
-        lines.append(f"url = {_toml_quote(url)}")
-        lines.append(f"sha256 = {_toml_quote(sha)}")
-        if lsp_ver := entry.get("lsp_version"):
-            lines.append(f"lsp_version = {_toml_quote(str(lsp_ver))}")
+        lines += ["", f"[assets.{_toml_quote(key)}]", *([f"name = {_toml_quote(str(e['name']))}"] if e.get("name") else []), f"url = {_toml_quote(url)}", f"sha256 = {_toml_quote(sha)}", *([f"lsp_version = {_toml_quote(str(e['lsp_version']))}"] if e.get("lsp_version") else [])]
     return "\n".join(lines) + "\n"
 
 
 def write_lock(root: Path, version: str, repo: str, assets: dict[str, dict[str, str]]) -> Path:
     path = root / LOCK_FILE
-    content = format_lock(version, repo, assets)
-    write_atomic(path, content.encode("utf-8"))
+    write_atomic(path, format_lock(version, repo, assets).encode("utf-8"))
     return path
