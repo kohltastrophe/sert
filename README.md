@@ -54,18 +54,18 @@ python tools/sert.py run
 
 `init --fetch` writes `sert.toml`, `rokit.toml` (pinning `luau = "luau-lang/luau@0.724"` alongside `rojo`, `selene`, `StyLua`, and `luau-lsp`), `tools/sert.py`, `.luaurc`, `.gitignore`, `sert.lock`, and `test/example.spec.luau`. Commit `tools/sert.py` and `sert.lock` so every machine and CI job verifies the exact SHA-256 digests of the `sert` CLI archive, Luau package, and `globalTypes.d.luau`.
 
-### Luau-only install (Wally or Pesde, zero Python)
+### Luau-only install (Wally, zero Python)
 
-Add `sert` directly in `wally.toml` or `pesde.toml` if you run tests through standalone `lute`/`lune`, existing Rojo places, or `sert.roblox.Runner` in Studio:
+Add `sert` directly in `wally.toml` (or install the Wally package in a Roblox pesde project via `pesde add wally#kohltastrophe/sert`) if you run tests through standalone `lute`/`lune`, existing Rojo places, or `sert.roblox.Runner` in Studio:
 
 ```toml
 # wally.toml ([dependencies] or [dev-dependencies])
 Sert = "kohltastrophe/sert@0.3.0"
 ```
 
-```toml
-# pesde.toml ([dependencies] or [dev_dependencies])
-sert = { name = "kohltastrophe/sert", version = "^0.3.0" }
+```sh
+# pesde (Roblox, via Wally compatibility)
+pesde add --dev wally#kohltastrophe/sert
 ```
 
 To share headless Roblox datatype globals (`Vector3`, `CFrame`, `Color3`, `UDim2`, `Enum`) without reaching into internal modules, call `sert.env.installGlobals()` from your test setup file.

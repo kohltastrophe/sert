@@ -85,7 +85,7 @@ Run tests with `sert.test.roblox`, `sert.test.server`, or `sert.test.client` whe
 ### Distribution modes
 
 - **Full verification toolchain (`tools/sert.py` + `sert.lock`):** Requires Python 3.11+ and gives you all 12 CLI subcommands (`check`, `run`, `lint`, `coverage`, `audit`, `mutate`, `fuzz`, `bench`, `studio`, `cloud`, `init`, `fetch`).
-- **Luau-only via Wally or Pesde (`wally.toml`, `pesde.toml`):** Installs `src/` with zero Python requirement for projects using standalone `lute`/`lune`, existing Rojo builds, or in-Studio runners (`sert.roblox.Runner`). Note: Wally's default linker strips `.luaurc` aliases unless you map `@sert` or require the generated Wally package module directly.
+- **Luau-only via Wally (`wally.toml`, or `pesde add wally#kohltastrophe/sert` for Roblox pesde projects):** Installs `src/` with zero Python requirement for projects using standalone `lute`/`lune`, existing Rojo builds, or in-Studio runners (`sert.roblox.Runner`). Note: Wally's default linker strips `.luaurc` aliases unless you map `@sert` or require the generated Wally package module directly.
 
 ---
 

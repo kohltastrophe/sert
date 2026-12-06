@@ -52,13 +52,12 @@ class LockAndPackTest(Case):
             self.assertIn("src/init.luau", names)
             self.assertIn("default.project.json", names)
             self.assertIn("wally.toml", names)
-            self.assertIn("pesde.toml", names)
+            self.assertNotIn("pesde.toml", names)
             self.assertFalse(any(n.endswith(".py") for n in names))
             self.assertFalse(any("_ouro" in n or "_ast" in n for n in names))
             import tomllib
             wally = tomllib.loads(zf.read("wally.toml").decode("utf-8"))
-            pesde = tomllib.loads(zf.read("pesde.toml").decode("utf-8"))
-            self.assertEqual((wally["package"]["version"], pesde["version"]), (VERSION, VERSION))
+            self.assertEqual(wally["package"]["version"], VERSION)
 
         with zipfile.ZipFile(out1 / pyz_name) as zf:
             pyz_names = zf.namelist()
