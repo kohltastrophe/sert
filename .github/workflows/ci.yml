@@ -8,13 +8,18 @@ on:
     branches:
       - main
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Pack only; no GitHub release
+        type: boolean
+        default: true
 
 permissions:
   contents: read
 
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.sha }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 defaults:
   run:
@@ -29,11 +34,33 @@ jobs:
     name: Lint, Test, Coverage & Mutation
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      releasable: ${{ steps.changes.outputs.releasable }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Detect changes
+        id: changes
+        run: |
+          base="${{ github.event.pull_request.base.sha || github.event.before }}"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] || [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+            echo "src=true" >> "$GITHUB_OUTPUT"
+            echo "releasable=true" >> "$GITHUB_OUTPUT"
+          else
+            if git diff --name-only "$base" HEAD -- src/ python/ | grep -q .; then
+              echo "src=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "src=false" >> "$GITHUB_OUTPUT"
+            fi
+            if git log --format='%s%n%b' "$base..HEAD" | grep -Eq '^(feat|fix|perf|security)(\([^)]*\))?(!)?:|^[a-z]+(\([^)]*\))?!:|^BREAKING[ -]CHANGE:|^chore(\(release\))?:[[:space:]]*release[[:space:]]|^Revert "'; then
+              echo "releasable=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "releasable=false" >> "$GITHUB_OUTPUT"
+            fi
+          fi
 
       - name: Conventional Commits and version check
         uses: kohltastrophe/release@v1
@@ -68,7 +95,7 @@ jobs:
         run: python3 -m sert audit --strict --no-run
 
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: "!startsWith(github.event.head_commit.message || github.event.pull_request.title, 'chore: release')"
+        if: "steps.changes.outputs.src == 'true' && !startsWith(github.event.head_commit.message || github.event.pull_request.title, 'chore: release')"
         with:
           path: .sert/mutate
           key: sert-mutate-${{ runner.os }}-${{ github.sha }}
@@ -76,7 +103,7 @@ jobs:
             sert-mutate-${{ runner.os }}-
 
       - name: sert mutate
-        if: "!startsWith(github.event.head_commit.message || github.event.pull_request.title, 'chore: release')"
+        if: "steps.changes.outputs.src == 'true' && !startsWith(github.event.head_commit.message || github.event.pull_request.title, 'chore: release')"
         run: python3 -m sert mutate --no-coverage-run
 
       - name: lute suite
@@ -125,3 +152,72 @@ jobs:
             commit=$(git commit-tree "$tree" $parent -m "$msg")
             git push origin "$commit:refs/heads/badges"
           fi
+
+  prepare:
+    needs: check
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.check.outputs.releasable == 'true')
+    uses: kohltastrophe/release/.github/workflows/release.yml@v1
+    permissions:
+      actions: read
+      contents: write
+      pull-requests: write
+    with:
+      publish: false
+    secrets: inherit
+
+  pack:
+    name: Pack release
+    needs: prepare
+    if: needs.prepare.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      PYTHONPATH: python
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Pack and verify reproducibility
+        shell: bash
+        run: |
+          python3 scripts/pack.py --out dist/
+          python3 scripts/pack.py --out "$RUNNER_TEMP/again/"
+          for f in "sert-$VERSION.zip" "sert-$VERSION.pyz"; do
+            [ -f "dist/$f" ] || { echo "::error::pack did not write $f"; exit 1; }
+            cmp "dist/$f" "$RUNNER_TEMP/again/$f" || { echo "::error::$f is not reproducible"; exit 1; }
+          done
+          (
+            cd dist
+            [ -f SHA256SUMS ] || sha256sum "sert-$VERSION.zip" "sert-$VERSION.pyz" > SHA256SUMS
+            sha256sum --check --strict SHA256SUMS
+            python3 "sert-$VERSION.pyz" --help > /dev/null
+          )
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: dist/
+          if-no-files-found: error
+          overwrite: true
+
+  publish:
+    needs: [prepare, pack]
+    if: needs.prepare.outputs.should_build == 'true'
+    uses: kohltastrophe/release/.github/workflows/release.yml@v1
+    permissions:
+      actions: read
+      contents: write
+      pull-requests: write
+    with:
+      mode: publish
+      artifact-name: release
+      artifact-path: dist
+      title: sert {version}
+      files: |
+        dist/sert-{version}.zip
+        dist/sert-{version}.pyz
+        dist/SHA256SUMS
+    secrets: inherit
