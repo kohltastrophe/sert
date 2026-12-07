@@ -172,7 +172,7 @@ function StageExtract.extract(parsed: any): { [string]: any }
 					propCalls[#propCalls + 1] = nameVal
 				end
 			end
-			return nil
+			return true
 		end,
 		onStat = function(id: number, k: number, n: any, fnDepth: number, walk: any)
 			if not STAT_NO_MARK[k] then markLine(starts[id]) end
@@ -181,7 +181,7 @@ function StageExtract.extract(parsed: any): { [string]: any }
 			elseif k == K.AstStatFunction then
 				if n.name ~= 0 and kinds[n.name] ~= K.AstExprGlobal then walk.expr(n.name, fnDepth) end
 			end
-			return nil
+			return true
 		end,
 	}, 0)
 

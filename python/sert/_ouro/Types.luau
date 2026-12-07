@@ -30,13 +30,13 @@ One-based local binding identifier into `Arena.bindings` (`0` indicates no bindi
 ]]
 export type BindingId = number
 --[[
-Partial map of Luau 0.748 parser grammar flag names to boolean overrides, validated by `Ouro.Profiles.resolve`.
+Partial map of Luau 0.749 parser grammar flag names to boolean overrides, validated by `Ouro.Profiles.resolve`.
 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#profiles)
 ]]
 export type GrammarFlags = { [string]: boolean }
 --[[
-Frozen map of every Luau 0.748 parser grammar flag resolved against upstream defaults.
+Frozen map of every Luau 0.749 parser grammar flag resolved against upstream defaults.
 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#profiles)
 ]]
@@ -337,13 +337,13 @@ export type ParseResult = {
 	]]
 	text: (ParseResult, NodeId) -> string,
 	--[[
-	Converts a zero-based byte `offset` in `source` to `(line, column)` (`1`-based).
+	Converts a zero-based byte `offset` in `source` to `(line, column)` (`0`-based).
 
 	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#slicing-node-text-formatting-diagnostics)
 	]]
 	position: (ParseResult, number) -> (number, number),
 	--[[
-	Converts a `1`-based `(line, column)` pair to a zero-based byte offset in `source`.
+	Converts a `0`-based `(line, column)` pair to a zero-based byte offset in `source`.
 
 	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#slicing-node-text-formatting-diagnostics)
 	]]
@@ -593,7 +593,7 @@ export type CompileOptions = {
 	parseOptions: ParseOptions?,
 	--[[ Maximum total instruction words emitted across all prototypes (defaults to `2,000,000`). ]]
 	maxInstructions: number?,
-	--[[ Allows `--!optimize`, `--!native`, and `@native` to raise levels above caller options (defaults `true` in `compile`/`load`; `false` in `"strict"`/`"balanced"` sandboxes). ]]
+	--[[ Allows `--!optimize`, `--!native`, and `@native` to raise levels and emit native proto flags (defaults `true` in `compile`/`load`; `false` in `"strict"`/`"balanced"` sandboxes). ]]
 	allowDirectives: boolean?,
 }
 
@@ -961,6 +961,23 @@ export type Sandbox = {
 	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#sandbox-handle-methods)
 	]]
 	run: (self: Sandbox, chunk: string | buffer | ProtoModule, ...any) -> (boolean, ...any),
+	--[[
+	Compiles or loads `chunk` with per-call `SandboxLoadOptions` overrides (such as chunk `name`, `timeout`, or debug hooks) and executes it in `self.env`, returning `(ok, ...resultsOrErr)`.
+
+	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#sandbox-handle-methods)
+	]]
+	runWith: (
+		self: Sandbox,
+		chunk: string | buffer | ProtoModule,
+		options: SandboxLoadOptions?,
+		...any
+	) -> (boolean, ...any),
+	--[[
+	Evaluates a Luau expression string in `self.env` (wrapped as `return <expression>`) with optional per-call `SandboxLoadOptions`, returning `(ok, ...resultsOrErr)`.
+
+	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#sandbox-handle-methods)
+	]]
+	eval: (self: Sandbox, expression: string, options: SandboxLoadOptions?, ...any) -> (boolean, ...any),
 	--[[
 	Compiles or deserializes `chunk` into a callable sandboxed VM closure bound to `self.env`.
 

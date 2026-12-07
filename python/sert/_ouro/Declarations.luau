@@ -1,549 +1,259 @@
 --!strict
--- Fresh Luau 0.748 declaration/class parser translation. Upstream MIT LICENSE.md.
-local T = require("./Token")
-local Arena = require("./Arena")
-local K = Arena.Kinds
+--!optimize 2
+-- Fresh Luau 0.749 declaration/class parser translation. Upstream MIT LICENSE.md.
+local T, Arena, RT, TP = require("./Token"), require("./Arena"), require("./RuntimeParser"), require("./TypeParser")
+local K, typeError, explicitPack, parseIndexer = Arena.Kinds, TP.typeError, TP.explicitPack, TP.parseIndexer
+local ZERO_LOC = table.freeze({ start = 0, finish = 0 })
 local Declarations = {}
-local Runtime = require("./RuntimeParser")
-local TypeParser = require("./TypeParser")
-local typeError = TypeParser.typeError
-local explicitPack = TypeParser.explicitPack
-local parseIndexer = TypeParser.parseIndexer
-local ZERO_LOCATION = table.freeze({ start = 0, finish = 0 })
-local function declarationArguments(s: any, method: boolean?): ({ number }, { number }, number, boolean, any)
-	local opener, startToken = s.kind, s.start
+local function mk(s: any, k: number, a: number, b: number, n: any): number
+	n.kind, n.start, n.finish = k, a, b
+	return s:node(n)
+end
+local function declErr(s: any, a: number, b: number, msg: string, ix: number?): number
+	return mk(s, K.AstStatError, a, b, { expressions = 0, statements = 0, messageIndex = ix or s:report(a, b, msg) })
+end
+local function eat(s: any, w: string): boolean
+	if not s:isName(w) then
+		return false
+	end
+	s:advance()
+	return true
+end
+local function declArgs(s: any, method: boolean?): ({ number }, { number }, number, boolean, any, number)
+	local op, st = s.kind, s.start
 	s:expect(40, if method then "function parameter list start" else "global function declaration")
-	local params, names = {}, {}
-	local tail = 0
-	local vararg = false
-	local varargLocation = ZERO_LOCATION
+	local ps, nms, tail, va, vLoc = {}, {}, 0, false, ZERO_LOC
 	if s.kind ~= 41 then
 		repeat
 			if s.kind == T.Dot3 then
-				vararg = true
-				varargLocation = { start = s.start, finish = s.finish }
+				va, vLoc = true, { start = s.start, finish = s.finish }
 				s:advance()
-				if s:consume(58) then
-					tail = TypeParser.parseTypePack(s, true)
-				end
+				tail = if s:consume(58) then TP.parseTypePack(s, true) else 0
 				break
 			end
-			local name, a, b = s:expectName("variable name")
-			local annotation = 0
-			if s:consume(58) then
-				annotation = TypeParser.parseType(s)
-			end
-			params[#params + 1] = annotation
-			names[#names + 1] = s:node({ kind = K.AstArgumentName, start = a, finish = b, name = name })
+			local nm, a, b = s:expectName("variable name")
+			ps[#ps + 1] = if s:consume(58) then TP.parseType(s) else 0
+			nms[#nms + 1] = mk(s, K.AstArgumentName, a, b, { name = nm })
 		until not s:consume(44)
 	end
-	s:expectClose(41, opener, startToken)
-	return params, names, tail, vararg, varargLocation
+	s:expectClose(41, op, st)
+	local ret = if s:consume(58) then TP.parseTypePack(s) else explicitPack(s, s.start, s.finish, 0, 0)
+	return ps, nms, tail, va, vLoc, ret
 end
-local function declareFunction(s: any, start: number, attributes: number?): number
-	s:advance()
-	local name, a, b = s:expectName("global function name")
-	local generics, packs = TypeParser.parseGenerics(s, false)
-	local params, names, tail, vararg, varargLocation = declarationArguments(s)
-	local returns = if s:consume(58) then TypeParser.parseTypePack(s) else explicitPack(s, s.start, s.finish, nil, 0)
-	local finish = s.finish
-	local missingAnnotation = vararg and tail == 0
-	if not missingAnnotation then
-		for _, annotation in params do
-			if annotation == 0 then
-				missingAnnotation = true
-				break
-			end
-		end
-	end
-	if missingAnnotation then
-		local ix = s:report(start, finish, "All declaration parameters must be annotated")
-		return s:node({
-			kind = K.AstStatError,
-			start = start,
-			finish = finish,
-			expressions = 0,
-			statements = 0,
-			messageIndex = ix,
-		})
-	end
-	return s:node({
-		kind = K.AstStatDeclareFunction,
-		start = start,
-		finish = finish,
-		attributes = attributes or 0,
-		name = name,
-		nameStart = a,
-		nameFinish = b,
-		generics = generics,
-		genericPacks = packs,
-		params = s:list(params),
-		paramNames = s:list(names),
-		paramTailType = tail,
-		vararg = vararg,
-		varargLocation = varargLocation,
-		retTypes = returns,
-	})
-end
-local function externMethod(s: any, props: { number }, attrs: number)
-	local begin = s.start
-	s:advance()
-	local member, a, b = s:expectName("function name")
-	local params, names, tail, isVararg = declarationArguments(s, true)
-	local returns = if s:consume(58) then TypeParser.parseTypePack(s) else explicitPack(s, s.start, s.finish, nil, 0)
-	local first = names[1] and s.nodes[names[1]]
-	local finish = s.previousFinish
-	if not first or s.arena.symbols[first.name] ~= "self" or params[1] ~= 0 then
-		local ty = typeError(s, begin, finish, "'self' must be present as the unannotated first parameter")
-		props[#props + 1] = s:node({
-			kind = K.AstDeclaredExternTypeProperty,
-			start = 0,
-			finish = 0,
-			name = member,
-			nameStart = a,
-			nameFinish = b,
-			ty = ty,
-			isMethod = true,
-			access = 3,
-		})
-		return
-	end
-	table.remove(params, 1)
-	table.remove(names, 1)
-	for index, annotation in params do
-		if annotation == 0 then
-			params[index] =
-				typeError(s, begin, finish, "All declaration parameters aside from 'self' must be annotated")
-		end
-	end
-	if isVararg and tail == 0 then
-		s:report(begin, begin + 8, "All declaration parameters aside from 'self' must be annotated")
-	end
-	local ty = s:node({
-		kind = K.AstTypeFunction,
-		start = begin,
-		finish = finish,
-		attributes = attrs,
-		generics = 0,
-		genericPacks = 0,
-		argTypes = s:list(params),
-		argTailType = tail,
-		argNames = s:list(names),
-		returnTypes = returns,
-	})
-	props[#props + 1] = s:node({
-		kind = K.AstDeclaredExternTypeProperty,
-		start = begin,
-		finish = finish,
-		name = member,
-		nameStart = a,
-		nameFinish = b,
-		ty = ty,
-		isMethod = true,
-		access = 3,
-	})
-end
-local function checkExternKeyword(s: any, fixUnicode: boolean, expected: string, messagePrefix: string): boolean
-	if s:isName(expected) then
-		s:advance()
+local function checkKw(s: any, exp: string, pfx: string): boolean
+	if eat(s, exp) then
 		return true
 	end
-	local got = if fixUnicode and s.kind ~= T.Name then s:tokenName() else tostring(s.value)
-	s:report(s.start, s.finish, messagePrefix .. got .. " instead")
+	local fixU = s.profile.LuauDeclarationFixCrashOnBadUnicode == true
+	local got = if fixU and s.kind ~= T.Name then s:tokenName() else tostring(s.value)
+	s:report(s.start, s.finish, `{pfx}{got} instead`)
 	return false
 end
-local function externBracket(s: any, props: { number }, idx: number): number
-	local begin = s.previousStart
-	if (s.kind == T.QuotedString or s.kind == T.RawString) and s:peek() == 93 then
-		local value, a, b = s.value, s.start, s.finish
-		s:advance()
-		s:expectClose(93, 91, begin)
-		s:expect(58, "property type annotation")
-		local ty = TypeParser.parseType(s)
-		if type(value) == "string" and not string.find(value, "\0", 1, true) then
-			props[#props + 1] = s:node({
-				kind = K.AstDeclaredExternTypeProperty,
-				start = begin,
-				finish = s.previousFinish,
-				name = s:symbolFor(value),
-				nameStart = a,
-				nameFinish = b,
-				ty = ty,
-				isMethod = false,
-				access = 3,
-			})
-		else
-			s:report(begin, begin + 1, "String literal contains malformed escape sequence or \\0")
-		end
-		return idx
-	end
-	local item = parseIndexer(s, begin, 3)
-	if idx ~= 0 then
-		s:report(begin, s.previousFinish, "Cannot have more than one indexer on an extern type")
-		return idx
-	end
-	return item
-end
-local function externProperty(s: any, props: { number }): boolean
-	local access = 3
-	if s.kind == T.Name and (s.value == "read" or s.value == "write") and s:peek() ~= 58 then
-		access = if s.value == "read" then 1 else 2
-		s:advance()
-	elseif s.kind == T.Name and s:peek() ~= 58 then
-		s:report(s.start, s.finish, "Expected blank or 'read' or 'write' attribute, got '" .. tostring(s.value) .. "'")
-		s:advance()
-	end
-	local member, a, b = s:expectName("property name")
-	if a == b then
-		return false
-	end
-	s:expect(58, "property type annotation")
-	local ty = TypeParser.parseType(s)
-	props[#props + 1] = s:node({
-		kind = K.AstDeclaredExternTypeProperty,
-		start = a,
-		finish = s.previousFinish,
-		name = member,
-		nameStart = a,
-		nameFinish = b,
-		ty = ty,
-		isMethod = false,
-		access = access,
-	})
-	return true
-end
 local function declareExternType(s: any): number
-	local fixUnicode = s.profile.LuauDeclarationFixCrashOnBadUnicode == true
 	s:advance()
-	if not checkExternKeyword(s, fixUnicode, "type", "Expected `type` keyword after `extern`, but got ") then
-		return s:node({
-			kind = K.AstStatError,
-			start = s.start,
-			finish = s.finish,
-			expressions = 0,
-			statements = 0,
-			messageIndex = math.max(0, #s.diagnostics - 1),
-		})
+	if not checkKw(s, "type", "Expected `type` keyword after `extern`, but got ") then
+		return declErr(s, s.start, s.finish, "", math.max(0, #s.diagnostics - 1))
 	end
-	local classStart = s.start
-	local name = s:expectName("type name")
-	local super = 0
-	if s:isName("extends") then
-		s:advance()
-		super = s:expectName("supertype name")
+	local cS, nm = s.start, s:expectName("type name")
+	local sup = if eat(s, "extends") then s:expectName("supertype name") else 0
+	checkKw(s, "with", "Expected `with` keyword before listing properties of the external type, but got ")
+	local props, idx = {}, 0
+	local function addP(a: number, b: number, m: number, na: number, nb: number, ty: number, im: boolean, ac: number)
+		local n: any = { name = m, nameStart = na, nameFinish = nb, ty = ty, isMethod = im, access = ac }
+		props[#props + 1] = mk(s, K.AstDeclaredExternTypeProperty, a, b, n)
 	end
-	checkExternKeyword(
-		s,
-		fixUnicode,
-		"with",
-		"Expected `with` keyword before listing properties of the external type, but got "
-	)
-	local props = {}
-	local idx = 0
-	while s.kind ~= T.ReservedEnd and s.kind ~= T.Eof do
-		local before = s.start
-		local attrs = 0
+	while s.kind ~= T.ReservedEnd do
+		local before, at = s.start, 0
 		if s.kind == T.Attribute or s.kind == T.AttributeOpen then
-			attrs = Runtime.attributes(s)
+			at = RT.attributes(s)
 			if s.kind ~= T.ReservedFunction then
-				local ix = s:report(
-					s.start,
-					s.finish,
-					"Expected a method type declaration after attribute, but got " .. s:tokenName() .. " instead"
-				)
-				return s:node({
-					kind = K.AstStatError,
-					start = s.start,
-					finish = s.finish,
-					expressions = 0,
-					statements = 0,
-					messageIndex = ix,
-				})
+				local m = `Expected a method type declaration after attribute, but got {s:tokenName()} instead`
+				return declErr(s, s.start, s.finish, m)
 			end
 		end
 		if s.kind == T.ReservedFunction then
-			externMethod(s, props, attrs)
+			local bg = s.start
+			s:advance()
+			local mem, a, b = s:expectName("function name")
+			local ps, nms, tl, va, _, ret = declArgs(s, true)
+			local f, fin = nms[1] and s.nodes[nms[1]], s.previousFinish
+			if not f or s.arena.symbols[f.name] ~= "self" or ps[1] ~= 0 then
+				local err = typeError(s, bg, fin, "'self' must be present as the unannotated first parameter")
+				addP(0, 0, mem, a, b, err, true, 3)
+			else
+				table.remove(ps, 1)
+				table.remove(nms, 1)
+				local annMsg = "All declaration parameters aside from 'self' must be annotated"
+				for i, ann in ps do
+					ps[i] = if ann == 0 then typeError(s, bg, fin, annMsg) else ann
+				end
+				if va and tl == 0 then
+					s:report(bg, bg + 8, annMsg)
+				end
+				local fn: any = { attributes = at, generics = 0, genericPacks = 0, argTypes = s:list(ps) }
+				fn.argTailType, fn.argNames, fn.returnTypes = tl, s:list(nms), ret
+				addP(bg, fin, mem, a, b, mk(s, K.AstTypeFunction, bg, fin, fn), true, 3)
+			end
 		elseif s:consume(91) then
-			idx = externBracket(s, props, idx)
-		elseif not externProperty(s, props) then
-			break
+			local bg = s.previousStart
+			if (s.kind == T.QuotedString or s.kind == T.RawString) and s:peek() == 93 then
+				local v, a, b = s.value, s.start, s.finish
+				s:advance()
+				s:expectClose(93, 91, bg)
+				s:expect(58, "property type annotation")
+				local ty = TP.parseType(s)
+				if type(v) == "string" and not string.find(v, "\0", 1, true) then
+					addP(bg, s.previousFinish, s:symbolFor(v), a, b, ty, false, 3)
+				else
+					s:report(bg, bg + 1, "String literal contains malformed escape sequence or \\0")
+				end
+			else
+				local item = parseIndexer(s, bg, 3)
+				if idx ~= 0 then
+					s:report(bg, s.previousFinish, "Cannot have more than one indexer on an extern type")
+				end
+				idx = if idx == 0 then item else idx
+			end
+		else
+			local acc = 3
+			if s.kind == T.Name and s:peek() ~= 58 then
+				acc = if s.value == "read" then 1 elseif s.value == "write" then 2 else 3
+				if acc == 3 then
+					local m = `Expected blank or 'read' or 'write' attribute, got '{tostring(s.value)}'`
+					s:report(s.start, s.finish, m)
+				end
+				s:advance()
+			end
+			local mem, a, b = s:expectName("property name")
+			if a == b then
+				break
+			end
+			s:expect(58, "property type annotation")
+			local ty = TP.parseType(s)
+			addP(a, s.previousFinish, mem, a, b, ty, false, acc)
 		end
 		if before == s.start then
 			s:advance()
 		end
 	end
-	local finish = s.finish
+	local fin = s.finish
 	if s.kind ~= T.Eof then
 		s:advance()
 	end
-	return s:node({
-		kind = K.AstStatDeclareExternType,
-		start = classStart,
-		finish = finish,
-		name = name,
-		superName = super,
-		props = s:list(props),
-		indexer = idx,
-	})
+	local n: any = { name = nm, superName = sup, props = s:list(props), indexer = idx }
+	return mk(s, K.AstStatDeclareExternType, cS, fin, n)
 end
-function Declarations.declareStat(s: any, start: number, attributes: number?): number
+function Declarations.declareStat(s: any, a: number, at: number?): number
 	s.arena.hasTypeAnnotations = true
-	if s.kind == T.ReservedFunction then
-		return declareFunction(s, start, attributes)
+	if s:consume(T.ReservedFunction) then
+		local nm, na, nb = s:expectName("global function name")
+		local g, gp = TP.parseGenerics(s, false)
+		local ps, nms, tl, va, vLoc, ret = declArgs(s)
+		if (va and tl == 0) or table.find(ps, 0) ~= nil then
+			return declErr(s, a, s.finish, "All declaration parameters must be annotated")
+		end
+		local n: any = { attributes = at or 0, name = nm, nameStart = na, nameFinish = nb, generics = g }
+		n.genericPacks, n.params, n.paramNames, n.paramTailType, n.vararg, n.varargLocation, n.retTypes =
+			gp, s:list(ps), s:list(nms), tl, va, vLoc, ret
+		return mk(s, K.AstStatDeclareFunction, a, s.finish, n)
 	elseif s:isName("extern") then
 		return declareExternType(s)
 	elseif s.kind == T.Name then
-		local name, a, b = s:expectName("global variable name")
+		local nm, na, nb = s:expectName("global variable name")
 		s:expect(58, "global variable declaration")
-		local ty = TypeParser.parseType(s, true)
-		return s:node({
-			kind = K.AstStatDeclareGlobal,
-			start = start,
-			finish = s.nodes[ty].finish,
-			name = name,
-			nameStart = a,
-			nameFinish = b,
-			type = ty,
-		})
-	else
-		local declFinish = s.previousFinish
-		s:expectName("global variable name")
-		local ix =
-			s:report(start, declFinish, "declare must be followed by an identifier, 'function', or 'extern type'")
-		return s:node({
-			kind = K.AstStatError,
-			start = start,
-			finish = declFinish,
-			expressions = 0,
-			statements = 0,
-			messageIndex = ix,
-		})
+		local ty = TP.parseType(s, true)
+		local n = { name = nm, nameStart = na, nameFinish = nb, type = ty }
+		return mk(s, K.AstStatDeclareGlobal, a, s.finishes[ty], n)
 	end
+	local df = s.previousFinish
+	s:expectName("global variable name")
+	return declErr(s, a, df, "declare must be followed by an identifier, 'function', or 'extern type'")
 end
-local metamethods: { [string]: boolean } = {
-	__init = true,
-	__call = true,
-	__concat = true,
-	__unm = true,
-	__add = true,
-	__sub = true,
-	__mul = true,
-	__div = true,
-	__mod = true,
-	__pow = true,
-	__tostring = true,
-	__eq = true,
-	__lt = true,
-	__le = true,
-	__iter = true,
-	__len = true,
-	__idiv = true,
-}
-local disallowed: { [string]: boolean } =
-	{ __index = true, __newindex = true, __mode = true, __metatable = true, __type = true }
-local K_MAX_CLASS_PRIVATE_PROPERTIES = 255
-local function getClassFieldNameError(name: string, access: string): string?
-	if access == "Private" then
-		if string.byte(name, 1) == 95 and string.byte(name, 2) == 95 then
-			return "Private class properties cannot start with '__'"
-		elseif string.byte(name, 1) ~= 95 then
-			return "Private class properties must begin with '_'"
+local META: { [string]: boolean } = {}
+local META_W =
+	"__init __call __concat __unm __add __sub __mul __div __mod __pow __tostring __eq __lt __le __iter __len __idiv"
+for _, w in string.split(META_W, " ") do
+	META[w] = true
+end
+local DIS: any = { __index = true, __newindex = true, __mode = true, __metatable = true, __type = true }
+local function fieldNameErr(nm: string, acc: string): string?
+	return if acc ~= "Private"
+		then (if RT.isPrivateFieldName(nm) then "Public class properties cannot begin with '_'" else nil)
+		elseif string.sub(nm, 1, 2) == "__" then "Private class properties cannot start with '__'"
+		elseif string.byte(nm, 1) ~= 95 then "Private class properties must begin with '_'"
+		else nil
+end
+function Declarations.classDef(s: any, start: number, declMod: string, open: boolean?): number
+	local missN, nm, a, b = s.kind ~= T.Name, s:expectName("class name")
+	b = if missN then s.finish else b
+	local sup, nameLoc, nameExpr = if eat(s, "extends") then RT.parseClassReference(s) else 0, 0, 0
+	if declMod == "None" then
+		local ex = s.locals[nm] or 0
+		if ex ~= 0 and s.typeFunctionDepth > 0 and s.bindings[ex].functionDepth < s.typeFunctionDepth then
+			return declErr(s, s.start, s.finish, `Type function cannot assign to outer local '{s.arena.symbols[nm]}'`)
 		end
-	elseif Runtime.isPrivateFieldName(name) then
-		return "Public class properties cannot begin with '_'"
-	end
-	return nil
-end
-local function classProperty(
-	s: any,
-	members: { number },
-	namespace: { [number]: boolean },
-	access: string,
-	qualifierStart: number,
-	qualifierFinish: number
-): boolean
-	local missing = s.kind ~= T.Name
-	local member, c, d = s:expectName("class property name")
-	if missing then
-		return false
-	end
-	local typeColonStart, typeColonFinish = nil, nil
-	local ty = 0
-	if s.kind == 58 then
-		typeColonStart, typeColonFinish = s.start, s.finish
-		s:advance()
-		ty = TypeParser.parseType(s)
-	end
-	local text = s.arena.symbols[member]
-	local nameErr = getClassFieldNameError(text, access)
-	if nameErr then
-		s:report(c, d, nameErr)
-		return false
-	elseif string.byte(text, 1) == 95 and string.byte(text, 2) == 95 then
-		s:report(c, d, "Class properties cannot start with '__'")
-		return false
-	elseif namespace[member] then
-		s:report(c, d, "Duplicate class member '" .. text .. "'")
-		return false
+		local uv = ex ~= 0 and s.bindings[ex].functionDepth ~= s.functionDepth
+		local n: any = if ex ~= 0 then { ["local"] = ex, upvalue = uv } else { name = nm }
+		nameExpr = RT.lvalue(s, mk(s, if ex ~= 0 then K.AstExprLocal else K.AstExprGlobal, a, b, n), true)
 	else
-		namespace[member] = true
-		members[#members + 1] = s:node({
-			kind = K.AstClassProperty,
-			start = c,
-			finish = s.previousFinish,
-			name = member,
-			nameStart = c,
-			nameFinish = d,
-			ty = ty,
-			access = access,
-			qualifierStart = qualifierStart,
-			qualifierFinish = qualifierFinish,
-			typeColonStart = typeColonStart,
-			typeColonFinish = typeColonFinish,
-		})
-		return true
+		nameLoc = s:bind(nm, a, b, 0, declMod == "Const" or declMod == "Export")
 	end
-end
-local function classMethod(
-	s: any,
-	members: { number },
-	namespace: { [number]: boolean },
-	access: string,
-	qualifierStart: number?,
-	qualifierFinish: number?
-): boolean
-	local begin, keywordFinish = s.start, s.finish
-	s:advance()
-	local member, c, d = s:expectName("method name")
-	local oldInClassMethodBody = s.inClassMethodBody
-	s.inClassMethodBody = true
-	s:recoveryPush(T.ReservedEnd)
-	local func = Runtime.functionBody(s, begin, false, 0, member)
-	s:recoveryPop(T.ReservedEnd)
-	s.inClassMethodBody = oldInClassMethodBody
-	local argsList = s.nodes[func].args
-	if s.arena:listCount(argsList) > 0 then
-		local arg = s.bindings[s.arena:listAt(argsList, 1)]
-		if s.arena.symbols[arg.name] == "self" and arg.annotation ~= 0 then
-			local ty = s.nodes[arg.annotation]
-			s:report(ty.start, ty.finish, "The 'self' parameter cannot have a type annotation")
-		end
-	end
-	local duplicated = false
-	local text = s.arena.symbols[member]
-	local nameErr = getClassFieldNameError(text, access)
-	if nameErr then
-		s:report(c, d, nameErr)
-	elseif disallowed[text] then
-		s:report(c, d, "Classes cannot define '" .. text .. "' as a metamethod")
-	elseif string.byte(text, 1) == 95 and string.byte(text, 2) == 95 and not metamethods[text] then
-		s:report(c, d, "Cannot use '" .. text .. "' as a method name: names starting with '__' are reserved")
-	end
-	if namespace[member] then
-		s:report(c, d, "Duplicate class member '" .. text .. "'")
-		duplicated = true
-	else
-		namespace[member] = true
-	end
-	if duplicated then
-		return false
-	else
-		members[#members + 1] = s:node({
-			kind = K.AstClassMethod,
-			start = begin,
-			finish = s.nodes[func].finish,
-			functionName = member,
-			nameStart = c,
-			nameFinish = d,
-			["function"] = func,
-			access = access,
-			qualifierStart = qualifierStart,
-			qualifierFinish = qualifierFinish,
-			functionKeywordStart = begin,
-			functionKeywordFinish = keywordFinish,
-		})
-		return true
-	end
-end
-function Declarations.classDef(s: any, start: number, declModifier: string, open: boolean?): number
-	local missingName = s.kind ~= T.Name
-	local name, a, b = s:expectName("class name")
-	if missingName then
-		b = s.finish
-	end
-	local super = 0
-	if s:isName("extends") then
-		s:advance()
-		super = Runtime.parseClassReference(s)
-	end
-	local nameLocal = 0
-	local nameExpr = 0
-	if declModifier == "None" then
-		local existing = s:lookup(name)
-		if existing ~= 0 then
-			local bRec = s.bindings[existing]
-			if s.typeFunctionDepth > 0 and bRec.functionDepth < s.typeFunctionDepth then
-				local ix = s:report(
-					s.start,
-					s.finish,
-					"Type function cannot assign to outer local '" .. s.arena.symbols[name] .. "'"
-				)
-				return s:node({
-					kind = K.AstStatError,
-					start = s.start,
-					finish = s.finish,
-					expressions = 0,
-					statements = 0,
-					messageIndex = ix,
-				})
-			end
-			nameExpr = s:node({
-				kind = K.AstExprLocal,
-				start = a,
-				finish = b,
-				["local"] = existing,
-				upvalue = bRec.functionDepth ~= s.functionDepth,
-			})
-		else
-			nameExpr = s:node({ kind = K.AstExprGlobal, start = a, finish = b, name = name })
-		end
-		nameExpr = Runtime.lvalue(s, nameExpr, true)
-	else
-		local isConst = declModifier == "Const" or declModifier == "Export"
-		nameLocal = s:bind(name, a, b, 0, isConst)
-	end
-	local members = {}
-	local namespace: { [number]: boolean } = {}
-	local privateFieldCount = 0
-	local privateMethodCount = 0
+	local members, ns: { [number]: boolean }, privF, privM = {}, {}, 0, 0
 	while s.kind ~= T.ReservedEnd and s.kind ~= T.Eof do
-		local before = s.start
-		local access: string? = nil
-		local qualifierStart: number? = nil
-		local qualifierFinish: number? = nil
-		if s:isName("public") then
-			access = "Public"
-			qualifierStart, qualifierFinish = s.start, s.finish
-			s:advance()
-		elseif s:isName("private") then
-			access = "Private"
-			qualifierStart, qualifierFinish = s.start, s.finish
+		local before, acc: string?, qs: number?, qf: number? = s.start, nil, nil, nil
+		if s:isName("public") or s:isName("private") then
+			acc, qs, qf = if s.value == "public" then "Public" else "Private", s.start, s.finish
 			s:advance()
 		end
-		if access ~= nil and s.kind ~= T.ReservedFunction then
-			if
-				classProperty(s, members, namespace, access, qualifierStart :: number, qualifierFinish :: number)
-				and access == "Private"
-			then
-				privateFieldCount += 1
+		if acc ~= nil and s.kind ~= T.ReservedFunction then
+			local miss, mem, c, d = s.kind ~= T.Name, s:expectName("class property name")
+			if not miss then
+				local cs, cf = if s.kind == 58 then s.start else nil, if s.kind == 58 then s.finish else nil
+				local ty, text = if s:consume(58) then TP.parseType(s) else 0, s.arena.symbols[mem]
+				local dErr = if string.sub(text, 1, 2) == "__" then "Class properties cannot start with '__'" else nil
+				local err = fieldNameErr(text, acc)
+					or dErr
+					or (if ns[mem] then `Duplicate class member '{text}'` else nil)
+				if err then
+					s:report(c, d, err)
+				else
+					ns[mem], privF = true, privF + if acc == "Private" then 1 else 0
+					local p: any = { name = mem, nameStart = c, nameFinish = d, ty = ty, access = acc }
+					p.qualifierStart, p.qualifierFinish, p.typeColonStart, p.typeColonFinish = qs, qf, cs, cf
+					members[#members + 1] = mk(s, K.AstClassProperty, c, s.previousFinish, p)
+				end
 			end
 		elseif s.kind == T.ReservedFunction then
-			local methodAccess = access or "Public"
-			if
-				classMethod(s, members, namespace, methodAccess, qualifierStart, qualifierFinish)
-				and methodAccess == "Private"
-			then
-				privateMethodCount += 1
+			local mAcc, bg, kwF, oldC = acc or "Public", s.start, s.finish, s.inClassMethodBody
+			s:advance()
+			local mem, c, d = s:expectName("method name")
+			s.inClassMethodBody = true
+			s:recoveryPush(T.ReservedEnd)
+			local func = RT.functionBody(s, bg, false, 0, mem)
+			s.recoveryTop -= 1
+			s.inClassMethodBody = oldC
+			local al = s.nodes[func].args
+			local arg = if s.arena:listCount(al) > 0 then s.bindings[s.arena:listAt(al, 1)] else nil
+			if arg and s.arena.symbols[arg.name] == "self" and arg.annotation ~= 0 then
+				local ty = s.nodes[arg.annotation]
+				s:report(ty.start, ty.finish, "The 'self' parameter cannot have a type annotation")
+			end
+			local text = s.arena.symbols[mem]
+			local dis = if DIS[text] then `Classes cannot define '{text}' as a metamethod` else nil
+			local rMsg = `Cannot use '{text}' as a method name: names starting with '__' are reserved`
+			local nErr = fieldNameErr(text, mAcc)
+				or dis
+				or if string.sub(text, 1, 2) == "__" and not META[text] then rMsg else nil
+			if nErr then
+				s:report(c, d, nErr)
+			end
+			if ns[mem] then
+				s:report(c, d, `Duplicate class member '{text}'`)
+			else
+				ns[mem], privM = true, privM + if mAcc == "Private" then 1 else 0
+				local m: any = { functionName = mem, nameStart = c, nameFinish = d, ["function"] = func, access = mAcc }
+				m.qualifierStart, m.qualifierFinish, m.functionKeywordStart, m.functionKeywordFinish = qs, qf, bg, kwF
+				members[#members + 1] = mk(s, K.AstClassMethod, bg, s.finishes[func], m)
 			end
 		else
 			s:report(s.start, s.finish, "Only class properties and functions can be declared within a class")
@@ -553,33 +263,17 @@ function Declarations.classDef(s: any, start: number, declModifier: string, open
 			s:advance()
 		end
 	end
-	if privateFieldCount > K_MAX_CLASS_PRIVATE_PROPERTIES then
-		s:report(
-			a,
-			b,
-			string.format("Exceeded the maximum of %d private fields in a class", K_MAX_CLASS_PRIVATE_PROPERTIES)
-		)
+	if privF > 255 then
+		s:report(a, b, "Exceeded the maximum of 255 private fields in a class")
 	end
-	if privateMethodCount > K_MAX_CLASS_PRIVATE_PROPERTIES then
-		s:report(
-			a,
-			b,
-			string.format("Exceeded the maximum of %d private methods in a class", K_MAX_CLASS_PRIVATE_PROPERTIES)
-		)
+	if privM > 255 then
+		s:report(a, b, "Exceeded the maximum of 255 private methods in a class")
 	end
-	local finish = s.finish
+	local fin = s.finish
 	s:expect(T.ReservedEnd, "class")
 	s.arena.hasClasses = true
-	return s:node({
-		kind = K.AstStatClass,
-		start = start,
-		finish = finish,
-		declModifier = declModifier,
-		exprName = nameExpr,
-		localName = nameLocal,
-		super = super,
-		members = s:list(members),
-		open = open or false,
-	})
+	local cn: any = { declModifier = declMod, exprName = nameExpr, localName = nameLoc, super = sup }
+	cn.open, cn.members = open or false, s:list(members)
+	return mk(s, K.AstStatClass, start, fin, cn)
 end
 return Declarations

@@ -24,6 +24,7 @@ PARSER_FILES: tuple[str, ...] = (
     "RuntimeParser.luau",
     "Schema.luau",
     "State.luau",
+    "Suggest.luau",
     "Token.luau",
     "TypeParser.luau",
     "Types.luau",
@@ -123,6 +124,10 @@ def sync(ouro_dir: Path, dest: Path, *, check: bool = False) -> int:
                 drift.append(f"missing: {name}")
             elif cur.read_bytes() != data:
                 drift.append(f"out of sync: {name}")
+        if dest.is_dir():
+            for existing in sorted(dest.iterdir()):
+                if existing.is_file() and existing.name not in expected_bytes:
+                    drift.append(f"unexpected file: {existing.name}")
         closure_errs = _verify_closure(dest)
         if drift or closure_errs:
             for item in [*drift, *closure_errs]:

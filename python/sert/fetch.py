@@ -290,10 +290,11 @@ def fetch(cfg: config_mod.Config, *, only: set[str] | None = None, offline: bool
 
 def stub_bytes() -> bytes:
     here = Path(__file__).resolve()
-    for cand in (here.parents[2] / "tools/sert.py", here.parent / "_stub/sert.py"):
-        if cand.is_file(): return cand.read_bytes()
     if (arc := here.parents[1]).is_file() and zipfile.is_zipfile(arc):
-        with zipfile.ZipFile(arc) as zf: return zf.read("sert/_stub/sert.py")
+        with zipfile.ZipFile(arc) as zf:
+            if "sert/_stub/sert.py" in zf.namelist(): return zf.read("sert/_stub/sert.py")
+    for cand in (here.parent / "_stub/sert.py", here.parents[2] / "tools/sert.py"):
+        if cand.is_file(): return cand.read_bytes()
     raise SertError("bundled tools/sert.py stub not found")
 
 

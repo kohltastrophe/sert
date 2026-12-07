@@ -37,7 +37,7 @@ function Util.identNameOf(arena: any, id: number): string?
 		local b = arena.bindings[arena.nodes[id]["local"]]
 		return if b then arena.symbols[b.name] else nil
 	end
-	return nil
+	return nil, nil
 end
 
 function Util.sortedKeys<K>(set: { [K]: boolean }): { K }
@@ -79,7 +79,7 @@ local function nextCommentAt(comments: { any }?, pos0: number): any?
 			return c
 		end
 	end
-	return nil
+	return nil, nil
 end
 
 function Util.findOpSpan(parsed: any, lo0: number, hi0: number, opText: string): (number?, number?)
@@ -106,7 +106,7 @@ function Util.findOpSpan(parsed: any, lo0: number, hi0: number, opText: string):
 			pos0 += 1
 		end
 	end
-	return nil
+	return nil, nil
 end
 
 function Util.commentsInRange(parsed: any, lo0: number, hi0: number): { { number } }
@@ -161,10 +161,17 @@ end
 
 -- Generic Ouro Arena AST walker shared by all extractors.
 -- Hooks return `false` to stop descent, or `(true, childExprCtx, childStatCtx)` to adjust ctx.
-function Util.makeWalker(arena: any, hooks: { onExpr: any?, onStat: any?, onFn: any? }): any
+function Util.makeWalker(
+	arena: any,
+	hooks: {
+		onExpr: ((...any) -> ...any)?,
+		onStat: ((...any) -> ...any)?,
+		onFn: ((...any) -> ...any)?,
+	}
+): any
 	local nodes, kinds, listFirsts, listCounts, listValues =
 		arena.nodes, arena.kinds, arena.listFirsts, arena.listCounts, arena.listValues
-	local onExpr, onStat, onFn = hooks.onExpr, hooks.onStat, hooks.onFn
+	local onExpr: any, onStat: any, onFn: any = hooks.onExpr, hooks.onStat, hooks.onFn
 	local walk: any = {}
 
 	local function walkExprList(listId: number, ctx: any)
@@ -311,7 +318,12 @@ function Util.makeWalker(arena: any, hooks: { onExpr: any?, onStat: any?, onFn: 
 	return walk
 end
 
-function Util.walkAst(arena: any, rootId: number, hooks: { onExpr: any?, onStat: any?, onFn: any? }, ctx: any?)
+function Util.walkAst(
+	arena: any,
+	rootId: number,
+	hooks: { onExpr: ((...any) -> ...any)?, onStat: ((...any) -> ...any)?, onFn: ((...any) -> ...any)? },
+	ctx: any?
+)
 	if rootId ~= 0 then Util.makeWalker(arena, hooks).block(rootId, ctx) end
 end
 

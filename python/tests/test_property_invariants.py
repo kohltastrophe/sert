@@ -825,6 +825,7 @@ class RunMarkersFuzzBenchStudioPropertyTest(unittest.TestCase):
                 seen_kw.append(kw)
                 return subprocess.CompletedProcess([], 0, stdout="0=1\n", stderr="")
 
+            mutate.wrap_staged_source("return 1\n")
             with mock.patch.object(fuzz.subprocess, "run", side_effect=fake_run):
                 self.assertTrue(fuzz._check_luau_compiles("luau", "return 1\n", Path(td)))
             self.assertEqual(seen_kw[-1].get("encoding"), "utf-8")

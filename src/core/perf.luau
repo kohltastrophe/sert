@@ -26,11 +26,16 @@ function perf.allocs(fn: () -> (), warmup: number?, samples: number?): number
 		fn()
 	end
 	if hasCgCollect then cg("collect") end
-	local before = readMem()
-	for _ = 1, s do
-		fn()
+	local delta = 0
+	for _ = 1, 3 do
+		local before = readMem()
+		for _ = 1, s do
+			fn()
+		end
+		delta = readMem() - before
+		if delta >= 0 then break end
 	end
-	return math.max(0, (readMem() - before) / s)
+	return math.max(0, delta / s)
 end
 
 local function checkAllocs(api: string, limit: number, fn: () -> (), defaultMsg: string, msg: string?): number

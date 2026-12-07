@@ -1,895 +1,450 @@
 --!strict
--- Fresh translation of Luau 0.748 type/declaration grammar, modified for ID arenas.
--- Upstream Luau is MIT licensed; see ../LICENSE.md and ../UPSTREAM.json.
-local T = require("./Token")
-local Arena = require("./Arena")
-local Lexer = require("./Lexer")
-local State = require("./State")
-local K = Arena.Kinds
-local advance = State.advance
-local peek = Lexer.lookahead
-local nodeAdd = State.node
-local expect = State.expect
-local expectClose = State.expectClose
-local expectName = State.expectName
-local commitList = State.commitList
-local commitAux = State.commitAux
-local arenaList1 = Arena.list1
-local arenaList = Arena.list
+--!optimize 2
+--!native
+-- Fresh translation of Luau 0.749 type/declaration grammar, modified for ID arenas. MIT.
+local T, Arena, Lexer, State = require("./Token"), require("./Arena"), require("./Lexer"), require("./State")
+local K, advance, addNode, peek, pushAux = Arena.Kinds, State.advance, State.node, Lexer.lookahead, State.pushAux
+local expect, expectClose, expectName, commitAux = State.expect, State.expectClose, State.expectName, State.commitAux
+local pushList, commitList, list1, T_Dot3, T_Name, T_Arrow =
+	State.pushList, State.commitList, Arena.list1, T.Dot3, T.Name, T.SkinnyArrow
+local K_Ref, K_Prop, K_Idx, K_Pack = K.AstTypeReference, K.AstTableProp, K.AstTableIndexer, K.AstTypePackExplicit
 local TypeParser = {}
-local parseType: any
-local parseSimple: any
-local parseTypePack: any
-local parseGenerics: any
-local function isTypePack(kindId: number): boolean
-	return kindId == K.AstTypePackExplicit or kindId == K.AstTypePackVariadic or kindId == K.AstTypePackGeneric
-end
-@native
-local function typeError(
-	s: any,
-	start: number,
-	finish: number,
-	message: string,
-	types: { number }?,
-	missing: boolean?
-): number
-	if not s.arena.hasTypeAnnotations then
-		s.arena.hasTypeAnnotations = true
-	end
-	local index = s:report(start, finish, message)
-	return nodeAdd(s, {
-		kind = K.AstTypeError,
-		start = start,
-		finish = finish,
-		types = if types then arenaList(s.arena, types) else 0,
-		isMissing = missing or false,
-		messageIndex = index,
-	})
-end
-@native
-local function ref(s: any, start: number, finish: number, name: number): number
-	return nodeAdd(s, {
-		kind = K.AstTypeReference,
-		start = start,
-		finish = finish,
-		name = name,
-		prefix = 0,
-		prefixLocal = 0,
-		nameStart = start,
-		nameFinish = finish,
-		parameters = 0,
-		hasParameterList = false,
-	})
-end
-@native
-local function isPack(s: any): boolean
-	return s.kind == T.Dot3 or (s.kind == T.Name and peek(s.lexer) == T.Dot3)
-end
-@native
-local function genericPack(s: any): number
-	local start: number = s.start
-	if s.kind == T.Dot3 then
-		advance(s)
-		local inner = parseType(s)
-		return nodeAdd(s, {
-			kind = K.AstTypePackVariadic,
-			start = start,
-			finish = s.finishes[inner],
-			variadicType = inner,
-		})
-	end
-	local name = expectName(s, "generic name")
-	local finish: number = s.finish
-	expect(s, T.Dot3, "generic type pack annotation")
-	return nodeAdd(s, { kind = K.AstTypePackGeneric, start = start, finish = finish, genericName = name })
-end
-local function explicitPackFromList(s: any, start: number, finish: number, headList: number, tail: number): number
-	return nodeAdd(s, {
-		kind = K.AstTypePackExplicit,
-		start = start,
-		finish = finish,
-		types = headList,
-		tailType = tail,
-	})
-end
-local function explicitPack(s: any, start: number, finish: number, head: { number }?, tail: number): number
-	return explicitPackFromList(s, start, finish, if head then arenaList(s.arena, head) else 0, tail)
-end
-@native
-local function typeList(s: any): (boolean, number, number)
-	local hasNames = false
-	local tail = 0
-	local n = 0
-	local listScratch = s.listScratch
-	local auxScratch = s.auxScratch
-	while s.kind ~= 41 and s.kind ~= T.Eof do
-		if isPack(s) then
-			tail = genericPack(s)
-			break
-		end
-		local nameRecord = 0
-		if s.kind == T.Name and peek(s.lexer) == 58 then
-			local name: number, nameStart: number, nameFinish: number = s.symbol, s.start, s.finish
-			advance(s)
-			nameRecord = nodeAdd(s, { kind = K.AstArgumentName, start = nameStart, finish = nameFinish, name = name })
-			hasNames = true
-			expect(s, 58)
-		end
-		n += 1
-		local ty = parseType(s)
-		local ltop: number = s.listTop + 1
-		s.listTop = ltop
-		listScratch[ltop] = ty
-		local atop: number = s.auxTop + 1
-		s.auxTop = atop
-		auxScratch[atop] = nameRecord
-		if s.kind ~= 44 then
-			break
-		end
-		advance(s)
-		if s.kind == 41 then
-			s:report(s.start, s.finish, "Expected type after ',' but got ')' instead")
-			break
-		end
-	end
-	return hasNames, tail, n
-end
-@native
-local function suffix(s: any, inner: number, start: number): number
-	local kind: number = s.kind
-	if inner ~= 0 and kind ~= 124 and kind ~= 38 and kind ~= 63 and kind ~= T.Dot3 then
-		return inner
-	end
-	local oldDepth: number = s.depth
-	local d: number = oldDepth + 1
+local parseType: any, parseSimple: any, parseTypePack: any, parseGenerics: any
+local function enterType(s: any): number
+	local d: number = s.depth + 1
 	s.depth = d
 	if d > s.recursionLimit then
 		s:raiseRecursion("type annotation")
 	end
-	local base: number = s.listTop
-	local listScratch = s.listScratch
-	local count = 0
-	local lastPart = 0
-	if inner ~= 0 then
-		local top: number = base + 1
-		s.listTop = top
-		listScratch[top] = inner
-		count = 1
-		lastPart = inner
+	return d - 1
+end
+local function typeError(s: any, a: number, b: number, msg: string, tl: number?): number
+	s.arena.hasTypeAnnotations = true
+	local ix = s:report(a, b, msg)
+	local n = { kind = K.AstTypeError, start = a, finish = b, types = tl or 0, isMissing = false, messageIndex = ix }
+	return addNode(s, n)
+end
+local function isPackKind(k: number): boolean
+	return k == K_Pack or k == K.AstTypePackVariadic or k == K.AstTypePackGeneric
+end
+local function mkRef(s: any, a: number, b: number, nm: number, nb: number, pr: number, hp: boolean, p: any?): number
+	return addNode(s, {
+		kind = K_Ref,
+		start = a,
+		finish = b,
+		name = nm,
+		prefix = if p then p[1] else 0,
+		prefixLocal = if p then p[2] else 0,
+		prefixStart = if p then p[3] else 0,
+		prefixFinish = if p then p[4] else 0,
+		nameStart = if p then p[5] else a,
+		nameFinish = nb,
+		parameters = pr,
+		hasParameterList = hp,
+	})
+end
+local function mkPack(s: any, a: number, b: number, tl: number, tail: number): number
+	return addNode(s, { kind = K_Pack, start = a, finish = b, types = tl, tailType = tail })
+end
+local function isPack(s: any): boolean
+	return s.kind == T_Dot3 or (s.kind == T_Name and peek(s.lexer) == T_Dot3)
+end
+local function genericPack(s: any): number
+	local a: number = s.start
+	if s.kind == T_Dot3 then
+		advance(s)
+		local inn = parseType(s)
+		return addNode(s, { kind = K.AstTypePackVariadic, start = a, finish = s.finishes[inn], variadicType = inn })
 	end
-	local union, intersection = false, false
-	local limit: number = s.options.typeLengthLimit or 1000
-	local optionalCount = 0
+	local nm, b: number = expectName(s, "generic name"), s.finish
+	expect(s, T_Dot3, "generic type pack annotation")
+	return addNode(s, { kind = K.AstTypePackGeneric, start = a, finish = b, genericName = nm })
+end
+local function mkProp(s: any, a: number, b: number, nm: number, ty: number, ac: number, aS: number?): number
+	return addNode(s, { kind = K_Prop, start = a, finish = b, name = nm, type = ty, access = ac, accessStart = aS })
+end
+local function mkIdx(s: any, a: number, b: number, k: number, v: number, ac: number, aS: number?): number
+	local n = { kind = K_Idx, start = a, finish = b, indexType = k, resultType = v, access = ac, accessStart = aS }
+	return addNode(s, n)
+end
+local function suffix(s: any, inner: number, a: number): number
+	local oldD, base: number, union, inter, optC = enterType(s), s.listTop, false, false, 0
+	if inner ~= 0 then
+		pushList(s, inner)
+	end
+	local last, lim: number = inner, s.options.typeLengthLimit or 1000
 	while true do
-		kind = s.kind
-		if kind == 124 or kind == 38 then
-			if kind == 124 then
-				union = true
+		local k: number = s.kind
+		if k == 124 or k == 38 or k == 63 then
+			local oa: number, ob: number = s.start, s.finish
+			advance(s)
+			if k == 63 then
+				last, optC, union = addNode(s, { kind = K.AstTypeOptional, start = oa, finish = ob }), optC + 1, true
 			else
-				intersection = true
+				union, inter = union or k == 124, inter or k == 38
+				last = parseSimple(s, false, false)
 			end
-			advance(s)
-			local iterDepth: number = s.depth
-			lastPart = parseSimple(s, false, false)
-			s.depth = iterDepth
-			local top: number = s.listTop + 1
-			s.listTop = top
-			listScratch[top] = lastPart
-			count += 1
-		elseif kind == 63 then
-			local a: number, b: number = s.start, s.finish
-			advance(s)
-			lastPart = nodeAdd(s, { kind = K.AstTypeOptional, start = a, finish = b })
-			local top: number = s.listTop + 1
-			s.listTop = top
-			listScratch[top] = lastPart
-			count += 1
-			optionalCount += 1
-			union = true
-		elseif kind == T.Dot3 then
+			pushList(s, last)
+		elseif k == T_Dot3 then
 			s:report(s.start, s.finish, "Unexpected '...' after type annotation")
 			advance(s)
 		else
 			break
 		end
-		if count > limit + optionalCount then
-			s.listTop = base
-			s.depth = oldDepth
-			error({
-				parserSignal = "limit",
-				start = start,
-				finish = s.previousFinish,
-				message = "Exceeded allowed type length; simplify your type annotation to make the code compile",
-			}, 0)
+		if s.listTop - base > lim + optC then
+			s.listTop, s.depth = base, oldD
+			local m = "Exceeded allowed type length; simplify your type annotation to make the code compile"
+			error({ parserSignal = "limit", start = a, finish = s.previousFinish, message = m }, 0)
 		end
 	end
-	if count == 1 and not union and not intersection then
+	s.depth = oldD
+	if s.listTop - base == 1 and not union and not inter then
 		s.listTop = base
-		s.depth = oldDepth
-		return lastPart
+		return last
 	end
-	local finish: number = if count > 0 then s.finishes[lastPart] else s.previousFinish
-	local typesList = commitList(s, base)
-	if union and intersection then
-		local index = s:report(
-			start,
-			finish,
-			"Mixing union and intersection types is not allowed; consider wrapping in parentheses."
-		)
-		s.depth = oldDepth
-		return nodeAdd(s, {
-			kind = K.AstTypeError,
-			start = start,
-			finish = finish,
-			types = typesList,
-			isMissing = false,
-			messageIndex = index,
-		})
+	local b: number, tl = if s.listTop > base then s.finishes[last] else s.previousFinish, commitList(s, base)
+	if union and inter then
+		local m = "Mixing union and intersection types is not allowed; consider wrapping in parentheses."
+		return typeError(s, a, b, m, tl)
 	end
-	s.depth = oldDepth
-	return nodeAdd(s, {
-		kind = if union then K.AstTypeUnion else K.AstTypeIntersection,
-		start = start,
-		finish = finish,
-		types = typesList,
-	})
+	local nk = if union then K.AstTypeUnion else K.AstTypeIntersection
+	return addNode(s, { kind = nk, start = a, finish = b, types = tl })
 end
-@native
-local function parseFunctionTypeTail(
-	s: any,
-	start: number,
-	parenEnd: number,
-	attributes: number,
-	generics: number,
-	packs: number,
-	argTypesList: number,
-	argNamesList: number,
-	tail: number,
-	headCount: number
-): number
-	local oldDepth: number = s.depth
-	local d: number = oldDepth + 1
-	s.depth = d
-	if d > s.recursionLimit then
-		s:raiseRecursion("type annotation")
+local function functionType(s: any, allowPack: boolean, attrs: number?, asRetPack: boolean?): number
+	local oldD, a: number, forced = enterType(s), s.start, s.kind == 60
+	local g, gp = parseGenerics(s, false)
+	local pS: number, pK: number = s.start, s.kind
+	expect(s, 40, "function parameters")
+	s:recoveryPush(T_Arrow)
+	local lb: number, ab: number, hasN, tail = s.listTop, s.auxTop, false, 0
+	while s.kind ~= 41 and s.kind ~= 0 do
+		if isPack(s) then
+			tail = genericPack(s)
+			break
+		end
+		local nRec = 0
+		if s.kind == T_Name and peek(s.lexer) == 58 then
+			local nm: number, ns: number, nf: number = s.symbol, s.start, s.finish
+			advance(s)
+			nRec, hasN = addNode(s, { kind = K.AstArgumentName, start = ns, finish = nf, name = nm }), true
+			expect(s, 58)
+		end
+		pushList(s, parseType(s))
+		pushAux(s, nRec)
+		if not s:consume(44) then
+			break
+		elseif s.kind == 41 then
+			s:report(s.start, s.finish, "Expected type after ',' but got ')' instead")
+			break
+		end
 	end
+	local fin: number = s.finish
+	expectClose(s, 41, pK, pS, true)
+	s.recoveryTop -= 1
+	local isFn, retP = forced or hasN or s.kind == T_Arrow or s.kind == 58, asRetPack and s.kind ~= T_Arrow and not hasN
+	if retP or (not asRetPack and not isFn and (allowPack or (s.listTop - lb == 1 and tail == 0))) then
+		s.auxTop, s.depth = ab, oldD
+		if (retP and s.listTop - lb ~= 1) or (not retP and allowPack) then
+			return mkPack(s, a, if retP then fin else a + 1, commitList(s, lb), tail)
+		end
+		local inn, flw = s.listScratch[lb + 1], s.kind == 124 or s.kind == 38 or s.kind == 63
+		s.listTop = lb
+		if not retP then
+			return addNode(s, { kind = K.AstTypeGroup, start = pS, finish = fin, type = inn })
+		elseif tail == 0 and (not s.profile.LuauSingleTypeOptionalPackReturnsAttributeParens or flw) then
+			inn = addNode(s, { kind = K.AstTypeGroup, start = a, finish = fin, type = inn })
+		end
+		local ty = if flw or s.kind == T_Dot3 then suffix(s, inn, a) else inn
+		return mkPack(s, a, fin, list1(s.arena, ty), tail)
+	end
+	local ar, nm = commitList(s, lb), if hasN then commitAux(s, ab) else 0
+	s.auxTop = if hasN then s.auxTop else ab
 	if s.kind == 58 then
 		advance(s)
-		s:report(
-			s.previousStart,
-			s.previousFinish,
-			"Return types in function type annotations are written after '->' instead of ':'"
-		)
-	elseif s.kind ~= T.SkinnyArrow and generics == 0 and packs == 0 and headCount == 0 then
-		s:report(start, s.previousFinish, "Expected '->' after '()' when parsing function type; did you mean 'nil'?")
-		s.depth = oldDepth
-		return ref(s, start, parenEnd, s:symbolFor("nil"))
+		local m = "Return types in function type annotations are written after '->' instead of ':'"
+		s:report(s.previousStart, s.previousFinish, m)
+	elseif s.kind ~= T_Arrow and g == 0 and gp == 0 and ar == 0 then
+		s:report(a, s.previousFinish, "Expected '->' after '()' when parsing function type; did you mean 'nil'?")
+		s.depth = oldD
+		return mkRef(s, a, a + 1, s:symbolFor("nil"), a + 1, 0, false)
 	else
-		expect(s, T.SkinnyArrow, "function type")
+		expect(s, T_Arrow, "function type")
 	end
-	local returns = parseTypePack(s)
-	s.depth = oldDepth
-	return nodeAdd(s, {
+	local ret = parseTypePack(s)
+	s.depth = oldD
+	local fn = addNode(s, {
 		kind = K.AstTypeFunction,
-		start = start,
-		finish = s.finishes[returns],
-		attributes = attributes,
-		generics = generics,
-		genericPacks = packs,
-		argTypes = argTypesList,
+		start = a,
+		finish = s.finishes[ret],
+		attributes = attrs or 0,
+		generics = g,
+		genericPacks = gp,
+		argTypes = ar,
 		argTailType = tail,
-		argNames = argNamesList,
-		returnTypes = returns,
+		argNames = nm,
+		returnTypes = ret,
 	})
+	return if asRetPack then mkPack(s, a, s.finishes[fn], list1(s.arena, fn), 0) else fn
 end
-@native
-local function functionType(s: any, allowPack: boolean, attributes: number?): number
-	local oldDepth: number = s.depth
-	local d: number = oldDepth + 1
-	s.depth = d
-	if d > s.recursionLimit then
-		s:raiseRecursion("type annotation")
-	end
-	local start: number = s.start
-	local forced = s.kind == 60
-	local generics, packs = parseGenerics(s, false)
-	local parenStart: number = s.start
-	local parenKind: number = s.kind
-	expect(s, 40, "function parameters")
-	s:recoveryPush(T.SkinnyArrow)
-	local listBase: number = s.listTop
-	local auxBase: number = s.auxTop
-	local hasNames, tail, headCount = false, 0, 0
-	if s.kind ~= 41 then
-		hasNames, tail, headCount = typeList(s)
-	end
-	local closeFinish: number = s.finish
-	expectClose(s, 41, parenKind, parenStart, true)
-	s:recoveryPop(T.SkinnyArrow)
-	forced = forced or hasNames
-	local returnIntro = s.kind == T.SkinnyArrow or s.kind == 58
-	if headCount == 1 and tail == 0 and not forced and not returnIntro then
-		local first = s.listScratch[listBase + 1]
-		s.auxTop = auxBase
-		if allowPack then
-			local listId = commitList(s, listBase)
-			s.depth = oldDepth
-			return explicitPackFromList(s, start, start + 1, listId, 0)
-		end
-		s.listTop = listBase
-		s.depth = oldDepth
-		return nodeAdd(s, { kind = K.AstTypeGroup, start = parenStart, finish = closeFinish, type = first })
-	end
-	if not forced and not returnIntro and allowPack then
-		local listId = commitList(s, listBase)
-		s.auxTop = auxBase
-		s.depth = oldDepth
-		return explicitPackFromList(s, start, start + 1, listId, tail)
-	end
-	local argTypesList = commitList(s, listBase)
-	local argNamesList = if hasNames then commitAux(s, auxBase) else 0
-	if not hasNames then
-		s.auxTop = auxBase
-	end
-	local fn = parseFunctionTypeTail(
-		s,
-		start,
-		parenStart + 1,
-		attributes or 0,
-		generics,
-		packs,
-		argTypesList,
-		argNamesList,
-		tail,
-		headCount
-	)
-	s.depth = oldDepth
-	return fn
-end
-@native
-local function parseIndexer(s: any, start: number, access: number, accessStart: number?): number
-	local key = parseType(s)
-	expectClose(s, 93, 91, start)
+local function parseIndexer(s: any, a: number, ac: number, aS: number?): number
+	local k = parseType(s)
+	expectClose(s, 93, 91, a)
 	expect(s, 58, "table field")
-	local value = parseType(s)
-	return nodeAdd(s, {
-		kind = K.AstTableIndexer,
-		start = start,
-		finish = s.finishes[value],
-		indexType = key,
-		resultType = value,
-		access = access,
-		accessStart = accessStart,
-	})
+	local v = parseType(s)
+	return mkIdx(s, a, s.finishes[v], k, v, ac, aS)
 end
-@native
-local function tableType(s: any, declaration: boolean): number
-	local oldDepth: number = s.depth
-	local d: number = oldDepth + 1
-	s.depth = d
-	if d > s.recursionLimit then
-		s:raiseRecursion("type annotation")
-	end
-	local start: number = s.start
+local function tableType(s: any, decl: boolean): number
+	local oldD, a: number, base: number, idx = enterType(s), s.start, s.listTop, 0
 	advance(s)
-	local base: number = s.listTop
-	local listScratch = s.listScratch
-	local propCount = 0
-	local idx = 0
-	while s.kind ~= 125 and s.kind ~= T.Eof do
-		local before: number = s.start
-		local access, accessStart = 3, nil
-		if s.kind == T.Name and (s.value == "read" or s.value == "write") and peek(s.lexer) ~= 58 then
-			access = if s.value == "read" then 1 else 2
-			accessStart = s.start
+	while s.kind ~= 125 and s.kind ~= 0 do
+		local ac, aS = 3, nil
+		if s.kind == T_Name and (s.value == "read" or s.value == "write") and peek(s.lexer) ~= 58 then
+			ac, aS = if s.value == "read" then 1 else 2, s.start
 			advance(s)
 		end
 		if s.kind == 91 then
 			advance(s)
-			local bracketStart: number = s.previousStart
+			local bs: number = s.previousStart
 			if (s.kind == T.QuotedString or s.kind == T.RawString) and peek(s.lexer) == 93 then
-				local value = s.value
+				local val, bf = s.value, bs + 1
 				advance(s)
-				expectClose(s, 93, 91, bracketStart)
+				expectClose(s, 93, 91, bs)
 				expect(s, 58, "table field")
 				local ty = parseType(s)
-				if type(value) ~= "string" or string.find(value, "\0", 1, true) then
-					s:report(bracketStart, bracketStart + 1, "String literal contains malformed escape sequence or \\0")
+				if type(val) ~= "string" or string.find(val, "\0", 1, true) then
+					s:report(bs, bf, "String literal contains malformed escape sequence or \\0")
 				else
-					local propId = nodeAdd(s, {
-						kind = K.AstTableProp,
-						start = bracketStart,
-						finish = bracketStart + 1,
-						name = s:symbolFor(value),
-						type = ty,
-						access = access,
-						accessStart = accessStart,
-					})
-					local top: number = s.listTop + 1
-					s.listTop = top
-					listScratch[top] = propId
-					propCount += 1
+					pushList(s, mkProp(s, bs, bf, s:symbolFor(val), ty, ac, aS))
 				end
 			else
-				local item = parseIndexer(s, bracketStart, access, accessStart)
+				local item = parseIndexer(s, bs, ac, aS)
 				if idx ~= 0 then
-					s:report(bracketStart, s.previousFinish, "Cannot have more than one table indexer")
-				else
-					idx = item
+					s:report(bs, s.previousFinish, "Cannot have more than one table indexer")
 				end
+				idx = if idx == 0 then item else idx
 			end
-		elseif propCount == 0 and idx == 0 and not (s.kind == T.Name and peek(s.lexer) == 58) then
-			local value = parseType(s)
-			local key = ref(s, start, start, s:symbolFor("number"))
-			idx = nodeAdd(s, {
-				kind = K.AstTableIndexer,
-				start = s.starts[value],
-				finish = s.finishes[value],
-				indexType = key,
-				resultType = value,
-				access = access,
-				accessStart = accessStart,
-			})
+		elseif s.listTop == base and idx == 0 and not (s.kind == T_Name and peek(s.lexer) == 58) then
+			local v = parseType(s)
+			idx = mkIdx(s, s.starts[v], s.finishes[v], mkRef(s, a, a, s:symbolFor("number"), a, 0, false), v, ac, aS)
 			break
 		else
-			local name: number, a: number, b: number
-			if s.kind == T.Name then
-				name, a, b = s.symbol, s.start, s.finish
-				advance(s)
-			else
-				name, a, b = expectName(s, "table field")
-				if b == a then
-					break
-				end
+			local nm: number, pa: number, pb: number = expectName(s, "table field")
+			if pb == pa then
+				break
 			end
 			expect(s, 58, "table field")
-			local value = parseType(s, declaration)
-			local propId = nodeAdd(s, {
-				kind = K.AstTableProp,
-				start = a,
-				finish = b,
-				name = name,
-				type = value,
-				access = access,
-				accessStart = accessStart,
-			})
-			local top: number = s.listTop + 1
-			s.listTop = top
-			listScratch[top] = propId
-			propCount += 1
+			pushList(s, mkProp(s, pa, pb, nm, parseType(s, decl), ac, aS))
 		end
 		if s.kind == 44 or s.kind == 59 then
 			advance(s)
 		else
 			break
 		end
-		if s.start == before then
-			break
-		end
 	end
-	local propsList = commitList(s, base)
-	local finish: number = s.finish
-	if not expectClose(s, 125, 123, start, true) then
-		finish = s.previousFinish
-	end
-	s.depth = oldDepth
-	return nodeAdd(s, {
-		kind = K.AstTypeTable,
-		start = start,
-		finish = finish,
-		props = propsList,
-		indexer = idx,
-	})
+	local pl, b: number = commitList(s, base), s.finish
+	b = if expectClose(s, 125, 123, a, true) then b else s.previousFinish
+	s.depth = oldD
+	return addNode(s, { kind = K.AstTypeTable, start = a, finish = b, props = pl, indexer = idx })
 end
-@native
-function parseSimple(s: any, allowPack: boolean?, declaration: boolean?): number
-	local oldDepth: number = s.depth
-	local d: number = oldDepth + 1
-	s.depth = d
-	if d > s.recursionLimit then
-		s:raiseRecursion("type annotation")
-	end
-	local start: number, finish: number, kind: number = s.start, s.finish, s.kind
-	local id: number
-	if kind == T.Name then
-		local name: number, rawName, a: number, b: number = s.symbol, s.value, start, finish
+function parseSimple(s: any, allowPack: boolean?, decl: boolean?): number
+	local oldD, a: number, b: number, k: number, id: number = enterType(s), s.start, s.finish, s.kind, 0
+	if k == T_Name then
+		local nm: number, rawNm, na: number, nb: number, pInfo: any, fin: number? = s.symbol, s.value, a, b, nil, nil
 		advance(s)
-		local prefix, prefixStart, prefixFinish, prefixLocal = 0, 0, 0, 0
 		if s.kind == 46 then
-			local dot: number = s.start
+			local dot: number, pfx = s.start, nm
 			advance(s)
-			prefix, prefixStart, prefixFinish, prefixLocal = name, a, b, s:lookup(name)
-			name, a, b = expectName(s, "field name")
-			if a == b and s.kind >= T.Reserved_BEGIN and s.kind < T.Reserved_END then
-				if s:sameLine(dot, s.start) then
-					name = s:symbolFor(string.lower(string.sub(T.names[s.kind], 9)))
-					b = s.finish
-					advance(s)
-				end
+			nm, na, nb = expectName(s, "field name")
+			if na == nb and s.kind >= T.Reserved_BEGIN and s.kind < T.Reserved_END and s:sameLine(dot, s.start) then
+				nm, nb = s:symbolFor(s.value), s.finish
+				advance(s)
 			end
-		elseif s.kind == T.Dot3 then
+			pInfo = { pfx, s.locals[pfx] or 0, a, b, na }
+		elseif s.kind == T_Dot3 then
 			s:report(s.start, s.finish, "Unexpected '...' after type name; type pack is not allowed in this context")
+			fin = s.finish
 			advance(s)
-		elseif rawName == "typeof" then
-			local openKind: number, openStart: number = s.kind, s.start
+		elseif rawNm == "typeof" then
+			local ok: number, os: number = s.kind, s.start
 			expect(s, 40, "typeof type")
-			local expr = s.parseExpression(s)
-			local ending: number = s.finish
-			expectClose(s, 41, openKind, openStart)
-			s.depth = oldDepth
-			return nodeAdd(s, { kind = K.AstTypeTypeof, start = start, finish = ending, expr = expr })
+			local expr, finT: number = s.parseExpression(s), s.finish
+			expectClose(s, 41, ok, os)
+			s.depth = oldD
+			return addNode(s, { kind = K.AstTypeTypeof, start = a, finish = finT, expr = expr })
 		end
-		local hasParams = s.kind == 60
-		local parameters = if hasParams then TypeParser.parseTypeParams(s) else 0
-		id = nodeAdd(s, {
-			kind = K.AstTypeReference,
-			start = start,
-			finish = s.previousFinish,
-			name = name,
-			prefix = prefix,
-			prefixLocal = prefixLocal,
-			prefixStart = prefixStart,
-			prefixFinish = prefixFinish,
-			nameStart = a,
-			nameFinish = b,
-			parameters = parameters,
-			hasParameterList = hasParams,
-		})
-	elseif kind == 123 then
-		id = tableType(s, declaration or false)
-	elseif kind == 40 or kind == 60 then
+		local hasP = s.kind == 60
+		local params = if hasP then TypeParser.parseTypeParams(s) else 0
+		id = mkRef(s, a, if hasP then s.previousFinish else fin or nb, nm, nb, params, hasP, pInfo)
+	elseif k == 123 then
+		id = tableType(s, decl or false)
+	elseif k == 40 or k == 60 then
 		id = functionType(s, allowPack or false)
-	elseif kind == T.ReservedNil then
+	elseif k == T.ReservedNil or k == T.ReservedTrue or k == T.ReservedFalse then
 		advance(s)
-		id = ref(s, start, finish, s:symbolFor("nil"))
-	elseif kind == T.ReservedTrue or kind == T.ReservedFalse then
+		id = if k == T.ReservedNil
+			then mkRef(s, a, b, s:symbolFor("nil"), b, 0, false)
+			else addNode(s, { kind = K.AstTypeSingletonBool, start = a, finish = b, value = k == T.ReservedTrue })
+	elseif k == T.QuotedString or k == T.RawString then
+		local v = s.value
 		advance(s)
-		id = nodeAdd(
-			s,
-			{ kind = K.AstTypeSingletonBool, start = start, finish = finish, value = kind == T.ReservedTrue }
-		)
-	elseif kind == T.QuotedString or kind == T.RawString then
-		local value = s.value
-		advance(s)
-		id = if value ~= nil
-			then nodeAdd(s, { kind = K.AstTypeSingletonString, start = start, finish = finish, value = value })
-			else typeError(s, start, finish, "String literal contains malformed escape sequence")
-	elseif kind == T.Attribute or kind == T.AttributeOpen then
-		if not declaration then
-			s.depth = oldDepth
-			return typeError(s, start, finish, "attributes are not allowed in declaration context")
-		end
-		local attributes = s.parseAttributes(s)
-		id = functionType(s, allowPack or false, attributes)
-	elseif kind == T.InterpStringBegin or kind == T.InterpStringSimple then
+		id = if v ~= nil
+			then addNode(s, { kind = K.AstTypeSingletonString, start = a, finish = b, value = v })
+			else typeError(s, a, b, "String literal contains malformed escape sequence")
+	elseif k == T.Attribute or k == T.AttributeOpen then
+		id = if decl
+			then functionType(s, allowPack or false, s.parseAttributes(s))
+			else typeError(s, a, b, "attributes are not allowed in declaration context")
+	elseif k == T.InterpStringBegin or k == T.InterpStringSimple then
 		s.parseExpression(s)
-		id = typeError(s, start, finish, "Interpolated string literals cannot be used as types")
-	elseif kind == T.BrokenString then
+		id = typeError(s, a, b, "Interpolated string literals cannot be used as types")
+	elseif k == T.BrokenString or k == T.ReservedFunction then
 		advance(s)
-		id = typeError(s, start, finish, "Malformed string; did you forget to finish it?")
-	elseif kind == T.ReservedFunction then
-		advance(s)
-		id = typeError(
-			s,
-			start,
-			finish,
-			"Using 'function' as a type annotation is not supported, consider replacing with a function type annotation e.g. '(...any) -> ...any'"
-		)
+		local m = if k == T.BrokenString
+			then "Malformed string; did you forget to finish it?"
+			else "Using 'function' as a type annotation is not supported, consider replacing with a function type annotation e.g. '(...any) -> ...any'"
+		id = typeError(s, a, b, m)
 	else
-		local a: number = s.previousFinish
-		local index = s:report(a, finish, "Expected type, got " .. s:tokenName())
-		id = nodeAdd(s, {
-			kind = K.AstTypeError,
-			start = a,
-			finish = start,
-			types = 0,
-			isMissing = true,
-			messageIndex = index,
-		})
+		local pa: number, ix = s.previousFinish, s:report(s.previousFinish, b, "Expected type, got " .. s:tokenName())
+		local n = { kind = K.AstTypeError, start = pa, finish = a, types = 0, isMissing = true, messageIndex = ix }
+		id = addNode(s, n)
 	end
-	s.depth = oldDepth
+	s.depth = oldD
 	return id
 end
-@native
-function parseType(s: any, declaration: boolean?): number
-	if not s.arena.hasTypeAnnotations then
-		s.arena.hasTypeAnnotations = true
-	end
-	local start: number = s.start
-	local inner = 0
-	if s.kind ~= 124 and s.kind ~= 38 then
-		inner = parseSimple(s, false, declaration)
-	end
-	local nextKind: number = s.kind
-	if inner ~= 0 and nextKind ~= 124 and nextKind ~= 38 and nextKind ~= 63 and nextKind ~= T.Dot3 then
-		return inner
-	end
-	return suffix(s, inner, start)
+function parseType(s: any, decl: boolean?): number
+	s.arena.hasTypeAnnotations = true
+	local a: number = s.start
+	local inner = if s.kind ~= 124 and s.kind ~= 38 then parseSimple(s, false, decl) else 0
+	local nk: number = s.kind
+	return if inner ~= 0 and nk ~= 124 and nk ~= 38 and nk ~= 63 and nk ~= T_Dot3 then inner else suffix(s, inner, a)
 end
-@native
-function parseTypePack(s: any, argument: boolean?): number
-	if not s.arena.hasTypeAnnotations then
-		s.arena.hasTypeAnnotations = true
-	end
-	local oldDepth: number = s.depth
-	local d: number = oldDepth + 1
-	s.depth = d
-	if d > s.recursionLimit then
-		s:raiseRecursion("type annotation")
-	end
-	local start: number = s.start
-	local result: number
-	if isPack(s) then
-		result = genericPack(s)
-	elseif argument then
+function parseTypePack(s: any, arg: boolean?): number
+	s.arena.hasTypeAnnotations = true
+	local oldD, a: number = enterType(s), s.start
+	local res = if isPack(s)
+		then genericPack(s)
+		elseif s.kind == 40 and not arg then functionType(s, false, 0, true)
+		else 0
+	if res == 0 then
 		local ty = parseType(s)
-		result = nodeAdd(s, { kind = K.AstTypePackVariadic, start = start, finish = s.finishes[ty], variadicType = ty })
-	elseif s.kind == 40 then
-		advance(s)
-		s:recoveryPush(T.SkinnyArrow)
-		local listBase: number = s.listTop
-		local auxBase: number = s.auxTop
-		local hasNames, tail, headCount = false, 0, 0
-		if s.kind ~= 41 then
-			hasNames, tail, headCount = typeList(s)
-		end
-		local finish: number = s.finish
-		expectClose(s, 41, 40, start, true)
-		s:recoveryPop(T.SkinnyArrow)
-		if s.kind ~= T.SkinnyArrow and not hasNames then
-			s.auxTop = auxBase
-			if headCount == 1 then
-				local inner = s.listScratch[listBase + 1]
-				s.listTop = listBase
-				local follow = s.kind == 124 or s.kind == 38 or s.kind == 63
-				if tail == 0 and (not s.profile.LuauSingleTypeOptionalPackReturnsAttributeParens or follow) then
-					inner = nodeAdd(s, { kind = K.AstTypeGroup, start = start, finish = finish, type = inner })
-				end
-				local suffixed = suffix(s, inner, start)
-				result = explicitPackFromList(s, start, finish, arenaList1(s.arena, suffixed), tail)
-			else
-				result = explicitPackFromList(s, start, finish, commitList(s, listBase), tail)
-			end
-		else
-			local argTypesList = commitList(s, listBase)
-			local argNamesList = if hasNames then commitAux(s, auxBase) else 0
-			if not hasNames then
-				s.auxTop = auxBase
-			end
-			local fn = parseFunctionTypeTail(s, start, start + 1, 0, 0, 0, argTypesList, argNamesList, tail, headCount)
-			result = explicitPackFromList(s, start, s.finishes[fn], arenaList1(s.arena, fn), 0)
-		end
-	else
-		local ty = parseType(s)
-		result = nodeAdd(s, {
-			kind = K.AstTypePackExplicit,
-			start = start,
-			finish = s.finishes[ty],
-			types = arenaList1(s.arena, ty),
-			tailType = 0,
-		})
+		res = if arg
+			then addNode(s, { kind = K.AstTypePackVariadic, start = a, finish = s.finishes[ty], variadicType = ty })
+			else mkPack(s, a, s.finishes[ty], list1(s.arena, ty), 0)
 	end
-	s.depth = oldDepth
-	return result
+	s.depth = oldD
+	return res
 end
-@native
 function parseGenerics(s: any, defaults: boolean?): (number, number)
 	if s.kind ~= 60 then
 		return 0, 0
 	end
-	if not s.arena.hasTypeAnnotations then
-		s.arena.hasTypeAnnotations = true
-	end
-	local openStart: number = s.start
+	s.arena.hasTypeAnnotations = true
+	local openS: number, tb: number, pb: number, seenP, seenD = s.start, s.listTop, s.auxTop, false, false
 	advance(s)
-	local typesBase: number = s.listTop
-	local packsBase: number = s.auxTop
-	local listScratch = s.listScratch
-	local auxScratch = s.auxScratch
-	local seenPack, seenDefault = false, false
 	while true do
-		local before: number = s.start
-		local name: number, start: number, finish: number
-		if s.kind == T.Name then
-			name, start, finish = s.symbol, s.start, s.finish
-			advance(s)
-		else
-			start, finish = s.start, s.finish
-			name = expectName(s)
+		local a: number, b: number = s.start, s.finish
+		local nm: number, hasDots = expectName(s), s:consume(T_Dot3)
+		if seenP and not hasDots then
+			s:report(s.start, s.finish, "Generic types come before generic type packs")
 		end
-		local hasDots = s.kind == T.Dot3
-		if hasDots then
-			advance(s)
-		end
-		local pack = hasDots or seenPack
-		if pack then
-			if not hasDots then
-				s:report(s.start, s.finish, "Generic types come before generic type packs")
-			end
-			seenPack = true
-		end
-		local value = 0
-		if defaults and s.kind == 61 then
-			advance(s)
-			seenDefault = true
-			if pack then
-				if isPack(s) then
-					value = genericPack(s)
-				else
-					local valStart: number = s.start
-					local simpleVal = parseSimple(s, true, false)
-					if isTypePack(s.kinds[simpleVal]) then
-						value = simpleVal
-					else
-						local fullVal = suffix(s, simpleVal, valStart)
-						s:report(s.starts[fullVal], s.finishes[fullVal], "Expected type pack after '=', got type")
-						value = 0
-					end
-				end
+		seenP = seenP or hasDots
+		local val = 0
+		if defaults and s:consume(61) then
+			seenD = true
+			if not seenP or isPack(s) then
+				val = if seenP then genericPack(s) else parseType(s)
 			else
-				value = parseType(s)
+				local vs: number = s.start
+				local sv = parseSimple(s, true, false)
+				if isPackKind(s.kinds[sv]) then
+					val = sv
+				else
+					local nk: number = s.kind
+					local fv = if nk == 124 or nk == 38 or nk == 63 or nk == T_Dot3 then suffix(s, sv, vs) else sv
+					s:report(s.starts[fv], s.finishes[fv], "Expected type pack after '=', got type")
+				end
 			end
-		elseif seenDefault then
-			s:report(
-				s.start,
-				s.finish,
-				if pack
-					then "Expected default type pack after type pack name"
-					else "Expected default type after type name"
-			)
+		elseif seenD then
+			local m = "Expected default type" .. if seenP then " pack after type pack name" else " after type name"
+			s:report(s.start, s.finish, m)
 		end
-		local item = nodeAdd(s, {
-			kind = if pack then K.AstGenericTypePack else K.AstGenericType,
-			start = start,
-			finish = finish,
-			name = name,
-			defaultValue = value,
-		})
-		if pack then
-			local top: number = s.auxTop + 1
-			s.auxTop = top
-			auxScratch[top] = item
-		else
-			local top: number = s.listTop + 1
-			s.listTop = top
-			listScratch[top] = item
-		end
-		if s.kind ~= 44 then
+		local gk = if seenP then K.AstGenericTypePack else K.AstGenericType
+		local item = addNode(s, { kind = gk, start = a, finish = b, name = nm, defaultValue = val });
+		(if seenP then pushAux else pushList)(s, item)
+		if not s:consume(44) or a == s.start then
 			break
-		end
-		advance(s)
-		if s.kind == 62 then
+		elseif s.kind == 62 then
 			s:report(s.start, s.finish, "Expected type after ',' but got '>' instead")
 			break
 		end
-		if before == s.start then
-			break
-		end
 	end
-	expectClose(s, 62, 60, openStart)
-	return commitList(s, typesBase), commitAux(s, packsBase)
+	expectClose(s, 62, 60, openS)
+	return commitList(s, tb), commitAux(s, pb)
 end
-@native
 function TypeParser.parseTypeStatement(s: any, start: number?, exported: boolean?): number
-	if not s.arena.hasTypeAnnotations then
-		s.arena.hasTypeAnnotations = true
-	end
-	local begin = start or s.start
+	s.arena.hasTypeAnnotations = true
+	local a = start or s.start
 	if s:isName("type") then
 		advance(s)
 	end
-	if s.kind == T.ReservedFunction then
-		local functionStart = s.start
-		advance(s)
-		local missing = s.kind ~= T.Name
-		local tokStart, tokFinish = s.start, s.finish
-		local name, a, b = expectName(s, "type function name")
-		if missing then
-			a, b = tokStart, tokFinish
-		end
-		local before = #s.diagnostics
+	local fnS, isFn = s.start, s:consume(T.ReservedFunction)
+	local miss, tf, nm, na, nb =
+		s.kind ~= T_Name, s.finish, expectName(s, if isFn then "type function name" else "type name")
+	nb = if miss then tf else nb
+	if isFn then
+		local before, oldD, oldCls = #s.diagnostics, s.typeFunctionDepth, s.inClassMethodBody
 		s:recoveryPush(T.ReservedEnd)
-		local oldDepth = s.typeFunctionDepth
-		s.typeFunctionDepth = s.functionDepth + 1
-		local oldInClass = s.inClassMethodBody
-		if s.hasClasses then
-			s.inClassMethodBody = false
-		end
-		local body = s.parseFunction(s, functionStart, false, nil, name)
-		s.typeFunctionDepth = oldDepth
-		if s.hasClasses then
-			s.inClassMethodBody = oldInClass
-		end
-		s:recoveryPop(T.ReservedEnd)
-		return nodeAdd(s, {
-			kind = K.AstStatTypeFunction,
-			start = begin,
-			finish = s.finishes[body],
-			name = name,
-			nameStart = a,
-			nameFinish = b,
-			body = body,
-			exported = exported or false,
-			hasErrors = #s.diagnostics > before,
-		})
+		s.typeFunctionDepth, s.inClassMethodBody = s.functionDepth + 1, if s.hasClasses then false else oldCls
+		local body = s.parseFunction(s, fnS, false, nil, nm)
+		s.typeFunctionDepth, s.inClassMethodBody = oldD, oldCls
+		s.recoveryTop -= 1
+		local n: any = { kind = K.AstStatTypeFunction, start = a, finish = s.finishes[body], name = nm, nameStart = na }
+		n.nameFinish, n.body, n.exported, n.hasErrors = nb, body, exported or false, #s.diagnostics > before
+		return addNode(s, n)
 	end
-	local missing = s.kind ~= T.Name
-	local tokStart, tokFinish = s.start, s.finish
-	local name, a, b = expectName(s, "type name")
-	if missing then
-		a, b = tokStart, tokFinish
-	end
-	local generics, packs = parseGenerics(s, true)
+	local g, gp = parseGenerics(s, true)
 	expect(s, 61, "type alias")
 	local ty = parseType(s)
-	return nodeAdd(s, {
+	return addNode(s, {
 		kind = K.AstStatTypeAlias,
-		start = begin,
+		start = a,
 		finish = s.finishes[ty],
-		name = name,
-		nameStart = a,
-		nameFinish = b,
-		generics = generics,
-		genericPacks = packs,
+		name = nm,
+		nameStart = na,
+		nameFinish = nb,
+		generics = g,
+		genericPacks = gp,
 		type = ty,
 		exported = exported or false,
 	})
 end
-TypeParser.parseType = parseType
-TypeParser.parseTypePack = parseTypePack
-TypeParser.parseGenerics = parseGenerics
-TypeParser.typeError = typeError
-TypeParser.explicitPack = explicitPack
-TypeParser.parseIndexer = parseIndexer
-@native
 function TypeParser.parseTypeParams(s: any): number
-	if not s.arena.hasTypeAnnotations then
-		s.arena.hasTypeAnnotations = true
-	end
-	local opener: number = s.start
+	s.arena.hasTypeAnnotations = true
+	local opener: number, base: number = s.start, s.listTop
 	expect(s, 60)
-	local base: number = s.listTop
-	local listScratch = s.listScratch
-	local empty = true
-	while s.kind ~= T.Eof do
-		local id: number
-		if isPack(s) then
-			id = genericPack(s)
-		elseif s.kind == 40 then
-			local groupStart: number = s.start
-			id = parseSimple(s, true, false)
-			local node = s.nodes[id]
-			if
-				node.kind == K.AstTypePackExplicit
-				and node.tailType == 0
-				and s.arena:listCount(node.types) == 1
-				and (s.kind == 124 or s.kind == 38 or s.kind == 63)
-			then
-				local inner = s.arena:listAt(node.types, 1)
-				local group = nodeAdd(
-					s,
-					{ kind = K.AstTypeGroup, start = s.starts[inner], finish = s.finishes[inner], type = inner }
-				)
-				id = suffix(s, group, groupStart)
-			elseif not isTypePack(node.kind) then
-				id = suffix(s, id, groupStart)
+	while s.kind ~= 0 and not (s.kind == 62 and s.listTop == base) do
+		local gs: number, is40 = s.start, s.kind == 40
+		local id = if is40 then parseSimple(s, true, false) elseif isPack(s) then genericPack(s) else parseType(s)
+		if is40 then
+			local node, flw = s.nodes[id], s.kind == 124 or s.kind == 38 or s.kind == 63
+			local nk = node.kind
+			if nk == K_Pack and node.tailType == 0 and s.arena:listCount(node.types) == 1 and flw then
+				local inn, ul = s.arena:listAt(node.types, 1), s.profile.LuauTypeGroupInTypeArgumentsLocation
+				local ga, gb = if ul then gs else s.starts[inn], if ul then s.previousFinish else s.finishes[inn]
+				id = suffix(s, addNode(s, { kind = K.AstTypeGroup, start = ga, finish = gb, type = inn }), gs)
+			elseif not isPackKind(nk) and (flw or s.kind == T_Dot3) then
+				id = suffix(s, id, gs)
 			end
-		elseif s.kind == 62 and empty then
-			break
-		else
-			id = parseType(s)
 		end
-		empty = false
-		local top: number = s.listTop + 1
-		s.listTop = top
-		listScratch[top] = id
-		if s.kind ~= 44 then
+		pushList(s, id)
+		if not s:consume(44) then
 			break
 		end
-		advance(s)
 	end
 	local listId = commitList(s, base)
 	expectClose(s, 62, 60, opener)
 	return listId
 end
+TypeParser.parseType, TypeParser.parseTypePack, TypeParser.parseGenerics = parseType, parseTypePack, parseGenerics
+TypeParser.typeError, TypeParser.explicitPack, TypeParser.parseIndexer = typeError, mkPack, parseIndexer
 return TypeParser

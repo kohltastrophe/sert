@@ -20,8 +20,8 @@ import uuid
 from sert import fetch
 from sert.util import SertError, write_atomic
 
-TaskName = Literal["mutate", "fuzz", "analyze"]
-SCHEMA_VERSION = 3
+TaskName = Literal["mutate", "fuzz", "analyze", "rules"]
+SCHEMA_VERSION = 4
 SENTINEL = "__SERT_AST_JSON__:"
 MAX_BATCH_BYTES = 4 * 1024 * 1024
 CODEGEN_MIN_BYTES = 64 * 1024
@@ -34,9 +34,9 @@ _MEM_LOCK, _MEM_CACHE = threading.Lock(), {}
 _OURO_FILES = (
     "Arena.luau", "CallerError.luau", "Confusables.luau", "Declarations.luau", "Diagnostics.luau", "Grammar.luau",
     "Lexer.luau", "Parser.luau", "Profiles.luau", "RuntimeParser.luau", "Schema.luau", "State.luau",
-    "Token.luau", "TypeParser.luau", "Types.luau", "UPSTREAM.json",
+    "Suggest.luau", "Token.luau", "TypeParser.luau", "Types.luau", "UPSTREAM.json",
 )
-_AST_FILES = ("audit_extract.luau", "fuzz_extract.luau", "graph_extract.luau", "json.luau", "mutate_extract.luau", "stage_extract.luau", "util.luau", "worker.luau")
+_AST_FILES = ("audit_extract.luau", "fuzz_extract.luau", "graph_extract.luau", "json.luau", "mutate_extract.luau", "rules_extract.luau", "stage_extract.luau", "util.luau", "worker.luau")
 _CTRL_OR_CR_RE = re.compile(rb"[\x00-\x08\x0b-\x1f\x7f]")
 _LUAU_ESC_TABLE = str.maketrans({
     "\\": "\\\\", '"': '\\"', "\n": "\\n", "\r": "\\r", "\t": "\\t",

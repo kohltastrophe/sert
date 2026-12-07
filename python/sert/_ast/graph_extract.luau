@@ -165,7 +165,7 @@ function GraphExtract.extract(parsed: any): { [string]: any }
 				end
 				return false
 			end
-			return nil
+			return true
 		end,
 	})
 

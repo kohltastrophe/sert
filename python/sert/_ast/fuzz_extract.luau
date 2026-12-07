@@ -49,7 +49,7 @@ function FuzzExtract.extract(parsed: any): { [string]: any }
 			if fn and fn.body ~= 0 then walk.block(fn.body, 0) end
 			return false
 		end,
-		onExpr = function(id: number, k: number, n: any, cmpDepth: number, walk: any)
+		onExpr = function(_id: number, k: number, n: any, cmpDepth: number, walk: any): boolean?
 			if k == K.AstExprConstantString then
 				recordString(n.value)
 				return false
@@ -82,7 +82,7 @@ function FuzzExtract.extract(parsed: any): { [string]: any }
 			end
 			return nil
 		end,
-		onStat = function(_id: number, k: number, n: any, _depth: number, walk: any)
+		onStat = function(_id: number, k: number, n: any, _depth: number, walk: any): boolean?
 			if k == K.AstStatIf then
 				walk.expr(n.condition, 0)
 				if n.thenbody ~= 0 then
