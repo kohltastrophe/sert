@@ -18,7 +18,7 @@ import subprocess
 import tomllib
 
 REPO = "kohltastrophe/sert"
-DEFAULT_VERSION = "0.3.0"
+DEFAULT_VERSION = "0.4.0"
 HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
 _RELEASE_CACHE: dict[tuple[str, str, str], dict[str, str]] = {}
 

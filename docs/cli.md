@@ -179,7 +179,7 @@ Runs `sert lint` and `sert run --coverage` concurrently, enforces `sert coverage
 
 | Section | Key settings |
 | --- | --- |
-| `[sert]` | `version = "0.3.0"`, `repo = "kohltastrophe/sert"` |
+| `[sert]` | `version = "0.4.0"`, `repo = "kohltastrophe/sert"` |
 | `[test]` | `specs = ["test/**/*.spec.luau"]`, `entries = []`, `runner = "luau"`, `codegen = true`, `setup = ""`, `stage = ""`, `globals = ""`, `jobs = <CPU count>`, `entry_timeout = 300`, `timeout = <unset>`, `repeat = 1`, `slowest = <unset>`, `allow_focused = false` |
 | `[studio]` | `project = "default.project.json"`, `specs = [...]`, `mode = "play"`, `device = ""`, `studio_device = ""`, `clients = 1`, `sequential = true`, `sweep = true`, `all_targets = false`, `client_timeout = 60`, `fail_on_script_errors = true`, `ready_attribute = ""`, `ready_timeout = 60`, `warm = false`, `studio = ""`, `bridge = ""`, `capture = false`, `sides = [...]`, `timeout = 900`, `out = "build/sert"`, `hooks = ""`, `config = ""`, `runner = ""`, `[studio.suites.<name>]` |
 | `[cloud]` | `project = ""`, `specs = [...]`, `script = ""`, `shards = []`, `shard_limit = 0`, `jobs = 8`, `max_workers = 10`, `timeout = 300` |

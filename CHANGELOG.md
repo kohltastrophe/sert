@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-07
+
+### Added
+
+- Replace luau_lex with vendored Ouro AST pipeline. ([856c1af](https://github.com/kohltastrophe/sert/commit/856c1af209717df5e041864b333873125a953890))
+- Support Cellar launcher and SERT_STUDIO_LAUNCHER. ([c33a369](https://github.com/kohltastrophe/sert/commit/c33a36954ce253aa132d781eda0826324bbb1207))
+- Add rng/stats/clock, fail-closed devices, sequential Runner, and AST lint rules. ([56eba24](https://github.com/kohltastrophe/sert/commit/56eba249ce1146c939999d533b5a858b7bdb01f3))
+
+### Changed
+
+- Resync slimmed Ouro parser and harden zipapp stub and perf.allocs. ([dcc31a3](https://github.com/kohltastrophe/sert/commit/dcc31a3c2374ffa817c907e3244fa00240535957))
+
+### Fixed
+
+- Disable mutant run cap on INV-SIM-15 and show baseline stdout on failure. ([559292a](https://github.com/kohltastrophe/sert/commit/559292aa6034f008a0f32eb2d186abfb549420ab))
+
 ## [0.3.0] - 2026-11-26
 
 ### Added
@@ -54,6 +70,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Zero-boilerplate Roblox Studio (`sert studio`) and Open Cloud (`sert cloud`) runners with `.roblox`/`.server`/`.client` target tags, `--device` viewport emulation, `--clients` multi-player sessions, `--warm` live Studio reloads, `Layout` audits, `Flicker` stability checks, `fuzzRemote`, and LIFO `sweep` cleanup.
 - Stdlib Python 3.11+ CLI (`init`, `fetch`, `lint`, `run`, `coverage`, `mutate`, `check`, `studio`, `cloud`), SHA-256 `sert.lock` verification, dual-solver positive and `-- expect-error` negative type probes, pure-Python `luau_lex` token-stream mutation testing, reproducible `pack.py` archives, and `kohltastrophe/sert/actions/setup@v0.1.0`.
 
+[0.4.0]: https://github.com/kohltastrophe/sert/releases/tag/v0.4.0
 [0.3.0]: https://github.com/kohltastrophe/sert/releases/tag/v0.3.0
 [0.2.1]: https://github.com/kohltastrophe/sert/releases/tag/v0.2.1
 [0.2.0]: https://github.com/kohltastrophe/sert/releases/tag/v0.2.0
