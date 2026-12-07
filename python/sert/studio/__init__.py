@@ -28,7 +28,13 @@ __all__ = ["FILE", "FRAME", "ITER", "LIST_END", "MARKER", "PHASE", "SEED_RUN", "
 
 DEFAULT_OUT, DEFAULT_SPECS, DEFAULT_RUNNER, DEFAULT_TIMEOUT = "build/sert", ("test/**/*.spec.luau", "tests/**/*.spec.luau"), "ReplicatedStorage/sert/roblox/Runner", 900.0
 RUN_LEVEL_DEFAULT, MODES, ATTEMPTS, SESSION_DIED = r"^\w+ · (no script errors|reports|runs|after|.* (loads|ready))$", runscript.MODES, 3, "test session ended without an EndTest result"
-DEVICE_PRESETS: dict[str, tuple[str, int, int, float, str]] = {"phone": ("Phone", 390, 844, 3.0, "iPhone 14"), "smallphone": ("SmallPhone", 375, 667, 2.0, "iPhone SE"), "tablet": ("Tablet", 820, 1180, 2.0, "iPad Air"), "desktop": ("Desktop", 1920, 1080, 1.0, "PC 1080p"), "console": ("Console", 1920, 1080, 1.0, "Xbox One"), "ultrawide": ("Ultrawide", 2560, 1080, 1.0, "Ultrawide")}
+DEVICE_PRESETS: dict[str, tuple[str, int, int, float, str]] = {"phone": ("Phone", 390, 844, 3.0, "iphone_13"), "smallphone": ("SmallPhone", 375, 667, 2.0, "iphone_se"), "tablet": ("Tablet", 820, 1180, 2.0, "ipad_10th_generation"), "desktop": ("Desktop", 1920, 1080, 1.0, "desktop"), "console": ("Console", 1920, 1080, 1.0, "xbox"), "ultrawide": ("Ultrawide", 2560, 1080, 1.0, "ultrawide")}
+STUDIO_DEVICE_CANDIDATES: dict[str, tuple[str, ...]] = {
+    "phone": ("iphone_13", "iphone_14", "iphone_15"),
+    "smallphone": ("iphone_se", "iphone_se_3rd_generation", "iphone_se_2nd_generation"),
+    "tablet": ("ipad_10th_generation", "ipad_air"),
+    "console": ("xbox", "xbox_one", "ps5"),
+}
 CUSTOM_DEVICE_RE = re.compile(r"^(\d+)x(\d+)(?:@(\d+(?:\.\d+)?))?$", re.IGNORECASE)
 
 ZERO_BOILERPLATE_CONFIG = '--!strict\nlocal ReplicatedStorage = game:GetService("ReplicatedStorage")\nlocal sertMod = ReplicatedStorage:FindFirstChild("sert") or ReplicatedStorage:WaitForChild("__sert_lib")\nlocal specsRoot = ReplicatedStorage:FindFirstChild("__sert_specs")\nreturn {\n\tsert = require(sertMod) :: any,\n\tspecs = if specsRoot ~= nil then function() local list = {}; for _, item in specsRoot:GetDescendants() do if item:IsA("ModuleScript") then table.insert(list, item) end end; return list end else nil,\n}\n'
@@ -68,12 +74,49 @@ def parse_device_spec(spec: str) -> dict[str, str | int | float | None]:
     return {"width": w, "height": h, "dpr": dpr, "form": "Custom" if sd == "Custom" else label, "preset": None if sd == "Custom" else label}
 
 
-def device_prelude(spec: str) -> str:
-    label, w, h, dpr, sd = parse_device(spec)
+def device_prelude(spec: str, *, raw_id: bool = False) -> str | None:
+    if raw_id:
+        cleaned = spec.strip()
+        if not cleaned:
+            raise SertError("--studio-device: expected a non-empty StudioDeviceSimulatorService preset id")
+        candidates: tuple[str, ...] = (cleaned,)
+        label = cleaned
+    else:
+        label, _w, _h, _dpr, _sd = parse_device(spec)
+        key = label.lower().replace("-", "").replace("_", "")
+        if key == "desktop":
+            return None
+        if key not in STUDIO_DEVICE_CANDIDATES:
+            raise SertError(
+                f"--device {spec}: Roblox Studio has no built-in device preset for {label!r} "
+                f"(use Phone, SmallPhone, Tablet, Console, Desktop, or --studio-device <id>)"
+            )
+        candidates = STUDIO_DEVICE_CANDIDATES[key]
+    cand_luau = "{ " + ", ".join(luau_string(c) for c in candidates) + " }"
+    tried = ", ".join(candidates)
     return (
-        f'-- Device preset: {label} ({w}x{h} @{dpr:g}x)\npcall(function() local svc = game:GetService("StudioDeviceSimulatorService") :: any; '
-        f"if not pcall(function() svc:SetDeviceAsync({luau_string(sd)}) end) then pcall(function() svc:SetDeviceAsync({{ width = {w}, height = {h}, scale = {dpr:g} }}) end) end end)\n"
-        f"pcall(function() local cam = workspace.CurrentCamera; if cam ~= nil then cam.ViewportSize = Vector2.new({w}, {h}) end end)\n"
+        f"-- Device preset: {label}\n"
+        "do\n"
+        '\tlocal svc = game:GetService("StudioDeviceSimulatorService") :: any\n'
+        "\tlocal chosen: string? = nil\n"
+        '\tlocal lastErr = ""\n'
+        f"\tfor _, id in {cand_luau} do\n"
+        "\t\tlocal ok, err = pcall(svc.SetDeviceAsync, svc, id)\n"
+        "\t\tif ok then\n"
+        "\t\t\tlocal okNow, now = pcall(svc.GetDeviceAsync, svc)\n"
+        "\t\t\tif not okNow or now == id then\n"
+        "\t\t\t\tchosen = id\n"
+        "\t\t\t\tbreak\n"
+        "\t\t\tend\n"
+        '\t\t\tlastErr = "SetDeviceAsync returned " .. tostring(now)\n'
+        "\t\telse\n"
+        "\t\t\tlastErr = tostring(err)\n"
+        "\t\tend\n"
+        "\tend\n"
+        "\tif chosen == nil then\n"
+        f"\t\terror({luau_string(f'--device {label}: Studio could not apply any of [{tried}] (')} .. lastErr .. \")\", 0)\n"
+        "\tend\n"
+        "end\n"
     )
 
 
@@ -143,8 +186,15 @@ class Settings:
         self.config_path = instance_path(cfg_p, root, self.project) if (cfg_p := studio.get("config")) else None
         self.hooks, self.timeout = os.path.join(root, studio["hooks"]) if studio.get("hooks") else None, float(studio.get("timeout", DEFAULT_TIMEOUT))
         self.launcher, self.list_command = studio.get("launcher"), studio.get("list_command")
-        self.sides, self.drift, self.device, self.clients = list(studio.get("sides", [])), list(studio.get("drift", [])), studio.get("device"), studio.get("clients")
+        self.sides, self.drift, self.device, self.studio_device, self.clients = list(studio.get("sides", [])), list(studio.get("drift", [])), studio.get("device"), studio.get("studio_device"), studio.get("clients")
         self.warm, self.studio_id, self.bridge, self.capture = bool(studio.get("warm", False)), studio.get("studio"), studio.get("bridge"), bool(studio.get("capture", False))
+        self.sequential = studio.get("sequential")
+        self.sweep = studio.get("sweep")
+        self.all_targets = studio.get("all_targets")
+        self.client_timeout = studio.get("client_timeout")
+        self.fail_on_script_errors = studio.get("fail_on_script_errors")
+        self.ready_attribute = studio.get("ready_attribute")
+        self.ready_timeout = studio.get("ready_timeout")
         raw_rl = studio.get("run_level", RUN_LEVEL_DEFAULT)
         try:
             self.run_level = re.compile(raw_rl)
@@ -556,11 +606,24 @@ def _maybe_capture(settings: Settings, opts, mode: str) -> None:
         subprocess.run([*link_cmd, *(["--studio", str(sid)] if sid else []), "screenshot", "--out", os.path.join(settings.out, f"{mode}.png")], capture_output=True, timeout=30)
 
 
+def _resolve_device(settings: Settings, opts) -> tuple[str | None, bool]:
+    if raw_cli := getattr(opts, "studio_device", None):
+        return raw_cli, True
+    if dev_cli := getattr(opts, "device", None):
+        return dev_cli, False
+    if raw_cfg := getattr(settings, "studio_device", None):
+        return raw_cfg, True
+    if dev_cfg := getattr(settings, "device", None):
+        return dev_cfg, False
+    return None, False
+
+
 def launch(settings: Settings, opts, hooks: Hooks, mode: str, place: str, request: dict, work: str, label: str, *, runner_path: list[str] | None = None, config_path: list[str] | None = None) -> Attempt:
     rp = os.path.join(work, f"{label}.report.json")
     with suppress(OSError):
         os.remove(rp)
-    dev_code = device_prelude(ds) if (ds := getattr(opts, "device", None) or settings.device) else None
+    dev_val, dev_raw = _resolve_device(settings, opts)
+    dev_code = device_prelude(dev_val, raw_id=dev_raw) if dev_val else None
     if mode == "edit":
         script, args, prelude = (f"{dev_code}\n" if dev_code else "") + edit_driver(settings, request, runner_path=runner_path, config_path=config_path), None, None
     else:
@@ -653,7 +716,17 @@ def build_request(settings: Settings, opts, mode: str, selection: Selection, run
     if getattr(opts, "test_timeout", None) is not None: req["testTimeout"] = opts.test_timeout
     if getattr(opts, "repeat", 1) > 1: req["repeat"] = req["repeatCount"] = opts.repeat
     if (rt := getattr(opts, "retry", 0)) and rt > 0: req["retry"] = int(rt)
-    if (cl := getattr(opts, "clients", None) if getattr(opts, "clients", None) is not None else settings.clients) is not None and cl > 1: req["clients"] = cl
+    if (cl := getattr(opts, "clients", None) if getattr(opts, "clients", None) is not None else getattr(settings, "clients", None)) is not None and cl > 1: req["clients"] = cl
+    dev_val, _ = _resolve_device(settings, opts)
+    if dev_val:
+        req["device"] = dev_val
+    if (seq := getattr(settings, "sequential", None)) is not None: req["sequential"] = bool(seq)
+    if (swp := getattr(settings, "sweep", None)) is not None: req["sweep"] = bool(swp)
+    if (at := getattr(settings, "all_targets", None)) is not None: req["allTargets"] = bool(at)
+    if (fose := getattr(settings, "fail_on_script_errors", None)) is not None: req["failOnScriptErrors"] = bool(fose)
+    if (ct := getattr(settings, "client_timeout", None)) is not None and "deadline" not in req: req["deadline"] = float(ct)
+    if ra := getattr(settings, "ready_attribute", None): req["readyAttribute"] = str(ra)
+    if (rt_to := getattr(settings, "ready_timeout", None)) is not None: req["readyTimeout"] = float(rt_to)
     for attr, key in (("exhaustive", "exhaustive"), ("shuffle", "shuffle"), ("allow_focused", "allowFocused"), ("fail_fast", "failFast")):
         if getattr(opts, attr, False): req[key] = True
     if getattr(opts, "compact", False) or os.environ.get("SERT_COMPACT") == "1": req["compact"] = True
@@ -814,7 +887,8 @@ def write_json_out(opts, code: int, root: str | None = None) -> int:
 _STUDIO_FLAGS: tuple[tuple[tuple[str, ...], dict], ...] = (
     (("filter",), dict(nargs="?", default="", help="sert's own filter: names containing this (case-insensitive)")),
     (("--mode",), dict(action="append", choices=MODES, default=None, help="edit, play or run (default [studio].mode); repeatable")),
-    (("--device",), dict(default=None, metavar="PRESET|WxH[@DPR]", help="viewport preset or WxH[@dpr]")),
+    (("--device",), dict(default=None, metavar="PRESET|WxH[@DPR]", help="viewport preset (Phone, SmallPhone, Tablet, Console, Desktop)")),
+    (("--studio-device",), dict(dest="studio_device", default=None, metavar="ID", help="raw StudioDeviceSimulatorService preset id (e.g. iphone_13)")),
     (("--clients",), dict(type=int, default=None, metavar="N", help="expected client count in play mode")),
     (("--warm",), dict(action="store_true", help="execute inside a running Studio session via bridge")),
     (("--studio", "--studio-id"), dict(dest="studio_id", default=None, metavar="ID", help="target Studio instance ID")),
@@ -961,7 +1035,8 @@ def execute(settings: Settings, hooks: Hooks, opts) -> int:
         raise SertError("sert studio: -u / --update-snapshots cannot be used in CI mode (--ci or CI=true)")
     if opts.repeat < 1: raise SertError("--repeat: N must be at least 1")
     if (ec := getattr(opts, "clients", None) if getattr(opts, "clients", None) is not None else settings.clients) is not None and ec < 1: raise SertError("--clients: N must be at least 1")
-    if (ed := getattr(opts, "device", None) or settings.device) is not None: parse_device(ed)
+    dev_val, dev_raw = _resolve_device(settings, opts)
+    if dev_val is not None: device_prelude(dev_val, raw_id=dev_raw)
     check_selection(opts)
     if opts.seed is not None:
         if opts.seed == "random":

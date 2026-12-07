@@ -169,7 +169,10 @@ export type Env = DatatypeFields & {
 	onHttp: (self: Env, handler: ((request: any) -> any)?) -> (),
 	onTextFilter: (self: Env, fn: ((text: string, fromUserId: number) -> string)?) -> (),
 	require: (self: Env, target: any, callerScript: any?) -> any,
+	find: (self: Env, path: string, root: any?) -> any?,
+	bindCompat: (self: Env, target: { [string]: any }) -> { [string]: any },
 	mockModule: (self: Env, target: any, valueOrFactory: any) -> any,
+	overrideModule: (self: Env, target: any, valueOrFactory: any) -> any,
 	mount: (self: Env, stage: any, parent: any?) -> any,
 	bind: <F>(self: Env, fn: F) -> F,
 	run: (self: Env, fn: (...any) -> ...any, ...any) -> ...any,
@@ -518,6 +521,47 @@ local function installLoader(env: any, ctx: any)
 		assert(type(factory) == "function", `env:require: ModuleScript {target:GetFullName()} has no staged factory`)
 		return runFactory(env, ctx, target, factory, target, `ModuleScript {target:GetFullName()}`)
 	end
+	function env.find(_s: any, path: string, root: any?): any?
+		if path == "" then return nil end
+		local clean = string.gsub(path, "^@?[Gg]ame[./]", "")
+		if clean == "" then return nil end
+		local sep = if string.find(clean, "/", 1, true) ~= nil then "[^/]+" else "[^.]+"
+		local cur: any = if root ~= nil then root else env.game
+		for seg in string.gmatch(clean, sep) do
+			if cur == nil then return nil end
+			if cur == env.game and env:_hasService(seg) then
+				cur = ctx.getService(seg)
+			else
+				cur = cur:FindFirstChild(seg)
+			end
+		end
+		return if cur ~= env.game then cur else nil
+	end
+	function env.bindCompat(_s: any, target: { [string]: any }): { [string]: any }
+		if not IS_ROBLOX then
+			Datatypes.installGlobals(target)
+		else
+			for k, v in env.datatypes do
+				target[k] = v
+			end
+			target.typeof = Datatypes.typeof
+		end
+		target.Instance = setmetatable({}, {
+			__index = function(_self: any, key: any): any
+				local active: any = registry.activeEnv() or env
+				return active.Instance[key]
+			end,
+		})
+		local servicesTbl = if type(target.services) == "table" then target.services else {}
+		target.services = servicesTbl
+		setmetatable(servicesTbl, {
+			__index = function(_self: any, name: string): any
+				local active: any = registry.activeEnv() or env
+				return active:getService(name)
+			end,
+		})
+		return target
+	end
 	function env.mockModule(_s: any, target: any, valueOrFactory: any): any
 		local inst = if type(target) == "string" then resolveTarget(env, ctx, target, nil, true) else target
 		assert(
@@ -533,6 +577,7 @@ local function installLoader(env: any, ctx: any)
 		end
 		return inst
 	end
+	env.overrideModule = env.mockModule
 	function env.mount(_s: any, stage: any, parent: any?): any
 		local files: { [string]: any }, rootSpec = stage.files or {}, stage.root or stage
 		local function buildNode(node: any, intoParent: any?, overrideName: string?, prefix: string?): any

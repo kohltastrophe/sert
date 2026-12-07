@@ -121,8 +121,16 @@ end
 local TEXT_WORDS = { "alpha ", "beta ", "gamma ", "delta ", "player ", "score ", "the ", "of " }
 local MIXED_MODES: { ByteKind } = { "random", "text", "runs", "pattern" }
 
+local VALID_BYTE_KINDS: { [string]: boolean } =
+	{ random = true, text = true, runs = true, pattern = true, mixed = true }
+
 function Rng.bytes(self: Rng, count: number, kind: ByteKind?): buffer
-	local b, mode, i = buffer.create(count), kind or "random", 0
+	if type(count) ~= "number" or count ~= count or count < 0 or count ~= math.floor(count) or count == math.huge then
+		error(`Rng:bytes: expected non-negative finite integer count, got {tostring(count)}`, 2)
+	end
+	local mode = kind or "random"
+	if not VALID_BYTE_KINDS[mode :: string] then error(`unknown byte kind {mode :: string}`, 2) end
+	local b, i = buffer.create(count), 0
 	if mode == "random" then
 		while i + 4 <= count do
 			buffer.writeu32(b, i, Rng.next(self))
@@ -160,6 +168,51 @@ function Rng.bytes(self: Rng, count: number, kind: ByteKind?): buffer
 		error(`unknown byte kind {mode :: string}`, 2)
 	end
 	return b
+end
+
+-- Seeded xoshiro128** uniform [0, 1) generator returning `() -> number` (compatible with injectable RNG callbacks).
+function rng.uniform(seed: number?): () -> number
+	local x = if seed ~= nil
+			and seed == seed
+			and math.abs(seed) ~= math.huge
+		then bit32.bxor(math.floor(seed) % U32, GOLDEN)
+		else GOLDEN
+	if x == 0 then x = 1 end
+	x = rng.xorshift32(x)
+	local s0 = x
+	x = rng.xorshift32(x)
+	local s1 = x
+	x = rng.xorshift32(x)
+	local s2 = x
+	x = rng.xorshift32(x)
+	local s3 = x
+	local function nextNumber(): number
+		local result = bit32.lrotate((s1 * 5) % U32, 7) * 9 % U32
+		local t = bit32.lshift(s1, 9)
+		s2 = bit32.bxor(s2, s0)
+		s3 = bit32.bxor(s3, s1)
+		s1 = bit32.bxor(s1, s2)
+		s0 = bit32.bxor(s0, s3)
+		s2 = bit32.bxor(s2, t)
+		s3 = bit32.lrotate(s3, 11)
+		return result / U32
+	end
+	for _ = 1, 16 do
+		nextNumber()
+	end
+	return nextNumber
+end
+
+-- Strict scripted RNG callback: replays `values` in order and raises once exhausted.
+function rng.scripted(values: { number }): () -> number
+	local copy = table.clone(values)
+	local index = 0
+	return function(): number
+		index += 1
+		local value = copy[index]
+		if value == nil then error(`sert.rng.scripted: exhausted after {#copy} value(s)`, 2) end
+		return value
+	end
 end
 
 rng.Rng = Rng

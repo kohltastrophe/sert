@@ -110,11 +110,15 @@ function internal.checkIntRange(api: string, lo: any, hi: any)
 end
 
 local function checkBounds(api: string, min: number?, max: number?): (number, number?)
-	if min ~= nil and (type(min) ~= "number" or min ~= min or min < 0 or min ~= math.floor(min)) then
-		failOut(`{api}: expected integer min >= 0, got {tostring(min)}`)
+	if
+		min ~= nil and (type(min) ~= "number" or min ~= min or min < 0 or min ~= math.floor(min) or min == math.huge)
+	then
+		failOut(`{api}: expected finite integer min >= 0, got {tostring(min)}`)
 	end
-	if max ~= nil and (type(max) ~= "number" or max ~= max or max < 0 or max ~= math.floor(max)) then
-		failOut(`{api}: expected integer max >= 0, got {tostring(max)}`)
+	if
+		max ~= nil and (type(max) ~= "number" or max ~= max or max < 0 or max ~= math.floor(max) or max == math.huge)
+	then
+		failOut(`{api}: expected finite integer max >= 0, got {tostring(max)}`)
 	end
 	local low = min or 0
 	if max ~= nil and low > max then failOut(`{api}: min > max`) end

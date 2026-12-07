@@ -11,6 +11,7 @@ local Worker = {}
 local function resolveExtractor(taskName: string): (parsed: any) -> { [string]: any }
 	if taskName == "mutate" then return require("./mutate_extract").extract end
 	if taskName == "fuzz" then return require("./fuzz_extract").extract end
+	if taskName == "rules" then return require("./rules_extract").extract end
 	if taskName == "analyze" then
 		local StageExtract = require("./stage_extract")
 		local GraphExtract = require("./graph_extract")

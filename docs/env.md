@@ -100,7 +100,10 @@ You can also load staged instances directly via `env:require(env.game.Replicated
 | `env:flush()` | Drains pending deferred signals and zero-delay `task.defer` / `task.spawn` continuations at the current timestamp. |
 | `env:settle(opts?)` | Advances frames until pending timers, tweens, and dirty UI layouts settle (or `maxFrames` is reached). |
 | `env:mount(stage, parent?)` | Materializes a staged Rojo tree (from `require("../.sert/stage")`) into `env.game` (or `parent`). |
-| `env:require(moduleScript)` | Executes and caches a `ModuleScript` inside `env` (isolated per `Env` instance). |
+| `env:find(path, root?)` | Resolves a slash-separated path (`"ReplicatedStorage/Shared/Inventory"` or `"@game/..."`) from `env.game` (or `root`), returning `nil` if missing. |
+| `env:bindCompat(target)` | Installs Roblox datatypes, `typeof`, `target.Instance`, and a dynamic `target.services` proxy into a compatibility table (such as `Flux/Compat`). |
+| `env:require(moduleScript)` | Executes and caches a `ModuleScript` (or `@game/...` path) inside `env` (isolated per `Env` instance). |
+| `env:overrideModule(target, valueOrFactory)` | Clears any cached load for `target` (path or `ModuleScript`) and replaces its staged factory with a value or factory function (alias of `env:mockModule`). |
 | `env:addPlayer(userId, name?)` / `env:removePlayer(playerOrId)` | Joins or removes a `Player` in `Players`, firing `PlayerAdded` / `PlayerRemoving`. |
 | `env:shutdown()` | Fires `game:BindToClose` callbacks and marks the environment closed. |
 | `env:destroy()` | Shuts down tasks, disconnects signals, and releases environment state. |

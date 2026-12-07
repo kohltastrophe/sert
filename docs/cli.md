@@ -38,7 +38,7 @@ Downloads `sert-<version>.pyz`, `sert-<version>.zip` (extracted to `.sert/sert/`
 
 ### `sert lint`
 
-Runs up to six static checks in parallel (`stylua`, `selene`, `analyze` via `luau-lsp analyze` across configured Luau type solvers, `types`, `stub` parity against `tools/sert.py`, and `extra` from `[lint].extra`), caching `rojo sourcemap` in `.sert/sourcemap.json` when needed. Works zero-config without `sert.toml` when `src/`, `test/`, `tests/`, or `default.project.json` exist. The `types` check verifies positive probes and `-- expect-error` negative probes across every configured solver.
+Runs up to seven static checks (`stylua`, `selene`, `analyze` via `luau-lsp analyze` across configured Luau type solvers, `types`, `rules` via `[lint.rules]` / `[[lint.rule]]` / `[[lint.rojo_drift]]`, `stub` parity against `tools/sert.py`, and `extra` from `[lint].extra`), caching `rojo sourcemap` in `.sert/sourcemap.json` when needed. Works zero-config without `sert.toml` when `src/`, `test/`, `tests/`, or `default.project.json` exist. The `types` check verifies positive probes and `-- expect-error` negative probes across every configured solver.
 
 | Flag | Description |
 | --- | --- |
@@ -46,7 +46,7 @@ Runs up to six static checks in parallel (`stylua`, `selene`, `analyze` via `lua
 | `--changed [REV]` | Scopes lint to Luau files changed since `REV` (default `HEAD`). |
 | `--fix` | Formats files in place (`stylua` instead of `stylua --check`). |
 | `--dry-run` | Prints planned tool commands without executing them. |
-| `--only CHECK ...` / `--skip CHECK ...` | Filters checks (`stylua`, `selene`, `analyze`, `types`, `stub`, `extra`). |
+| `--only CHECK ...` / `--skip CHECK ...` | Filters checks (`stylua`, `selene`, `analyze`, `types`, `rules`, `stub`, `extra`). |
 | `--agent` / `--format human\|agent\|json` | Emits agent summary or a single JSON envelope with structured diagnostics. |
 
 Negative type probes (`[types].fail` globs) mark expected type errors inline with `-- expect-error` (or `-- expect-error: substring`). `sert lint` verifies that every marked line produces a diagnostic under **every** configured solver and that no unmarked lines fail. Under `[lint].solvers = ["new", "old"]`, annotate literal unions on local tables and arrays so the old type solver does not widen bare literals past the union type.
@@ -168,7 +168,7 @@ Runs `sert lint` and `sert run --coverage` concurrently, enforces `sert coverage
 
 ### `sert studio` and `sert cloud`
 
-- **`sert studio`:** `--mode edit|play|run`, `--device PRESET`, `--clients N`, `--warm`, `--studio / --studio-id ID`, `--capture`, `--affected [REV]`, `--suite NAME`, `--check`, `--side server|client`, `--filter`, `-g/--grep`, `--exclude`, `--file`, `--failed`, `--list`, `--shuffle`, `--repeat N`, `--retry N`, `--seed`, `--runs`, `--replay`, `--exhaustive`, `--budget`, `--test-timeout`, `--deadline`, `--timeout`, `-u/--update-snapshots`, `--prune-snapshots`, `--strict-assertions`, `--save-regressions`, `--bench`, `--ci`, `--allow-focused`, `-x/--fail-fast`, `--compact`, `--slowest N`, `--keep`, `--launcher PATH`, `--agent`, `--format human|agent|json`, `--json-out FILE`, `--junit FILE`.
+- **`sert studio`:** `--mode edit|play|run`, `--device PRESET`, `--studio-device ID`, `--clients N`, `--warm`, `--studio / --studio-id ID`, `--capture`, `--affected [REV]`, `--suite NAME`, `--check`, `--side server|client`, `--filter`, `-g/--grep`, `--exclude`, `--file`, `--failed`, `--list`, `--shuffle`, `--repeat N`, `--retry N`, `--seed`, `--runs`, `--replay`, `--exhaustive`, `--budget`, `--test-timeout`, `--deadline`, `--timeout`, `-u/--update-snapshots`, `--prune-snapshots`, `--strict-assertions`, `--save-regressions`, `--bench`, `--ci`, `--allow-focused`, `-x/--fail-fast`, `--compact`, `--slowest N`, `--keep`, `--launcher PATH`, `--agent`, `--format human|agent|json`, `--json-out FILE`, `--junit FILE`.
 - **`sert cloud`:** `--project FILE`, `--script FILE`, `--place FILE`, `--place-version N`, `--output FILE`, `--shard NAME`, `-j/--jobs N` (default `8`, max `10`), `--timeout S`, `--json-out FILE`, `--junit FILE`, `--agent`, `--format human|agent|json`, `--unsharded`, `--dry-run`, `--emit DIR` (requires `--dry-run`).
 
 ---
@@ -181,9 +181,9 @@ Runs `sert lint` and `sert run --coverage` concurrently, enforces `sert coverage
 | --- | --- |
 | `[sert]` | `version = "0.3.0"`, `repo = "kohltastrophe/sert"` |
 | `[test]` | `specs = ["test/**/*.spec.luau"]`, `entries = []`, `runner = "luau"`, `codegen = true`, `setup = ""`, `stage = ""`, `globals = ""`, `jobs = <CPU count>`, `entry_timeout = 300`, `timeout = <unset>`, `repeat = 1`, `slowest = <unset>`, `allow_focused = false` |
-| `[studio]` | `project = "default.project.json"`, `specs = [...]`, `mode = "play"`, `device = ""`, `clients = 1`, `warm = false`, `studio = ""`, `bridge = ""`, `capture = false`, `sides = [...]`, `timeout = 900`, `out = "build/sert"`, `hooks = ""`, `config = ""`, `runner = ""`, `[studio.suites.<name>]` |
+| `[studio]` | `project = "default.project.json"`, `specs = [...]`, `mode = "play"`, `device = ""`, `studio_device = ""`, `clients = 1`, `sequential = true`, `sweep = true`, `all_targets = false`, `client_timeout = 60`, `fail_on_script_errors = true`, `ready_attribute = ""`, `ready_timeout = 60`, `warm = false`, `studio = ""`, `bridge = ""`, `capture = false`, `sides = [...]`, `timeout = 900`, `out = "build/sert"`, `hooks = ""`, `config = ""`, `runner = ""`, `[studio.suites.<name>]` |
 | `[cloud]` | `project = ""`, `specs = [...]`, `script = ""`, `shards = []`, `shard_limit = 0`, `jobs = 8`, `max_workers = 10`, `timeout = 300` |
-| `[lint]` | `paths = ["src", "test"]`, `project = "default.project.json"`, `solvers = ["new"]`, `ignore = []`, `stylua = true`, `selene = true`, `stub = true`, `extra = []`, `[[lint.analyze]]` |
+| `[lint]` | `paths = ["src", "test"]`, `project = "default.project.json"`, `solvers = ["new"]`, `ignore = []`, `stylua = true`, `selene = true`, `stub = true`, `extra = []`, `[[lint.analyze]]`, `[lint.rules]` (`strict_header`, `annotate_functions`, `prefer_const`, `legacy_globals`, `paths`, `exclude`), `[[lint.rule]]` (`name`, `pattern`/`patterns_file`, `member_access`, `mode`, `message`, `paths`, `exclude`, `allow_in`, `exempt_line`), `[[lint.rojo_drift]]` (`base`, `target`, `name`, `ignore_keys`) |
 | `[types]` | `pass = ["test/types"]`, `fail = ["test/types/fail"]`, `solvers = []` |
 | `[coverage]` | `file = "coverage.out"`, `include = ["src"]`, `exclude = []`, `min = 80`, `badge = "coverage.json"` |
 | `[mutate]` | `include = ["src"]`, `exclude = []`, `specs = {}` (optional override; defaults to automatic coverage-map routing), `operators = []`, `codegen = true`, `cache = "scoped"`, `min = 0`, `timeout = 0`, `jobs = 0`, `max_mutants = 0`, `benign_calls = []`, `cosmetic_props = []` |

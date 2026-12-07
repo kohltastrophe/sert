@@ -427,6 +427,54 @@ class RequestKeysContractTest(unittest.TestCase):
                 (3, True, 4.0, 2, True, 2),
             )
 
+    def test_device_prelude_fail_closed_studio_device_and_runner_toml_options(self):
+        # Built-in presets emit real StudioDeviceSimulatorService candidate IDs and fail closed (no silent desktop fallback).
+        phone_prelude = driver.device_prelude("Phone")
+        self.assertIsNotNone(phone_prelude)
+        self.assertIn('"iphone_13"', phone_prelude)
+        self.assertIn("GetDeviceAsync", phone_prelude)
+        self.assertIn("error(", phone_prelude)
+        # Desktop uses Studio's default viewport.
+        self.assertIsNone(driver.device_prelude("Desktop"))
+        # Unsupported Studio presets (Ultrawide / WxH) fail loudly before launch.
+        with self.assertRaisesRegex(SertError, r"--device"):
+            driver.device_prelude("Ultrawide")
+        with self.assertRaisesRegex(SertError, r"--device"):
+            driver.device_prelude("1280x720@2")
+        # Raw --studio-device accepts any Studio preset id verbatim.
+        raw_prelude = driver.device_prelude("iphone_15_pro", raw_id=True)
+        self.assertIn('"iphone_15_pro"', raw_prelude)
+
+        with tempfile.TemporaryDirectory() as root:
+            conf = {
+                "studio": {
+                    "mode": "play",
+                    "specs": ["test/*.spec.luau"],
+                    "device": "Phone",
+                    "sequential": True,
+                    "sweep": False,
+                    "all_targets": True,
+                    "client_timeout": 1200,
+                    "fail_on_script_errors": True,
+                    "ready_attribute": "Game_Ready",
+                    "ready_timeout": 45,
+                }
+            }
+            settings = suites.Settings(root, conf)
+            opts = driver.build_parser(settings, driver.Hooks()).parse_args(["--studio-device", "iphone_13"])
+            picked = selection()
+            req = driver.build_request(settings, opts, "play", picked, "run-2")
+            allowed = runner_request_keys()
+            self.assertEqual(sorted(set(req) - allowed), [])
+            self.assertEqual(req["device"], "iphone_13")
+            self.assertEqual(req["sequential"], True)
+            self.assertEqual(req["sweep"], False)
+            self.assertEqual(req["allTargets"], True)
+            self.assertEqual(req["deadline"], 1200.0)
+            self.assertEqual(req["failOnScriptErrors"], True)
+            self.assertEqual(req["readyAttribute"], "Game_Ready")
+            self.assertEqual(req["readyTimeout"], 45.0)
+
 
 if __name__ == "__main__":
     unittest.main()

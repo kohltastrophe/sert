@@ -64,6 +64,10 @@ export type Request = {
 	list: boolean?,
 	sweep: boolean?,
 	failOnScriptErrors: boolean?,
+	sequential: boolean?,
+	readyAttribute: string?,
+	readyTimeout: number?,
+	device: string?,
 	clients: number?,
 	command: string?,
 	args: { string }?,
@@ -78,6 +82,9 @@ export type Config = {
 	sweep: boolean?,
 	allTargets: boolean?,
 	failOnScriptErrors: boolean?,
+	sequential: boolean?,
+	readyAttribute: string?,
+	readyTimeout: number?,
 	excludeSweep: { Instance }?,
 	requestName: string?,
 	resultName: string?,
@@ -327,6 +334,84 @@ local function isErrorMsgType(t: any, e: any): boolean
 	return okE and t == rbxErr
 end
 
+local function connectErrorCapture(dm: any, e: any, sink: { string }): () -> ()
+	local conns: { any } = {}
+	local seenRaw: { [string]: number } = {}
+	local scriptCtx = getService(dm, "ScriptContext")
+	if scriptCtx ~= nil and scriptCtx.Error ~= nil and type(scriptCtx.Error.Connect) == "function" then
+		local okS, sConn = pcall(scriptCtx.Error.Connect, scriptCtx.Error, function(msg: any, trace: any, src: any)
+			local raw = tostring(msg)
+			seenRaw[raw] = (seenRaw[raw] or 0) + 1
+			local where = if util.typeof(src) == "Instance" then (src :: any):GetFullName() else "?"
+			local traceStr = if type(trace) == "string" and trace ~= "" then "\n" .. trace else ""
+			table.insert(sink, `{where}: {raw}{traceStr}`)
+		end)
+		if okS and sConn ~= nil then table.insert(conns, sConn) end
+	end
+	local logSvc = getService(dm, "LogService")
+	if logSvc ~= nil and logSvc.MessageOut ~= nil and type(logSvc.MessageOut.Connect) == "function" then
+		local okL, lConn = pcall(logSvc.MessageOut.Connect, logSvc.MessageOut, function(msg: any, mt: any)
+			if isErrorMsgType(mt, e) then
+				local raw = tostring(msg)
+				local count = seenRaw[raw]
+				if count ~= nil and count > 0 then
+					if count > 1 then
+						seenRaw[raw] = count - 1
+					else
+						seenRaw[raw] = nil
+					end
+				else
+					table.insert(sink, raw)
+				end
+			end
+		end)
+		if okL and lConn ~= nil then table.insert(conns, lConn) end
+	end
+	return function()
+		if e ~= nil and type(e.flush) == "function" then pcall(e.flush, e) end
+		for _, c in conns do
+			pcall(c.Disconnect, c)
+		end
+	end
+end
+
+local function waitForReadyAttribute(dm: any, e: any, attrName: string, timeoutSec: number)
+	local players = getService(dm, "Players")
+	if players == nil then return end
+	local tLib: any = if e ~= nil and e.task ~= nil then e.task else task
+	local deadline = clockMs(e) / 1000 + timeoutSec
+	local function pickPlayer(): any
+		if players.LocalPlayer ~= nil then return players.LocalPlayer end
+		local okP, list = pcall(players.GetPlayers, players)
+		return if okP and type(list) == "table" then list[1] else nil
+	end
+	local player: any = pickPlayer()
+	while player == nil and clockMs(e) / 1000 < deadline do
+		if tLib ~= nil and tLib.wait ~= nil then
+			(tLib.wait :: (number) -> any)(0.05)
+		else
+			break
+		end
+		player = pickPlayer()
+	end
+	if player == nil then error(`no player joined within {timeoutSec}s waiting for attribute "{attrName}"`, 0) end
+	local targetPlayer: any = player
+	while targetPlayer:GetAttribute(attrName) ~= true and clockMs(e) / 1000 < deadline do
+		if tLib ~= nil and tLib.wait ~= nil then
+			(tLib.wait :: (number) -> any)(0.05)
+		else
+			break
+		end
+		if targetPlayer.Parent == nil then
+			local replacement = pickPlayer()
+			if replacement ~= nil then targetPlayer = replacement end
+		end
+	end
+	if targetPlayer:GetAttribute(attrName) ~= true then
+		error(`player attribute "{attrName}" did not become true within {timeoutSec}s`, 0)
+	end
+end
+
 local function executeSide(
 	sideName: string,
 	sideDef: Side?,
@@ -346,6 +431,10 @@ local function executeSide(
 	local failOnErr = if req.failOnScriptErrors ~= nil
 		then req.failOnScriptErrors
 		else (cfg.failOnScriptErrors ~= false)
+	local readyAttr = if req.readyAttribute ~= nil then req.readyAttribute else cfg.readyAttribute
+	local readyTimeout = if req.readyTimeout ~= nil
+		then req.readyTimeout
+		else (if cfg.readyTimeout ~= nil then cfg.readyTimeout else 60)
 
 	local ctx: Context = {
 		sert = resolveSert(cfg, e, dm),
@@ -355,35 +444,38 @@ local function executeSide(
 		isClient = isClient,
 		isEdit = isEdit,
 	}
-	if sideDef ~= nil and sideDef.context ~= nil then
-		local extra = sideDef.context(ctx)
-		if type(extra) == "table" then
-			for k, v in extra do
-				ctx[k] = v
-			end
-		end
-	end
 	local sideState = registry.newState()
 	sideState.side = sideName
 	local loadErrors: { { side: string, spec: string, error: string } }, failures: { FailureEntry }, scriptErrors: { string } =
 		{}, {}, {}
-	local teardown: (() -> ())?, runRes: any, logConn: any = nil, nil, nil
+	local teardown: (() -> ())?, runRes: any, stopErrCapture: (() -> ())? = nil, nil, nil
 	local function addErr(spec: string, err: any)
 		local msg = format.errorText(err)
 		table.insert(loadErrors, { side = sideName, spec = spec, error = msg })
 		table.insert(failures, { side = sideName, name = spec, file = spec, message = msg })
 	end
-	if failOnErr and not req.list then
-		local logSvc = getService(dm, "LogService")
-		if logSvc ~= nil and logSvc.MessageOut ~= nil and type(logSvc.MessageOut.Connect) == "function" then
-			local okC, conn = pcall(logSvc.MessageOut.Connect, logSvc.MessageOut, function(msg: any, mt: any)
-				if isErrorMsgType(mt, e) then table.insert(scriptErrors, tostring(msg)) end
-			end)
-			if okC then logConn = conn end
+	if sideDef ~= nil and sideDef.context ~= nil then
+		local ctxFn = sideDef.context
+		local okCtx, extra = xpcall(function(): any return ctxFn(ctx) end, errWithStack)
+		if not okCtx then
+			addErr(`<{sideName}.context>`, extra)
+		elseif type(extra) == "table" then
+			for k, v in extra do
+				ctx[k] = v
+			end
 		end
 	end
+	if failOnErr and not req.list then stopErrCapture = connectErrorCapture(dm, e, scriptErrors) end
 
 	registry.withState(sideState, function()
+		if readyAttr ~= nil and readyAttr ~= "" and not isEdit and not req.list then
+			local attrName: string = readyAttr
+			local okR, rErr = xpcall(function(): any
+				waitForReadyAttribute(dm, e, attrName, readyTimeout)
+				return nil
+			end, errWithStack)
+			if not okR then return addErr(`<{sideName}.ready>`, rErr) end
+		end
 		if sideDef ~= nil and sideDef.setup ~= nil then
 			local setupFn = sideDef.setup
 			local okS, res = xpcall(function(): any return setupFn(ctx) end, errWithStack)
@@ -465,10 +557,7 @@ local function executeSide(
 		end
 	end)
 
-	if logConn ~= nil then
-		if e ~= nil and type(e.flush) == "function" then pcall(e.flush, e) end
-		pcall(logConn.Disconnect, logConn)
-	end
+	if stopErrCapture ~= nil then (stopErrCapture :: () -> ())() end
 	if runRes ~= nil and type(runRes.failures) == "table" then
 		for _, f in runRes.failures do
 			if type(f) == "string" then
@@ -611,79 +700,136 @@ function Runner.runOnce(config: Config?, request: Request?): Verdict
 				numClients = if (okR and isRun) or (cfg.sides ~= nil and cfg.sides.client == nil) then 0 else 1
 			end
 		end
+		local isSequential = if req.sequential ~= nil then req.sequential else (cfg.sequential ~= false)
+		local failOnErr = if req.failOnScriptErrors ~= nil
+			then req.failOnScriptErrors
+			else (cfg.failOnScriptErrors ~= false)
 		local outcomes: { any }, clientReports: { any }, seenPlayers: { [any]: boolean }, received = {}, {}, {}, 0
 		local reqVal, resRemote = ensureComms(cfg, e, dm)
 		local clientConn: RBXScriptConnection? = nil
-		if numClients > 0 then
-			clientConn = resRemote.OnServerEvent:Connect(function(player: Player, payload: any)
-				if type(payload) ~= "table" or payload.runId ~= runId then return end
-				local pAny: any = player
-				local pKey: any = if pAny ~= nil then pAny else received + 1
-				if seenPlayers[pKey] then return end
-				seenPlayers[pKey], received = true, received + 1
-				local outcome: any = payload.outcome
-				if type(outcome) ~= "table" then return end
-				local label = if numClients > 1
-					then `client:{if pAny ~= nil then tostring(pAny.Name) else tostring(received)}`
-					else "client"
-				outcome.side = label
-				if type(payload.markerLines) == "table" then
-					for _, line in payload.markerLines do
-						if type(line) == "string" then
-							local tj = string.match(line, "^%[sert%-test%] (.+)$")
-							if tj ~= nil then
-								local okD, parsed = jsonDecode(dm, tj)
-								if okD and type(parsed) == "table" then
-									parsed.side = label
-									emit("test", jsonEncode(dm, parsed))
+		local stopLateCapture: (() -> ())? = nil
+		local function cleanupConns()
+			if clientConn ~= nil then
+				local c = clientConn
+				clientConn = nil
+				pcall(c.Disconnect, c)
+			end
+			if stopLateCapture ~= nil then
+				local stopFn = stopLateCapture
+				stopLateCapture = nil
+				pcall(stopFn)
+			end
+		end
+		local okBody, bodyErr = xpcall(function(): any
+			if numClients > 0 then
+				clientConn = resRemote.OnServerEvent:Connect(function(player: Player, payload: any)
+					if type(payload) ~= "table" or payload.runId ~= runId then return end
+					local pAny: any = player
+					local pKey: any = if pAny ~= nil then pAny else received + 1
+					if seenPlayers[pKey] then return end
+					seenPlayers[pKey], received = true, received + 1
+					local outcome: any = payload.outcome
+					if type(outcome) ~= "table" then return end
+					local label = if numClients > 1
+						then `client:{if pAny ~= nil then tostring(pAny.Name) else tostring(received)}`
+						else "client"
+					outcome.side = label
+					if type(payload.markerLines) == "table" then
+						for _, line in payload.markerLines do
+							if type(line) == "string" then
+								local tj = string.match(line, "^%[sert%-test%] (.+)$")
+								if tj ~= nil then
+									local okD, parsed = jsonDecode(dm, tj)
+									if okD and type(parsed) == "table" then
+										parsed.side = label
+										emit("test", jsonEncode(dm, parsed))
+									end
+								elseif not (req.list and received > 1) then
+									registry.output.print(line)
 								end
-							elseif not (req.list and received > 1) then
-								registry.output.print(line)
 							end
 						end
 					end
+					table.insert(clientReports, outcome)
+				end)
+				if not isSequential then reqVal.Value = jsonEncode(dm, req) end
+			end
+			local serverOutcome: any = nil
+			if sideEnabled("server", req) then
+				serverOutcome = executeSide(
+					"server",
+					if cfg.sides ~= nil then cfg.sides.server else nil,
+					cfg,
+					req,
+					false,
+					false,
+					true
+				)
+				table.insert(outcomes, serverOutcome)
+			end
+			if numClients > 0 then
+				local lateServerErrors: { string } = {}
+				if failOnErr and not req.list then stopLateCapture = connectErrorCapture(dm, e, lateServerErrors) end
+				if isSequential then reqVal.Value = jsonEncode(dm, req) end
+				local tLib: any, timeoutSec =
+					if e ~= nil and e.task ~= nil then e.task else task, req.deadline or cfg.clientTimeout or 60
+				local deadline = clockMs(e) / 1000 + timeoutSec
+				while received < numClients and clockMs(e) / 1000 < deadline do
+					if tLib ~= nil and tLib.wait ~= nil then
+						(tLib.wait :: (number) -> any)(0.02)
+					else
+						break
+					end
 				end
-				table.insert(clientReports, outcome)
-			end)
-			reqVal.Value = jsonEncode(dm, req)
-		end
-		if sideEnabled("server", req) then
-			table.insert(
-				outcomes,
-				executeSide("server", if cfg.sides ~= nil then cfg.sides.server else nil, cfg, req, false, false, true)
-			)
-		end
-		if numClients > 0 then
-			local tLib: any, timeoutSec =
-				if e ~= nil and e.task ~= nil then e.task else task, req.deadline or cfg.clientTimeout or 60
-			local deadline = clockMs(e) / 1000 + timeoutSec
-			while received < numClients and clockMs(e) / 1000 < deadline do
-				if tLib ~= nil and tLib.wait ~= nil then
-					(tLib.wait :: (number) -> any)(0.02)
-				else
-					break
+				cleanupConns()
+				if #lateServerErrors > 0 then
+					local errName = "server · no script errors (during client)"
+					local errMsg = table.concat(lateServerErrors, "\n")
+					emit(
+						"test",
+						jsonEncode(dm, { side = "server", name = errName, status = "fail", ms = 0, error = errMsg })
+					)
+					if serverOutcome ~= nil then
+						serverOutcome.failed += 1
+						serverOutcome.total += 1
+						table.insert(serverOutcome.failures, { side = "server", name = errName, message = errMsg })
+					else
+						table.insert(outcomes, {
+							side = "server",
+							passed = 0,
+							failed = 1,
+							skipped = 0,
+							todo = 0,
+							total = 1,
+							durationMs = clockMs(e) - startAt,
+							failures = { { side = "server", name = errName, message = errMsg } },
+							loadErrors = {},
+						})
+					end
+				end
+				for _, co in clientReports do
+					table.insert(outcomes, co)
+				end
+				if received < numClients then
+					local msg =
+						`Timed out after {timeoutSec}s waiting for {numClients - received} of {numClients} client report(s)`
+					table.insert(outcomes, {
+						side = "client",
+						passed = 0,
+						failed = 1,
+						skipped = 0,
+						todo = 0,
+						total = 1,
+						durationMs = clockMs(e) - startAt,
+						failures = { { side = "client", name = "<client-handoff>", message = msg } },
+						loadErrors = { { side = "client", spec = "<client-handoff>", error = msg } },
+					})
 				end
 			end
-			if clientConn ~= nil then clientConn:Disconnect() end
-			for _, co in clientReports do
-				table.insert(outcomes, co)
-			end
-			if received < numClients then
-				local msg =
-					`Timed out after {timeoutSec}s waiting for {numClients - received} of {numClients} client report(s)`
-				table.insert(outcomes, {
-					side = "client",
-					passed = 0,
-					failed = 1,
-					skipped = 0,
-					todo = 0,
-					total = 1,
-					durationMs = clockMs(e) - startAt,
-					failures = { { side = "client", name = "<client-handoff>", message = msg } },
-					loadErrors = { { side = "client", spec = "<client-handoff>", error = msg } },
-				})
-			end
-		end
+			return nil
+		end, errWithStack)
+		cleanupConns()
+		if not okBody then error(bodyErr, 0) end
 		return outcomes
 	end)
 end

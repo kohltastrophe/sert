@@ -248,8 +248,8 @@ end, {
 
 | Category | Generators |
 | --- | --- |
-| Primitives and boundaries | `int(lo, hi)`, `boundaryInt(lo?, hi?)` (biases toward `0`, `±1`, `±2^k`, and bounds while shrinking toward `0`), `float(lo, hi, opts?)` (`opts = { nan?, inf?, negZero?, subnormal? }`), `boundaryFloat(lo?, hi?)` (injects `-0.0`, subnormals, `±math.huge`, and `NaN`, encoded `0.0`-first so finite failures never shrink into `NaN`), `bool()`, `constant(val)` |
-| Strings and binary | `string(charset?, min?, max?)` (`charset` is a literal character-pool string or `Generator<string>`), `utf8(maxCodepoints?)`, `malformedString(maxBytes?)`, `bytes(min?, max?)` |
+| Primitives and boundaries | `int(lo, hi)`, `boundaryInt(lo?, hi?)` (biases toward `0`, `±1`, `±2^k`, and bounds while shrinking toward `0`), `float(lo, hi, opts?)` (`opts = { nan?, inf?, negZero?, subnormal? }`), `boundaryFloat(lo?, hi?)` (injects `-0.0`, subnormals, `±math.huge`, and `NaN`, encoded `0.0`-first so finite failures never shrink into `NaN`), `bool(p?)`, `constant(val)` |
+| Strings and binary | `string(charset?, min?, max?)` (`charset` is a literal character-pool string or `Generator<string>`), `ident(opts?)` (valid non-keyword Luau identifiers), `utf8(maxCodepoints?)`, `edgeString(minChunks?, maxChunks?)` (composable & shrinkable edge UTF-8, escape, confusable, and invalid-byte strings), `malformedString(maxBytes?)`, `bytes(min?, max?)` |
 | Collections | `list(elem, min?, max?)`, `uniqueList(elem, min?, max?, keyFn?)`, `set(elem, min?, max?)`, `dict(k, v, min?, max?)`, `record(shape)`, `tuple(...)`, `subset(items)`, `shuffle(items)`, `sparseTable(valGen?)` |
 | Combinators | `pick(items)`, `oneOf(gens)`, `frequency(weightedPairs)`, `optional(gen)`, `map(gen, fn)`, `filter(gen, pred, maxTries?)`, `bind(gen, fn)`, `lazy(thunk)`, `recursive(base, extend, maxDepth?)`, `custom(drawFn)`, `sample(gen, seed?, size?)` |
 | Adversarial & dynamic values | `any(depth?)`, `remotePayload(depth?)` (validates untrusted `RemoteEvent` handlers), `adversarial(depth?)` |
@@ -316,6 +316,20 @@ sert.model("bounded counter", {
 - `sert.model(name, spec, opts?)` registers a test (with `.roblox`, `.server`, `.client`, `.skip`, `.focus`).
 - `sert.model.check(spec, opts?)` runs immediately; `sert.model.replay(spec, trace, world?)` deterministically replays `{ { "add", 5 }, { "reset" } }` traces in unit regressions.
 - Rejected `pre(state, arg)` draws automatically redraw (`redraw = true` by default, up to `maxRedraws = 16`) instead of wasting sequence steps.
+
+---
+
+## Deterministic RNG, statistics, and manual clock
+
+| API | Description |
+| --- | --- |
+| `sert.rng.new(seed?)` | Seeded `xorshift32` PRNG with `:u32()`, `:int(lo, hi)`, `:float(lo?, hi?)`, `:bool(p?)`, `:chance(p)`, `:pick(list)`, `:shuffle(list)`, `:fork(label?)`, `:clone()`, and `:bytes(count, kind?)`. |
+| `sert.rng.uniform(seed?) -> () -> number` | Seeded `xoshiro128**` uniform `[0, 1)` callback for modules expecting a bare `() -> number` RNG. |
+| `sert.rng.scripted(values) -> () -> number` | Replays `values` in order and raises once exhausted, verifying exact draw counts. |
+| `sert.rng.hash(text)` / `sert.rng.fnv1a32(text)` | Deterministic 32-bit FNV-1a hash. |
+| `sert.stats.{z, normalQuantile, chiSquare, chiSquareCritical, poissonInterval}` | Pure-Luau binomial z-score, Acklam standard normal quantile, Pearson chi-square statistic, Wilson-Hilferty critical value, and two-sided exact Poisson count interval. |
+| `sert.stats.{assertBinomial, assertChiSquare, assertPoisson}` | Strict-assertion wrappers recording with `sert`'s assertion tracker (`maxZ = 5`, `alpha = 1e-6`, `alpha = 1e-7` defaults). |
+| `sert.clock(start?) -> sert.Clock` | Manual controllable clock (`{ now, advance, set }`) for injectable time dependencies. |
 
 ---
 

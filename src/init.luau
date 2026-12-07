@@ -3,6 +3,7 @@
 
 local assertions = require("@self/core/assert")
 local bytes = require("@self/core/bytes")
+local clock = require("@self/core/clock")
 local env = require("@self/env")
 local format = require("@self/core/format")
 local gen = require("@self/prop/gen")
@@ -12,11 +13,13 @@ local model = require("@self/prop/model")
 local perf = require("@self/core/perf")
 local prop = require("@self/prop")
 local registry = require("@self/core/registry")
+local rng = require("@self/core/rng")
 local roblox = require("@self/roblox")
 local runner = require("@self/core/runner")
 local sim = require("@self/sim")
 local snapshot = require("@self/core/snapshot")
 local spy = require("@self/core/spy")
+local stats = require("@self/core/stats")
 
 local IS_ROBLOX = (game :: any) ~= nil
 if not IS_ROBLOX then
@@ -59,6 +62,10 @@ export type GenContext = prop.GenContext
 export type Gen = prop.Gen
 export type Generator<T> = gen.Generator<T>
 export type FloatOptions = gen.FloatOptions
+export type IdentOptions = gen.IdentOptions
+export type Rng = rng.Rng
+export type ByteKind = rng.ByteKind
+export type Clock = clock.Clock
 export type PropFn = prop.PropFn
 export type PropOptions = prop.PropOptions
 export type PropResult = prop.PropResult
@@ -164,6 +171,9 @@ local sert = {
 	sim = publicSim,
 	roblox = roblox,
 	bytes = table.freeze({ hex = bytes.hex, fromHex = bytes.fromHex }),
+	rng = rng,
+	stats = stats,
+	clock = clock.new,
 	test = api.test,
 	describe = api.describe,
 	prop = prop,

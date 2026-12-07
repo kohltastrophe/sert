@@ -18,13 +18,16 @@ _S, _B, _N, _L, _SL = "str", "bool", "num", "list", "str|list"
 SCHEMA: dict[str, Any] = {
     "sert": {"version": _S, "repo": _S},
     "test": {"entries": _L, "specs": _SL, "runner": _S, "stage": (_S, _B), "globals": (_S, _B), "codegen": _B, "jobs": _N, "timeout": _N, "entry_timeout": _N, "repeat": _N, "slowest": _N, "allow_focused": _B, "args": _L, "files": _SL, "setup": _S},
-    "lint": {"paths": _L, "project": (_S, _B), "solvers": _L, "definitions": _L, "ignore": _L, "stylua": _B, "selene": _B, "selene_paths": _L, "stub": _B, "extra": _L, "analyze": "table_list"},
+    "lint": {"paths": _L, "project": (_S, _B), "solvers": _L, "definitions": _L, "ignore": _L, "stylua": _B, "selene": _B, "selene_paths": _L, "stub": _B, "extra": _L, "analyze": "table_list", "rules": "table", "rule": "table_list", "rojo_drift": "table_list"},
     "lint.analyze": {"name": _S, "paths": _L, "ignore": _L, "solvers": _L, "platform": _S, "defs": _B, "definitions": _L, "sourcemap": _B},
+    "lint.rules": {"strict_header": _B, "annotate_functions": _B, "prefer_const": _B, "legacy_globals": _B, "paths": _L, "exclude": _L},
+    "lint.rule": {"name": _S, "pattern": _S, "message": _S, "mode": _S, "paths": _L, "exclude": _L, "allow_in": _L, "exempt_line": _S, "patterns_file": _S, "member_access": _B},
+    "lint.rojo_drift": {"base": _S, "target": _S, "name": _S, "ignore_keys": _L},
     "types": {"pass": _SL, "fail": _SL, "solvers": _L, "definitions": _L, "sourcemap": _B, "ignore": _L, "defs": _B},
     "coverage": {"include": _L, "exclude": _L, "min": _N, "file": _S, "badge": (_S, _B)},
     "mutate": {"include": _L, "exclude": _L, "min": _N, "jobs": _N, "timeout": _N, "max_mutants": _N, "codegen": _B, "operators": _L, "cache": (_S, _B), "specs": "any_table", "benign_calls": _L, "cosmetic_properties": _L, "cosmetic_props": _L},
-    "studio": {"project": _S, "place": _S, "specs": _SL, "runner": _S, "config": _S, "out": _S, "sides": _L, "mode": _SL, "device": _S, "clients": _N, "warm": _B, "timeout": _N, "bridge": _S, "hooks": _S, "launcher": _S, "list_command": _L, "run_level": _S, "studio": _S, "capture": _B, "suite": _S, "suites": "named_tables", "drift": "table_list", "tags": _L, "exclude_tags": _L},
-    "studio.suite": {"default": _B, "mode": _SL, "sides": _L, "device": _S, "clients": _N, "specs": _SL, "project": _S, "place": _S, "runner": _S, "config": _S, "out": _S, "timeout": _N, "hooks": _S, "launcher": _S, "list_command": _L, "run_level": _S, "warm": _B, "studio": _S, "bridge": _S, "capture": _B, "drift": "table_list", "tags": _L, "exclude_tags": _L, "args": _L},
+    "studio": {"project": _S, "place": _S, "specs": _SL, "runner": _S, "config": _S, "out": _S, "sides": _L, "mode": _SL, "device": _S, "studio_device": _S, "clients": _N, "warm": _B, "timeout": _N, "bridge": _S, "hooks": _S, "launcher": _S, "list_command": _L, "run_level": _S, "studio": _S, "capture": _B, "suite": _S, "suites": "named_tables", "drift": "table_list", "tags": _L, "exclude_tags": _L, "sequential": _B, "sweep": _B, "all_targets": _B, "client_timeout": _N, "fail_on_script_errors": _B, "ready_attribute": _S, "ready_timeout": _N},
+    "studio.suite": {"default": _B, "mode": _SL, "sides": _L, "device": _S, "studio_device": _S, "clients": _N, "specs": _SL, "project": _S, "place": _S, "runner": _S, "config": _S, "out": _S, "timeout": _N, "hooks": _S, "launcher": _S, "list_command": _L, "run_level": _S, "warm": _B, "studio": _S, "bridge": _S, "capture": _B, "drift": "table_list", "tags": _L, "exclude_tags": _L, "args": _L, "sequential": _B, "sweep": _B, "all_targets": _B, "client_timeout": _N, "fail_on_script_errors": _B, "ready_attribute": _S, "ready_timeout": _N},
     "studio.drift": {"dir": _S, "path": _S, "name": _S, "project": _S, "tree": _L, "ignore": _L, "specs": _SL},
     "cloud": {"universe": (_S, _N), "place": (_S, _N), "api_key_env": _S, "script": _S, "specs": _SL, "project": _S, "place_file": _S, "shard_limit": _N, "max_workers": _N, "jobs": _N, "timeout": _N, "poll_interval": _N, "runner": _S, "config": _S, "shards": _L, "sides": _L, "out": _S},
     "fuzz": {"budget": _N, "runs": _N, "seeds": _N, "corpus": _S, "specs": _SL, "include": _L, "exclude": _L, "jobs": _N, "codegen": _B, "save_regressions": _B},
@@ -82,6 +85,11 @@ def _validate_table(table: dict[str, Any], schema_key: str, prefix: str, problem
         if expected == "any_table":
             if not isinstance(val, dict):
                 problems.append(f"{prefix}.{key} must be a table, not {_describe_value(val)}")
+        elif expected == "table":
+            if not isinstance(val, dict):
+                problems.append(f"{prefix}.{key} must be a table, not {_describe_value(val)}")
+            else:
+                _validate_table(val, f"{schema_key}.{key}", f"[{schema_key}.{key}]", problems)
         elif expected == "named_tables":
             if not isinstance(val, dict):
                 problems.append(f"{prefix}.{key} must be a table, not {_describe_value(val)}")

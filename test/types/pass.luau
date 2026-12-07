@@ -554,3 +554,63 @@ local function _checkM4Results(r: sert.Results)
 	local _shufSeed: number? = r.shuffleSeed
 	local _: { any } = { _flaky, _flakyTests, _shufSeed }
 end
+
+-- 0.4.0 probes: sert.rng, sert.stats, sert.clock, gen.ident/edgeString, env ergonomics, Runner options
+local _rngObj: sert.Rng = sert.rng.new(42)
+local _rngUniform: () -> number = sert.rng.uniform(42)
+local _rngScripted: () -> number = sert.rng.scripted({ 0.5 })
+local _rngHash: number = sert.rng.hash("abc")
+local _clk: sert.Clock = sert.clock(10)
+_clk.advance(1.5)
+_clk.set(20)
+local _now: number = _clk.now()
+local _zScore: number = sert.stats.z(50, 100, 0.5)
+local _nq: number = sert.stats.normalQuantile(0.95)
+local _cs: number = sert.stats.chiSquare({ 50, 50 }, { 50, 50 })
+local _csc: number = sert.stats.chiSquareCritical(1, 1e-6)
+local _pLo: number, _pHi: number = sert.stats.poissonInterval(4, 1e-6)
+local _ab: number = sert.stats.assertBinomial(50, 100, 0.5, 5)
+local _ac: number = sert.stats.assertChiSquare({ 50, 50 }, { 50, 50 }, 1e-6)
+local _apLo: number, _apHi: number = sert.stats.assertPoisson(4, 4, 1e-6)
+local _idOpts: sert.IdentOptions = { maxLen = 10, allowReserved = false }
+local _idGen: sert.Generator<string> = sert.gen.ident(_idOpts)
+local _edgeGen: sert.Generator<string> = sert.gen.edgeString(0, 8)
+local _boolPGen: sert.Generator<boolean> = sert.gen.bool(0.25)
+local _foundInst: any? = env:find("ReplicatedStorage/Pkg")
+local _compatBound: { [string]: any } = env:bindCompat({})
+env:overrideModule("ReplicatedStorage/Pkg/Mod", { ok = true })
+local _rCfg04: sert.RobloxConfig = {
+	name = "Sequential",
+	sequential = true,
+	readyAttribute = "Game_Ready",
+	readyTimeout = 30,
+}
+local _rReq04: sert.RobloxRequest = {
+	sequential = false,
+	readyAttribute = "Game_Ready",
+	readyTimeout = 15,
+	device = "Phone",
+}
+local _keep04: { any } = {
+	_rngObj,
+	_rngUniform,
+	_rngScripted,
+	_rngHash,
+	_now,
+	_zScore,
+	_nq,
+	_cs,
+	_csc,
+	_pLo,
+	_pHi,
+	_ab,
+	_ac,
+	_apLo,
+	_apHi,
+	_idGen,
+	_edgeGen,
+	_foundInst,
+	_compatBound,
+	_rCfg04,
+	_rReq04,
+}

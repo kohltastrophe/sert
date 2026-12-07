@@ -9,6 +9,7 @@ local dynRequire: (string) -> any = require :: any
 
 local SPECS: { string } = {
 	"Sert.spec",
+	"RngStatsClock.spec",
 	"Assert.spec",
 	"Format.spec",
 	"Runner.spec",

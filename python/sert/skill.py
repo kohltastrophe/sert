@@ -48,7 +48,7 @@ Use `sert` for every Luau/Roblox verification loop. Prefer `--agent` (or `SERT_A
 
 _COMMAND_SUMMARIES: dict[str, str] = {
     "run": "Run Luau specs and test entries with markers, sharding, coverage, and snapshots.",
-    "lint": "Run StyLua, Selene, luau-lsp analyze (old/new solvers), type probes, and stub checks.",
+    "lint": "Run StyLua, Selene, luau-lsp analyze (old/new solvers), type probes, declarative rules/drift, and stub checks.",
     "check": "Closed-loop verification pipeline (lint, tests, coverage, audit, mutate, studio).",
     "coverage": "Summarize LCOV coverage, diff coverage, missed line ranges, and shields.io badges.",
     "mutate": "AST-driven incremental mutation testing over covered Luau source lines.",

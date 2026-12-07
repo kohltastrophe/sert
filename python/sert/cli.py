@@ -24,7 +24,7 @@ COMMANDS: dict[str, tuple[str, str | None]] = {
     "bench": ("sert.bench", "run benchmarks under --codegen, compare saved baselines, and fail on regressions"),
     "studio": ("sert.studio", "run specs in Roblox Studio"),
     "cloud": ("sert.cloud", "run specs in parallel shards on Open Cloud Luau Execution"),
-    "lint": ("sert.lint", "run luau-lsp, type probes, StyLua (--fix), selene, and stub checks"),
+    "lint": ("sert.lint", "run luau-lsp, type probes, rules/drift, StyLua (--fix), selene, and stub checks"),
     "coverage": ("sert.coverage", "summarize luau --coverage (LCOV) output"),
     "mutate": ("sert.mutate", "run AST-driven coverage-guided mutation testing"),
 }

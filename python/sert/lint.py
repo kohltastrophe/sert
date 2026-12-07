@@ -14,10 +14,10 @@ import sys
 import tempfile
 from typing import Any
 
-from . import agent, config as config_mod, coverage as coverage_mod, fetch
+from . import agent, config as config_mod, coverage as coverage_mod, fetch, rules as rules_mod
 from .util import FAILED, OK, SertError, add_format_args, annotate, as_list, expand_globs, need, posix, supported_kwargs, which
 
-CHECKS, SOLVERS = ("stylua", "selene", "analyze", "types", "stub", "extra"), ("new", "old")
+CHECKS, SOLVERS = ("stylua", "selene", "analyze", "types", "rules", "stub", "extra"), ("new", "old")
 _DIAG_RE = re.compile(r"^(?P<file>.+?)\((?P<line>\d+),\d+\):\s*(?P<msg>.+)$")
 _EXPECT_RE = re.compile(r"--\s*expect-error\b")
 _LINT_CODES = frozenset({
@@ -208,7 +208,7 @@ def _gather_probe_files(root: Path, raw_paths: Any) -> list[str]:
 def _resolve_scope_files(cfg: config_mod.Config, raw_files: list[str], changed: str | None) -> list[str] | None:
     if not raw_files and changed is None:
         return None
-    items = [posix(Path(f).resolve(), cfg.root) if Path(f).is_absolute() else f.replace("\\", "/").lstrip("./") for f in raw_files]
+    items = [posix(Path(f).resolve(), cfg.root) if Path(f).is_absolute() else rules_mod._strip_dot_slash(f) for f in raw_files]
     if changed is not None:
         items.extend(p for p in sorted(coverage_mod.git_diff_lines(cfg.root, changed)) if p.endswith(".luau") and (cfg.root / p).is_file())
     return sorted(dict.fromkeys(items))
@@ -316,7 +316,7 @@ class Lint:
 
     def analyze(self, ws: Workspace, group: dict[str, Any], defs: Path | None) -> None:
         cfg = self.cfg
-        files, unmatched = ([f for f in self.scope_files if f.endswith(".luau")], []) if self.scope_files is not None else expand(cfg.root, group["paths"])
+        files, unmatched = ([f for f in self.scope_files if f.endswith(".luau") or (cfg.root / f).is_dir()], []) if self.scope_files is not None else expand(cfg.root, group["paths"])
         if self.scope_files is not None and not files:
             return
         label = f"[[lint.analyze]] {group['name']}: " if group.get("name") else ""
@@ -386,6 +386,21 @@ class Lint:
                     if pass_files or fail_files:
                         self.checks_run.append("types")
                         self._run_types(ws, defs, pass_files, fail_files)
+        if self.enabled("rules") and rules_mod.is_configured(cfg):
+            self.checks_run.append("rules")
+            if self.dry_run:
+                self.say("check [lint.rules] / [[lint.rule]] / [[lint.rojo_drift]]")
+            else:
+                rule_diags = rules_mod.run_rules(cfg, scope_files=self.scope_files, default_ignores=default_ignores(cfg))
+                for d in rule_diags:
+                    self._record_diag("rules", d["message"], file=d.get("file", ""), line=d.get("line"), severity=d.get("severity", "error"), code=d.get("code", "rules"))
+                    if self.fmt == "human":
+                        loc = f"{d['file']}:{d['line']}" if d.get("file") and d.get("line") else (d.get("file") or "")
+                        prefix = f"{loc}: " if loc else ""
+                        print(f"{prefix}[{d.get('code', 'rules')}] {d['message']}", file=self.err, flush=True)
+                        annotate("error", d["message"], file=d.get("file") or None, line=d.get("line"), title=f"sert rules ({d.get('code', 'rules')})", out=self.out)
+                if rule_diags:
+                    self.fail("rules", f"{len(rule_diags)} rule violation(s)")
         is_sert_repo = (cfg.root / "python/sert").is_dir() and (cfg.root / "tools/sert.py").is_file()
         if self.enabled("stub") and cfg.get("lint.stub", True) is not False and (cfg.root / "tools/sert.py").is_file() and not is_sert_repo and not (os.environ.get("SERT_SOURCE") or cfg.overrides.get("sert")):
             self.checks_run.append("stub")

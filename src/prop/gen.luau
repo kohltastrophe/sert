@@ -17,6 +17,7 @@ local equal, mark, checkBounds = util.equal, propInternal.markGenerator, propInt
 type Gen = prop.GenContext
 export type Generator<T> = prop.Generator<T>
 export type FloatOptions = { nan: boolean?, inf: boolean?, negZero: boolean? }
+export type IdentOptions = { maxLen: number?, allowReserved: boolean? }
 
 local gen = { CHARACTERS = propInternal.CHARACTERS }
 local function failOut(m: string): never error(m, util.outside()) end
@@ -68,9 +69,12 @@ function gen.float(lo: number, hi: number, opts: FloatOptions?): Generator<numbe
 		return specials[tag]
 	end)
 end
-function gen.bool(...: never): Generator<boolean>
-	called("gen.bool", "gen.bool()", (...))
-	return mark(function(g: Gen): boolean return g:bool() end)
+function gen.bool(p: number?): Generator<boolean>
+	called("gen.bool", "gen.bool()", p)
+	if p ~= nil and (type(p) ~= "number" or not (p >= 0 and p <= 1)) then
+		failOut(`gen.bool: expected probability p in [0, 1], got {tostring(p)}`)
+	end
+	return mark(function(g: Gen): boolean return g:bool(p) end)
 end
 function gen.constant<T>(v: T): Generator<T>
 	called("gen.constant", "gen.constant(value)", v)
@@ -511,6 +515,95 @@ function gen.boundaryFloat(lo: number?, hi: number?): Generator<number>
 			return if w == 2 then { 0, 0, 0 } else { 0, 0 }
 		end
 	)
+end
+
+local IDENT_HEAD = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_"
+local IDENT_TAIL = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
+local LUAU_KEYWORDS: { [string]: boolean } = {
+	["and"] = true,
+	["break"] = true,
+	["do"] = true,
+	["else"] = true,
+	["elseif"] = true,
+	["end"] = true,
+	["false"] = true,
+	["for"] = true,
+	["function"] = true,
+	["if"] = true,
+	["in"] = true,
+	["local"] = true,
+	["nil"] = true,
+	["not"] = true,
+	["or"] = true,
+	["repeat"] = true,
+	["return"] = true,
+	["then"] = true,
+	["true"] = true,
+	["until"] = true,
+	["while"] = true,
+}
+
+function gen.ident(opts: IdentOptions?): Generator<string>
+	called("gen.ident", "gen.ident()", opts)
+	local maxLen = if opts ~= nil and opts.maxLen ~= nil then opts.maxLen else 12
+	if type(maxLen) ~= "number" or maxLen < 1 or maxLen ~= math.floor(maxLen) or maxLen == math.huge then
+		failOut(`gen.ident: expected finite integer maxLen >= 1, got {tostring(maxLen)}`)
+	end
+	local allowReserved = opts ~= nil and opts.allowReserved == true
+	local headGen = gen.int(1, #IDENT_HEAD)
+	local tailGen = gen.list(gen.int(1, #IDENT_TAIL), 0, maxLen - 1)
+	return mark(function(g: Gen): string
+		local h = headGen(g)
+		local tail = tailGen(g)
+		local parts: { string } = table.create(#tail + 1, "")
+		parts[1] = string.sub(IDENT_HEAD, h, h)
+		for i = 1, #tail do
+			local idx = tail[i]
+			parts[i + 1] = string.sub(IDENT_TAIL, idx, idx)
+		end
+		local s = table.concat(parts)
+		if not allowReserved and LUAU_KEYWORDS[s] then
+			return if #s + 2 <= maxLen then s .. "_v" else "_" .. string.sub(s, 1, maxLen - 1)
+		end
+		return s
+	end)
+end
+
+local EDGE_STRING_CHUNKS: { string } = {
+	"a",
+	"0",
+	" ",
+	"\n",
+	"\r",
+	"\r\n",
+	"\t",
+	"\0",
+	"\\",
+	'"',
+	"'",
+	"`",
+	"{",
+	"}",
+	"[=[",
+	"]=]",
+	"--",
+	"\xc3\xa9",
+	"\xf0\x9f\x98\x80",
+	"\xe2\x80\x8b",
+	"\xd0\xb0",
+	"\xff",
+	"\xc0\xaf",
+	"\\z \n x",
+	"\\u{1f600}",
+	"\\x41",
+}
+
+function gen.edgeString(minChunks: number?, maxChunks: number?): Generator<string>
+	called("gen.edgeString", "gen.edgeString()", minChunks)
+	local least = checkBounds("gen.edgeString", minChunks, maxChunks)
+	local chunkGen = gen.pick(EDGE_STRING_CHUNKS)
+	local listGen = gen.list(chunkGen, least, maxChunks or math.max(least, 10))
+	return mark(function(g: Gen): string return table.concat(listGen(g)) end)
 end
 
 local MALFORMED_STRINGS: { string } = {
