@@ -422,14 +422,17 @@ describe("Slice C Regressions: Sim World, Fabric & Explore", function()
 
 			-- INV-SIM-15
 			sert.throws(function()
-				Sim.explore({ stateHash = "backing" :: "backing", maxRuns = 10, seed = 1 }, function(w: any)
-					local s = w:server({ skew = 0 })
-					local c1 = w.scheduler:choose(2, "c1")
-					if c1 == 1 then s:client(101, { skew = 0 }) end
-					w.scheduler:drain()
-					local c2 = w.scheduler:choose(2, "c2")
-					if #s.clients == 0 and c2 == 2 then error("NO_CLIENT_BUG") end
-				end)
+				Sim.explore(
+					{ stateHash = "backing" :: "backing", maxRuns = 10, seed = 1, capMutant = false },
+					function(w: any)
+						local s = w:server({ skew = 0 })
+						local c1 = w.scheduler:choose(2, "c1")
+						if c1 == 1 then s:client(101, { skew = 0 }) end
+						w.scheduler:drain()
+						local c2 = w.scheduler:choose(2, "c2")
+						if #s.clients == 0 and c2 == 2 then error("NO_CLIENT_BUG") end
+					end
+				)
 			end, "NO_CLIENT_BUG")
 
 			-- BUG-34: Sim entry points pass strictAssertions with zero zeroAssertionTests.

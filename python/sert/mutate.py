@@ -686,7 +686,9 @@ def baseline_run(runner: str, luau_bin: str, entry: str, spec_filter: str | None
     try: res = _run_process(cmd, cwd=work_root, timeout=max(timeout_sec * BASELINE_TIMEOUT_FACTOR, BASELINE_TIMEOUT_FLOOR), capture_output=True)
     except subprocess.TimeoutExpired as exc: raise SertError(f"mutate: baseline check timed out on {entry} after {exc.timeout:g}s" + hint)
     elapsed = time.monotonic() - started
-    if res.returncode != 0: raise SertError(f"mutate: baseline check failed on {entry} (filter={spec_filter!r}): {(res.stderr or res.stdout or '').strip()}")
+    if res.returncode != 0:
+        detail = "\n".join(p.strip() for p in (res.stderr, res.stdout) if p and p.strip())
+        raise SertError(f"mutate: baseline check failed on {entry} (filter={spec_filter!r}): {detail}")
     if enforce_limit and elapsed > timeout_sec: raise SertError(f"mutate: the unmutated baseline run of {entry} (filter={spec_filter!r}) took {elapsed:.2f}s, longer than the {timeout_sec:g}s per-mutant timeout" + hint)
     return elapsed
 
