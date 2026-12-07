@@ -492,12 +492,15 @@ class RunMarkersFuzzBenchStudioPropertyTest(unittest.TestCase):
     def test_inv_py_15_zero_return_init_luau_anchor(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            if (rk := helpers.REPO / "rokit.toml").is_file():
+                (root / "rokit.toml").write_bytes(rk.read_bytes())
             (root / "test/sub").mkdir(parents=True)
             (root / "test/helper.luau").write_text("return 99\n", encoding="utf-8")
             (root / "test/sub/init.luau").write_text('local h = require("./helper")\nassert(h == 99)\n', encoding="utf-8")
             req_target = run.stage_zero_return_luau(root, "test/sub/init.luau")
             staged = root / ".sert" / (req_target[2:] + "/init.luau")
-            cp = subprocess.run(["luau", str(staged)], cwd=root, capture_output=True, text=True)
+            luau_bin = util.which("luau", helpers.REPO) or "luau"
+            cp = subprocess.run([luau_bin, str(staged)], cwd=root, capture_output=True, text=True)
             self.assertEqual(cp.returncode, 0, cp.stderr)
 
     def test_inv_py_16_validate_luau_pattern_bracket_classes(self) -> None:
@@ -586,10 +589,13 @@ class RunMarkersFuzzBenchStudioPropertyTest(unittest.TestCase):
 
     def test_bug_49_compile_and_stage_wrap_false_no_top_level_exec(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
+            if (rk := helpers.REPO / "rokit.toml").is_file():
+                (Path(tmp) / "rokit.toml").write_bytes(rk.read_bytes())
             staged = Path(tmp) / "m.luau"
             src = 'error("must not execute at compile-check time")\nlocal function f(x)\n\treturn x + 1\nend\nreturn f\n'
             inst, muts = mutate.instrument_source(src, {1: True, 2: True, 3: True}, file_path="src/m.luau")
-            kept = mutate.compile_and_stage_file("luau", src, inst, muts, staged, wrap=False)
+            luau_bin = util.which("luau", helpers.REPO) or "luau"
+            kept = mutate.compile_and_stage_file(luau_bin, src, inst, muts, staged, wrap=False)
             self.assertTrue(len(kept) >= 1)
             self.assertIn("return f", staged.read_text(encoding="utf-8"))
 
